@@ -135,7 +135,7 @@ object DiagLogger {
         sb.append("  $reportTitle\n")
         sb.append("====================================================================\n")
         sb.append("Время экспорта : $nowStr\n")
-        sb.append("Приложение     : SmartDNS Bypass v1.1.1 (Android/TV)\n")
+        sb.append("Приложение     : SmartDNS Bypass v${BuildConfig.VERSION_NAME} (Android/TV)\n")
         sb.append("Устройство     : ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) | TV=$isTv\n")
         sb.append("Статус VPN     : ${if (snap.running) "АКТИВЕН" else "ВЫКЛЮЧЕН"}\n")
         sb.append("Счётчики DNS   : SmartDNS=${snap.smartDnsHits}, Direct=${snap.directHits}, Cache=${snap.cacheHits}, Errors=${snap.errors}, Journal=${snap.totalJournalCount}\n")
@@ -148,6 +148,7 @@ object DiagLogger {
         sb.append("Автозапуск     : ${settings.autoStartOnBoot}\n")
         sb.append("Наборы         : googleAi=${settings.packGoogleAi}, openAi=${settings.packOpenAi}, claude=${settings.packClaude}, devAi=${settings.packDevAi}\n")
         sb.append("Свои домены    : ${if (settings.customDomains.isEmpty()) "(нет)" else settings.customDomains.joinToString(", ")}\n")
+        sb.append("GitHub Repo    : ${settings.githubRepo.ifBlank { "(не задан)" }}\n")
 
         sb.append("\n--- ЗАКРЕПЛЁННЫЕ МАРШРУТЫ (PIN) ---\n")
         if (pins.isEmpty()) {

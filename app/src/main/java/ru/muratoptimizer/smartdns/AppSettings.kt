@@ -18,7 +18,7 @@ data class RankedHost(
 )
 
 data class SettingsSnapshot(
-    val mode: String,               // "all_except_ru" (по умолчанию) | "smart_list"
+    val mode: String,               // "smart_list" (по умолчанию) | "all_except_ru"
     val useGeohide: Boolean,        // true по умолчанию
     val useDnsAi: Boolean,          // false по умолчанию
     val customDohUrl: String,
@@ -29,7 +29,8 @@ data class SettingsSnapshot(
     val packOpenAi: Boolean,
     val packClaude: Boolean,
     val packDevAi: Boolean,
-    val customDomains: Set<String>
+    val customDomains: Set<String>,
+    val githubRepo: String          // "owner/repo" для автообновлений из GitHub Releases
 ) {
     fun enabledProviderNames(): List<String> {
         val list = mutableListOf<String>()
@@ -78,7 +79,7 @@ data class SettingsSnapshot(
             return false
         }
 
-        // Режим «Все зарубежные» (по умолчанию): всё, кроме .ru / .рф / .su / .by, идёт через SmartDNS
+        // Режим «Все зарубежные»: всё, кроме .ru / .рф / .su / .by, идёт через SmartDNS
         if (mode == AppSettings.MODE_ALL_EXCEPT_RU) {
             if (h.endsWith(".ru") || h.endsWith(".su") || h.endsWith(".xn--p1ai") || h.endsWith(".by")) {
                 return false
@@ -150,6 +151,8 @@ object AppSettings {
     private const val KEY_PACK_DEV = "pack_dev"
     private const val KEY_CUSTOM_DOMAINS = "custom_domains"
     private const val KEY_RANKED_ROUTES = "ranked_routes_json"
+    private const val KEY_GITHUB_REPO = "github_repo"
+    private const val KEY_LAST_UPDATE_CHECK = "last_update_check_ms"
 
     // Фоновая телеметрия Android / Google Play — всегда идёт DIRECT, чтобы не забивать лимит DoH при открытии приложений
     val ANDROID_TELEMETRY_DIRECT = listOf(
@@ -190,6 +193,9 @@ object AppSettings {
         "webchannel-alkalimakersuite-pa.clients6.google.com",
         "alkalimakersuite-pa.googleapis.com",
         "alkalimakersuiteapplets.pa.googleapis.com",
+        "robinfrontend-pa.googleapis.com",
+        "signaler-pa.googleapis.com",
+        "subscriptionsfirstparty-pa.googleapis.com",
         "waa-pa.clients6.google.com",
         "signaler-pa.clients6.google.com",
         "proactivebackend-pa.googleapis.com",
@@ -249,8 +255,15 @@ object AppSettings {
             SettingsSnapshot.normalizeDomain(it).ifEmpty { null }
         }.toSet()
 
+        val savedRepo = p.getString(KEY_GITHUB_REPO, null)
+        val effectiveRepo = if (savedRepo != null) {
+            GithubUpdater.normalizeRepo(savedRepo)
+        } else {
+            GithubUpdater.normalizeRepo(BuildConfig.DEFAULT_GITHUB_REPO)
+        }
+
         return SettingsSnapshot(
-            mode = p.getString(KEY_MODE, MODE_ALL_EXCEPT_RU) ?: MODE_ALL_EXCEPT_RU,
+            mode = p.getString(KEY_MODE, MODE_SMART_LIST) ?: MODE_SMART_LIST,
             useGeohide = p.getBoolean(KEY_USE_GEOHIDE, true),
             useDnsAi = p.getBoolean(KEY_USE_DNSAI, false),
             customDohUrl = (p.getString(KEY_CUSTOM_DOH, "") ?: "").trim(),
@@ -261,7 +274,8 @@ object AppSettings {
             packOpenAi = p.getBoolean(KEY_PACK_OPENAI, true),
             packClaude = p.getBoolean(KEY_PACK_CLAUDE, true),
             packDevAi = p.getBoolean(KEY_PACK_DEV, false),
-            customDomains = cleanCustom
+            customDomains = cleanCustom,
+            githubRepo = effectiveRepo
         )
     }
 
@@ -280,6 +294,19 @@ object AppSettings {
             .putBoolean(KEY_PACK_CLAUDE, s.packClaude)
             .putBoolean(KEY_PACK_DEV, s.packDevAi)
             .putStringSet(KEY_CUSTOM_DOMAINS, s.customDomains.toSet())
+            .putString(KEY_GITHUB_REPO, GithubUpdater.normalizeRepo(s.githubRepo))
+            .apply()
+    }
+
+    fun getLastUpdateCheckMs(context: Context): Long {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_LAST_UPDATE_CHECK, 0L)
+    }
+
+    fun setLastUpdateCheckMs(context: Context, tsMs: Long) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_UPDATE_CHECK, tsMs)
             .apply()
     }
 

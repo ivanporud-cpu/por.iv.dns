@@ -5,6 +5,9 @@ on:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -37,3 +40,22 @@ jobs:
         with:
           name: SmartDNS-Android-TV-release-apk
           path: app/build/outputs/apk/release/*.apk
+
+      - name: Publish GitHub Release for In-App Auto-Updater
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          TAG="v${VERSION}"
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          APK_NAMED="SmartDNS_Bypass_${TAG}.apk"
+          cp "${APK_SRC}" "${APK_NAMED}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${APK_NAMED}" --clobber
+          else
+            gh release create "${TAG}" "${APK_NAMED}" \
+              --title "SmartDNS Bypass ${TAG}" \
+              --notes "Автоматическая сборка SmartDNS Bypass ${TAG} для Android и Android TV." \
+              --latest
+          fi

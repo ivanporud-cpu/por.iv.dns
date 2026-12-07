@@ -267,18 +267,13 @@ class SmartDnsResolver(
                 var finalProv = bestProvider
                 var finalIp = bestIp
 
-                // Если DoH не дал подмену для известных Google AI-хостов — берём проверенный пин-лидер или GeoHide TLS-фронтенды
-                if (!gotSubstituted && q.qType == DnsCodec.TYPE_A && isGoogleAiRelayHost(host)) {
-                    val pinnedFallbackIps = bestPinnedRelayIps()
-                    if (pinnedFallbackIps.isNotEmpty()) {
-                        finalResp = DnsCodec.buildSyntheticAResponse(queryWire, pinnedFallbackIps, ttlSec = 120)
-                        finalProv = "pin-relay"
-                        finalIp = pinnedFallbackIps.first()
-                    } else if (settings.useGeohide) {
-                        val aliveSeeds = GEOHIDE_FALLBACK_V4.filter { isIpAlive(it) }.ifEmpty { GEOHIDE_FALLBACK_V4.take(4) }
-                        finalResp = DnsCodec.buildSyntheticAResponse(queryWire, aliveSeeds.take(3), ttlSec = 120)
-                        finalProv = "geohide-tls"
-                        finalIp = aliveSeeds.first()
+                // Если DoH не дал ответа вообще (null) для известного хоста — берём проверенный пин (не подсовываем чужой SNI вслепую)
+                if (finalResp == null && q.qType == DnsCodec.TYPE_A) {
+                    val exactPin = pinnedRoutes[host]?.ips?.map { it.ip }.orEmpty()
+                    if (exactPin.isNotEmpty()) {
+                        finalResp = DnsCodec.buildSyntheticAResponse(queryWire, exactPin, ttlSec = 90)
+                        finalProv = "pin-fallback"
+                        finalIp = exactPin.first()
                     }
                 }
 
@@ -320,16 +315,6 @@ class SmartDnsResolver(
             val wire = DnsCodec.buildSyntheticAResponse(queryWire, chosen, ttlSec = 90)
             VpnStateBus.recordEvent(host, DnsCodec.TYPE_A, "PIN", chosen.first(), 0, true, fromCache = true)
             return DnsCodec.rewriteTxId(wire, queryWire)
-        }
-        // Для вспомогательных доменов мобильного приложения Gemini (waa-pa, signaler-pa, assistant-s3-pa, robin-pa и др.)
-        // сразу отдаём проверенный лучший релей, чтобы при открытии Gemini App вообще не слать шквал в DoH!
-        if (isGoogleAiRelayHost(host)) {
-            val relayIps = bestPinnedRelayIps()
-            if (relayIps.isNotEmpty()) {
-                val wire = DnsCodec.buildSyntheticAResponse(queryWire, relayIps, ttlSec = 90)
-                VpnStateBus.recordEvent(host, DnsCodec.TYPE_A, "PIN-AI", relayIps.first(), 0, true, fromCache = true)
-                return DnsCodec.rewriteTxId(wire, queryWire)
-            }
         }
         return null
     }

@@ -3,6 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val envGithubRepo = (System.getenv("GITHUB_REPOSITORY") ?: "").trim()
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+
 android {
     namespace = "ru.muratoptimizer.smartdns"
     compileSdk = 35
@@ -11,8 +15,14 @@ android {
         applicationId = "ru.muratoptimizer.smartdns"
         minSdk = 24
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.1.1"
+        versionCode = 5
+        versionName = "1.1.2"
+
+        buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"$envGithubRepo\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     buildTypes {

@@ -7,9 +7,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.KeyEvent
 import android.view.View
 import android.widget.EditText
@@ -26,6 +28,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
@@ -60,7 +63,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvIpv6State: TextView
     private lateinit var rowCustomDomains: LinearLayout
     private lateinit var tvDomainsSummary: TextView
+    private lateinit var rowUpdates: LinearLayout
+    private lateinit var tvUpdateSub: TextView
+    private lateinit var tvUpdateState: TextView
     private lateinit var tvDnsLogsHeader: TextView
+
+    private var pendingInstallApk: File? = null
+    private var updateBusy: Boolean = false
     private lateinit var tvDnsLogs: TextView
     private lateinit var btnDownloadJournal: TextView
     private lateinit var btnDownloadLog: TextView
@@ -81,6 +90,20 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    private val unknownSourcesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        val apk = pendingInstallApk
+        if (apk != null && apk.exists()) {
+            val (status, err) = GithubUpdater.launchApkInstall(this, apk)
+            if (status == InstallLaunchStatus.LAUNCHED) {
+                pendingInstallApk = null
+            } else if (status == InstallLaunchStatus.FAILED) {
+                Toast.makeText(this, "Ошибка установки: $err", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private val stateListener: (VpnRuntimeSnapshot) -> Unit = { snap ->
         runOnUiThread { renderRuntime(snap) }
     }
@@ -94,7 +117,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         settings = AppSettings.load(this)
-        DiagLogger.i("APP", "Открыт главный экран SmartDNS v1.1.1 (TV=${isTelevision()}, mode=${settings.mode}, doh=${settings.enabledProviderNames()})")
+        DiagLogger.i("APP", "Открыт главный экран SmartDNS v${BuildConfig.VERSION_NAME} (TV=${isTelevision()}, mode=${settings.mode}, doh=${settings.enabledProviderNames()}, repo=${settings.githubRepo.ifBlank { "none" }})")
         DiagLogger.logNetworkSnapshot(this, "APP_OPEN")
         bindViews()
         setupTvRemoteFocusAnimations()
@@ -115,6 +138,9 @@ class MainActivity : AppCompatActivity() {
         if (intent?.getBooleanExtra("auto_start_vpn", false) == true && !VpnStateBus.isRunning()) {
             requestStartVpn()
         }
+
+        // Тихая автопроверка обновлений на GitHub при запуске (не чаще 1 раза в 6 часов)
+        maybeAutoCheckGithubUpdate()
     }
 
     override fun onStart() {
@@ -168,6 +194,9 @@ class MainActivity : AppCompatActivity() {
         tvIpv6State = findViewById(R.id.tvIpv6State)
         rowCustomDomains = findViewById(R.id.rowCustomDomains)
         tvDomainsSummary = findViewById(R.id.tvDomainsSummary)
+        rowUpdates = findViewById(R.id.rowUpdates)
+        tvUpdateSub = findViewById(R.id.tvUpdateSub)
+        tvUpdateState = findViewById(R.id.tvUpdateState)
         tvDnsLogsHeader = findViewById(R.id.tvDnsLogsHeader)
         tvDnsLogs = findViewById(R.id.tvDnsLogs)
         btnDownloadJournal = findViewById(R.id.btnDownloadJournal)
@@ -180,7 +209,7 @@ class MainActivity : AppCompatActivity() {
         val focusables: List<View> = listOf(
             btnPower, btnModeAll, btnModeList, btnTestGemini, btnClearCache,
             rowGeohide, rowDnsAi, rowCustomDoh, rowAutoBoot, rowIpv6Block, rowCustomDomains,
-            btnDownloadJournal, btnDownloadLog
+            rowUpdates, btnDownloadJournal, btnDownloadLog
         )
         for (v in focusables) {
             v.setOnFocusChangeListener { view, hasFocus ->
@@ -248,6 +277,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         rowCustomDomains.setOnClickListener { showDomainsAndPacksDialog() }
+        rowUpdates.setOnClickListener { showUpdateMenuDialog() }
 
         btnClearCache.setOnClickListener {
             SmartDnsVpnService.clearCache(this)
@@ -307,6 +337,11 @@ class MainActivity : AppCompatActivity() {
         if (settings.packDevAi) activePacks.add("Другие AI")
         val packsStr = if (activePacks.isEmpty()) "наборы выкл." else activePacks.joinToString(", ")
         tvDomainsSummary.text = "$packsStr · своих доменов: ${settings.customDomains.size}"
+        tvUpdateSub.text = if (settings.githubRepo.isBlank()) {
+            "v${BuildConfig.VERSION_NAME} · укажите GitHub owner/repo"
+        } else {
+            "v${BuildConfig.VERSION_NAME} · ${settings.githubRepo}"
+        }
         renderPinnedSummaryIfIdle()
     }
 
@@ -494,6 +529,210 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             tvTestResult.text = sb.toString().trimEnd()
+        }
+    }
+
+    private fun maybeAutoCheckGithubUpdate() {
+        val repo = settings.githubRepo
+        if (repo.isBlank()) return
+        val now = System.currentTimeMillis()
+        val last = AppSettings.getLastUpdateCheckMs(this)
+        val sixHoursMs = 6L * 60L * 60L * 1000L
+        if (now - last < sixHoursMs) return
+        AppSettings.setLastUpdateCheckMs(this, now)
+        checkGithubUpdates(silent = true)
+    }
+
+    private fun showUpdateMenuDialog() {
+        val repoLabel = settings.githubRepo.ifBlank { "не задан" }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Обновления через GitHub")
+            .setMessage("Текущая версия: v${BuildConfig.VERSION_NAME}\nРепозиторий: $repoLabel")
+            .setPositiveButton("Проверить сейчас") { _, _ ->
+                if (settings.githubRepo.isBlank()) {
+                    showEditGithubRepoDialog(checkAfterSave = true)
+                } else {
+                    checkGithubUpdates(silent = false)
+                }
+            }
+            .setNeutralButton("Указать репозиторий") { _, _ ->
+                showEditGithubRepoDialog(checkAfterSave = false)
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun showEditGithubRepoDialog(checkAfterSave: Boolean) {
+        val input = EditText(this).apply {
+            setText(settings.githubRepo)
+            hint = "owner/SmartDNS_Android_TV или ссылка GitHub"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#667B9C"))
+            setPadding(36, 28, 36, 28)
+        }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("GitHub-репозиторий для обновлений")
+            .setMessage("Введите логин/репозиторий (например: user/SmartDNS_Android_TV) или полную ссылку.")
+            .setView(input)
+            .setPositiveButton("Сохранить") { _, _ ->
+                val norm = GithubUpdater.normalizeRepo(input.text.toString())
+                updateSettings(settings.copy(githubRepo = norm))
+                if (norm.isNotEmpty() && checkAfterSave) {
+                    checkGithubUpdates(silent = false)
+                }
+            }
+            .setNeutralButton("Очистить") { _, _ ->
+                updateSettings(settings.copy(githubRepo = ""))
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun checkGithubUpdates(silent: Boolean) {
+        if (updateBusy) return
+        val repo = settings.githubRepo
+        if (repo.isBlank()) {
+            if (!silent) showEditGithubRepoDialog(checkAfterSave = true)
+            return
+        }
+        updateBusy = true
+        tvUpdateState.text = "ПОИСК…"
+        tvUpdateState.setTextColor(Color.parseColor("#93A7C6"))
+        if (!silent) {
+            tvTestResult.setTextColor(Color.parseColor("#38BDF8"))
+            tvTestResult.text = "Проверяю обновления в GitHub ($repo)…"
+        }
+
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                GithubUpdater.checkLatestRelease(repo, BuildConfig.VERSION_NAME)
+            }
+            updateBusy = false
+            AppSettings.setLastUpdateCheckMs(this@MainActivity, System.currentTimeMillis())
+
+            if (!res.ok) {
+                tvUpdateState.text = "ПРОВЕРИТЬ"
+                tvUpdateState.setTextColor(Color.parseColor("#38BDF8"))
+                if (!silent) {
+                    tvTestResult.setTextColor(Color.parseColor("#F87171"))
+                    tvTestResult.text = "✖ ${res.error}"
+                }
+                return@launch
+            }
+
+            val rel = res.release
+            if (res.hasUpdate && rel != null) {
+                tvUpdateState.text = "НОВАЯ ${rel.tagName}"
+                tvUpdateState.setTextColor(Color.parseColor("#34D399"))
+                tvTestResult.setTextColor(Color.parseColor("#34D399"))
+                tvTestResult.text = "✓ Доступно обновление ${rel.tagName} (у вас v${BuildConfig.VERSION_NAME})."
+                if (!isFinishing && !isDestroyed) {
+                    showUpdateAvailableDialog(rel)
+                }
+            } else {
+                tvUpdateState.text = "АКТУАЛЬНО"
+                tvUpdateState.setTextColor(Color.parseColor("#34D399"))
+                if (!silent) {
+                    val latestTag = rel?.tagName ?: "v${BuildConfig.VERSION_NAME}"
+                    tvTestResult.setTextColor(Color.parseColor("#34D399"))
+                    tvTestResult.text = "✓ Установлена актуальная версия v${BuildConfig.VERSION_NAME} (на GitHub: $latestTag)."
+                }
+            }
+        }
+    }
+
+    private fun showUpdateAvailableDialog(rel: ReleaseInfo) {
+        val sizeMb = if (rel.apkSizeBytes > 0) {
+            String.format(java.util.Locale.US, " (%.1f МБ)", rel.apkSizeBytes / (1024.0 * 1024.0))
+        } else {
+            ""
+        }
+        val notesPreview = rel.notes.take(400).ifBlank { "Улучшения стабильности и обхода SmartDNS." }
+        val msg = "Найдена новая версия ${rel.tagName}$sizeMb\nТекущая версия: v${BuildConfig.VERSION_NAME}\n\n$notesPreview"
+
+        val builder = AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Доступно обновление ${rel.tagName}")
+            .setMessage(msg)
+            .setNegativeButton("Позже", null)
+
+        if (rel.apkUrl.isNotBlank()) {
+            builder.setPositiveButton("Обновить сейчас") { _, _ ->
+                downloadAndInstallUpdate(rel)
+            }
+        } else {
+            builder.setPositiveButton("Открыть GitHub") { _, _ ->
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rel.htmlUrl)))
+                } catch (_: Exception) {
+                }
+            }
+        }
+        builder.show()
+    }
+
+    private fun downloadAndInstallUpdate(rel: ReleaseInfo) {
+        if (updateBusy) return
+        updateBusy = true
+        tvUpdateState.text = "0%"
+        tvUpdateState.setTextColor(Color.parseColor("#38BDF8"))
+        tvTestResult.setTextColor(Color.parseColor("#38BDF8"))
+        tvTestResult.text = "Скачиваю обновление ${rel.tagName}…"
+
+        uiScope.launch {
+            val (apkFile, err) = withContext(Dispatchers.IO) {
+                GithubUpdater.downloadApk(this@MainActivity, rel) { pct ->
+                    runOnUiThread {
+                        tvUpdateState.text = "$pct%"
+                        tvTestResult.text = "Скачиваю обновление ${rel.tagName}: $pct%…"
+                    }
+                }
+            }
+            updateBusy = false
+
+            if (apkFile == null) {
+                tvUpdateState.text = "ОШИБКА"
+                tvUpdateState.setTextColor(Color.parseColor("#F87171"))
+                tvTestResult.setTextColor(Color.parseColor("#F87171"))
+                tvTestResult.text = "✖ $err"
+                return@launch
+            }
+
+            tvUpdateState.text = "УСТАНОВКА"
+            tvUpdateState.setTextColor(Color.parseColor("#34D399"))
+            tvTestResult.setTextColor(Color.parseColor("#34D399"))
+            tvTestResult.text = "✓ Обновление ${rel.tagName} скачано. Открываю установщик…"
+
+            val (status, launchErr) = GithubUpdater.launchApkInstall(this@MainActivity, apkFile)
+            when (status) {
+                InstallLaunchStatus.LAUNCHED -> {
+                    pendingInstallApk = null
+                }
+                InstallLaunchStatus.NEEDS_PERMISSION -> {
+                    pendingInstallApk = apkFile
+                    AlertDialog.Builder(this@MainActivity, R.style.TvDarkDialog)
+                        .setTitle("Разрешите установку обновлений")
+                        .setMessage("Android требует 1 раз включить переключатель «Установка неизвестных приложений» для SmartDNS Bypass. После включения установка продолжится автоматически.")
+                        .setPositiveButton("Открыть настройки") { _, _ ->
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                try {
+                                    val permIntent = Intent(
+                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:$packageName")
+                                    )
+                                    unknownSourcesLauncher.launch(permIntent)
+                                } catch (exc: Exception) {
+                                    Toast.makeText(this@MainActivity, "Откройте настройки вручную: ${exc.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                        .setNegativeButton("Отмена", null)
+                        .show()
+                }
+                InstallLaunchStatus.FAILED -> {
+                    tvTestResult.setTextColor(Color.parseColor("#F87171"))
+                    tvTestResult.text = "✖ Ошибка запуска установщика: $launchErr"
+                }
+            }
         }
     }
 
