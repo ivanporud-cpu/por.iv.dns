@@ -14,7 +14,8 @@ data class DnsLogItem(
     val route: String,
     val ip: String,
     val ms: Int,
-    val ok: Boolean
+    val ok: Boolean,
+    val fromCache: Boolean = false
 )
 
 data class VpnRuntimeSnapshot(
@@ -23,10 +24,14 @@ data class VpnRuntimeSnapshot(
     val directHits: Int,
     val cacheHits: Int,
     val errors: Int,
+    val totalJournalCount: Int,
     val logs: List<DnsLogItem>
 )
 
 object VpnStateBus {
+    private const val MAX_JOURNAL_ENTRIES = 3000
+    private const val UI_RECENT_LIMIT = 25
+
     private val runningFlag = AtomicBoolean(false)
     private val smartHits = AtomicInteger(0)
     private val directHits = AtomicInteger(0)
@@ -34,18 +39,14 @@ object VpnStateBus {
     private val errCount = AtomicInteger(0)
 
     private val logsLock = Any()
-    private val recentLogs = ArrayDeque<DnsLogItem>(40)
+    private val fullJournal = ArrayDeque<DnsLogItem>(256)
     private val listeners = CopyOnWriteArrayList<(VpnRuntimeSnapshot) -> Unit>()
 
     fun isRunning(): Boolean = runningFlag.get()
 
     fun setRunning(running: Boolean) {
         runningFlag.set(running)
-        if (!running) {
-            notifyListeners()
-        } else {
-            notifyListeners()
-        }
+        notifyListeners()
     }
 
     fun resetStats() {
@@ -53,7 +54,7 @@ object VpnStateBus {
         directHits.set(0)
         cacheHits.set(0)
         errCount.set(0)
-        synchronized(logsLock) { recentLogs.clear() }
+        synchronized(logsLock) { fullJournal.clear() }
         notifyListeners()
     }
 
@@ -80,28 +81,37 @@ object VpnStateBus {
             DnsCodec.TYPE_A -> "A"
             DnsCodec.TYPE_AAAA -> "AAAA"
             DnsCodec.TYPE_HTTPS -> "HTTPS"
+            DnsCodec.TYPE_SVCB -> "SVCB"
             else -> "T$qType"
         }
-        val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-        val item = DnsLogItem(ts, host, typeStr, route, ip, ms, ok)
+        val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+        val item = DnsLogItem(ts, host, typeStr, route, ip, ms, ok, fromCache)
         synchronized(logsLock) {
-            recentLogs.addFirst(item)
-            while (recentLogs.size > 25) {
-                recentLogs.removeLast()
+            fullJournal.addFirst(item)
+            while (fullJournal.size > MAX_JOURNAL_ENTRIES) {
+                fullJournal.removeLast()
             }
         }
         notifyListeners()
     }
 
+    /** Возвращает весь накопленный DNS-журнал в хронологическом порядке (от старых к новым) для экспорта в TXT. */
+    fun allJournalEntriesChronological(): List<DnsLogItem> {
+        return synchronized(logsLock) { fullJournal.toList().asReversed() }
+    }
+
     fun snapshot(): VpnRuntimeSnapshot {
-        val copy = synchronized(logsLock) { recentLogs.toList() }
+        val (recent, total) = synchronized(logsLock) {
+            fullJournal.take(UI_RECENT_LIMIT) to fullJournal.size
+        }
         return VpnRuntimeSnapshot(
             running = runningFlag.get(),
             smartDnsHits = smartHits.get(),
             directHits = directHits.get(),
             cacheHits = cacheHits.get(),
             errors = errCount.get(),
-            logs = copy
+            totalJournalCount = total,
+            logs = recent
         )
     }
 

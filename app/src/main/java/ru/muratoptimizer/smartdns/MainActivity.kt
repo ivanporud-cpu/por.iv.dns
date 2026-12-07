@@ -60,7 +60,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvIpv6State: TextView
     private lateinit var rowCustomDomains: LinearLayout
     private lateinit var tvDomainsSummary: TextView
+    private lateinit var tvDnsLogsHeader: TextView
     private lateinit var tvDnsLogs: TextView
+    private lateinit var btnDownloadJournal: TextView
+    private lateinit var btnDownloadLog: TextView
+    private lateinit var tvDiagLogsHeader: TextView
+    private lateinit var tvDiagLogs: TextView
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -80,11 +85,17 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { renderRuntime(snap) }
     }
 
+    private val diagListener: (List<String>, Int) -> Unit = { recent, total ->
+        runOnUiThread { renderDiagLogs(recent, total) }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
         settings = AppSettings.load(this)
+        DiagLogger.i("APP", "Открыт главный экран SmartDNS v1.1.1 (TV=${isTelevision()}, mode=${settings.mode}, doh=${settings.enabledProviderNames()})")
+        DiagLogger.logNetworkSnapshot(this, "APP_OPEN")
         bindViews()
         setupTvRemoteFocusAnimations()
         setupClicks()
@@ -109,11 +120,13 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         VpnStateBus.addListener(stateListener)
+        DiagLogger.addListener(diagListener)
     }
 
     override fun onStop() {
         super.onStop()
         VpnStateBus.removeListener(stateListener)
+        DiagLogger.removeListener(diagListener)
     }
 
     override fun onDestroy() {
@@ -155,13 +168,19 @@ class MainActivity : AppCompatActivity() {
         tvIpv6State = findViewById(R.id.tvIpv6State)
         rowCustomDomains = findViewById(R.id.rowCustomDomains)
         tvDomainsSummary = findViewById(R.id.tvDomainsSummary)
+        tvDnsLogsHeader = findViewById(R.id.tvDnsLogsHeader)
         tvDnsLogs = findViewById(R.id.tvDnsLogs)
+        btnDownloadJournal = findViewById(R.id.btnDownloadJournal)
+        btnDownloadLog = findViewById(R.id.btnDownloadLog)
+        tvDiagLogsHeader = findViewById(R.id.tvDiagLogsHeader)
+        tvDiagLogs = findViewById(R.id.tvDiagLogs)
     }
 
     private fun setupTvRemoteFocusAnimations() {
         val focusables: List<View> = listOf(
             btnPower, btnModeAll, btnModeList, btnTestGemini, btnClearCache,
-            rowGeohide, rowDnsAi, rowCustomDoh, rowAutoBoot, rowIpv6Block, rowCustomDomains
+            rowGeohide, rowDnsAi, rowCustomDoh, rowAutoBoot, rowIpv6Block, rowCustomDomains,
+            btnDownloadJournal, btnDownloadLog
         )
         for (v in focusables) {
             v.setOnFocusChangeListener { view, hasFocus ->
@@ -233,11 +252,14 @@ class MainActivity : AppCompatActivity() {
         btnClearCache.setOnClickListener {
             SmartDnsVpnService.clearCache(this)
             VpnStateBus.resetStats()
+            DiagLogger.i("APP", "Пользователь сбросил кэш и журнал DNS")
             tvTestResult.setTextColor(Color.parseColor("#34D399"))
             tvTestResult.text = "✓ Кэш SmartDNS и счётчики сброшены."
         }
 
         btnTestGemini.setOnClickListener { runStrategyAutoSelect() }
+        btnDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false) }
+        btnDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true) }
     }
 
     private fun requestStartVpn() {
@@ -336,6 +358,7 @@ class MainActivity : AppCompatActivity() {
         tvStatDirect.text = snap.directHits.toString()
         tvStatCache.text = snap.cacheHits.toString()
         tvStatErr.text = snap.errors.toString()
+        tvDnsLogsHeader.text = "ПОСЛЕДНИЕ DNS-ЗАПРОСЫ (в журнале: ${snap.totalJournalCount})"
 
         if (snap.logs.isEmpty()) {
             tvDnsLogs.text = if (snap.running) {
@@ -350,6 +373,61 @@ class MainActivity : AppCompatActivity() {
                 sb.append("${item.ts} $mark ${item.host} [${item.qType}] → ${item.route} (${item.ip}, ${item.ms}мс)\n")
             }
             tvDnsLogs.text = sb.toString().trimEnd()
+        }
+    }
+
+    private fun renderDiagLogs(recent: List<String>, total: Int) {
+        tvDiagLogsHeader.text = "ДИАГНОСТИЧЕСКИЙ ЛОГ (строк: $total)"
+        if (recent.isEmpty()) {
+            tvDiagLogs.text = "Лог событий (DoH, TLS, TUN, сеть) появится здесь…"
+        } else {
+            tvDiagLogs.text = recent.takeLast(10).joinToString("\n")
+        }
+    }
+
+    private fun exportReport(isFullDiagLog: Boolean) {
+        val btn = if (isFullDiagLog) btnDownloadLog else btnDownloadJournal
+        val origLabel = if (isFullDiagLog) "⬇ Скачать лог" else "⬇ Скачать журнал"
+        btn.isEnabled = false
+        btn.text = "Сохранение…"
+
+        val cfgSnap = settings
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                val txt = if (isFullDiagLog) {
+                    DiagLogger.buildDiagLogTxt(this@MainActivity, cfgSnap)
+                } else {
+                    DiagLogger.buildJournalTxt(this@MainActivity, cfgSnap)
+                }
+                val prefix = if (isFullDiagLog) "smartdns_diag_log" else "smartdns_dns_journal"
+                LogExporter.saveTextReport(this@MainActivity, prefix, txt)
+            }
+            btn.isEnabled = true
+            btn.text = origLabel
+
+            if (res.ok) {
+                val kb = String.format(java.util.Locale.US, "%.1f КБ", res.sizeBytes / 1024.0)
+                val title = if (isFullDiagLog) "Диагностический лог сохранён" else "DNS-журнал сохранён"
+                tvTestResult.setTextColor(Color.parseColor("#34D399"))
+                tvTestResult.text = "✓ $title ($kb):\n${res.displayPath}"
+                Toast.makeText(this@MainActivity, "Сохранено: ${res.displayPath}", Toast.LENGTH_LONG).show()
+
+                // На смартфоне предлагаем сразу отправить TXT-файл в 1 клик (удобно скинуть на анализ)
+                if (!isTelevision() && res.shareFile != null) {
+                    AlertDialog.Builder(this@MainActivity, R.style.TvDarkDialog)
+                        .setTitle(title)
+                        .setMessage("Файл ($kb) сохранён:\n${res.displayPath}\n\nХотите сразу отправить его?")
+                        .setPositiveButton("Поделиться") { _, _ ->
+                            LogExporter.shareFile(this@MainActivity, res.shareFile, title)
+                        }
+                        .setNegativeButton("ОК", null)
+                        .show()
+                }
+            } else {
+                tvTestResult.setTextColor(Color.parseColor("#F87171"))
+                tvTestResult.text = "✖ Не удалось сохранить файл: ${res.error}"
+                Toast.makeText(this@MainActivity, "Ошибка сохранения: ${res.error}", Toast.LENGTH_LONG).show()
+            }
         }
     }
 

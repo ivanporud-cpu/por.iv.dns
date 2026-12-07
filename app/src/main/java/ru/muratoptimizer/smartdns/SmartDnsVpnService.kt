@@ -43,25 +43,32 @@ class SmartDnsVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                DiagLogger.i("VPN", "Команда ACTION_STOP")
                 stopVpn()
                 return START_NOT_STICKY
             }
             ACTION_RELOAD -> {
-                currentSettings = AppSettings.load(this)
-                resolver.updatePinnedRoutes(AppSettings.loadRankedRoutes(this))
+                val cfg = AppSettings.load(this)
+                val pins = AppSettings.loadRankedRoutes(this)
+                currentSettings = cfg
+                resolver.updatePinnedRoutes(pins)
                 resolver.clearCache()
+                DiagLogger.i("VPN", "Перезагрузка настроек: mode=${cfg.mode}, doh=${cfg.enabledProviderNames()}, pins=${pins.size}")
                 if (running.get()) {
                     updateNotification()
                 }
                 return START_STICKY
             }
             ACTION_CLEAR_CACHE -> {
+                DiagLogger.i("VPN", "Сброс кэша DNS-резолвера")
                 resolver.clearCache()
                 return START_STICKY
             }
             else -> {
-                currentSettings = AppSettings.load(this)
-                resolver.updatePinnedRoutes(AppSettings.loadRankedRoutes(this))
+                val cfg = AppSettings.load(this)
+                val pins = AppSettings.loadRankedRoutes(this)
+                currentSettings = cfg
+                resolver.updatePinnedRoutes(pins)
                 if (!running.get()) {
                     startVpn()
                 } else {
@@ -74,6 +81,7 @@ class SmartDnsVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        DiagLogger.w("VPN", "Система отозвала разрешение VPN (onRevoke) — возможно включён другой VPN")
         stopVpn()
         super.onRevoke()
     }
@@ -103,14 +111,20 @@ class SmartDnsVpnService : VpnService() {
 
         val pfd = try {
             builder.establish()
-        } catch (_: Exception) {
+        } catch (exc: Exception) {
+            DiagLogger.e("VPN", "builder.establish() exception: ${exc.javaClass.simpleName}: ${exc.message}")
             null
         }
 
         if (pfd == null) {
+            DiagLogger.e("VPN", "builder.establish() вернул null — VPN не запущен")
             stopVpn()
             return
         }
+
+        val cfgStart = currentSettings ?: AppSettings.load(this)
+        DiagLogger.i("VPN", "TUN поднят: $VIRTUAL_CLIENT_IP/32, DNS=[$VIRTUAL_DNS_1, $VIRTUAL_DNS_2], mode=${cfgStart.mode}, doh=${cfgStart.enabledProviderNames()}")
+        DiagLogger.logNetworkSnapshot(this, "VPN_START")
 
         tunInterface = pfd
         running.set(true)
@@ -125,10 +139,14 @@ class SmartDnsVpnService : VpnService() {
 
         readerThread = Thread({
             val buf = ByteArray(2048)
+            var skippedNonUdpDns = 0
             while (running.get()) {
                 val len = try {
                     inputStream.read(buf)
-                } catch (_: Exception) {
+                } catch (exc: Exception) {
+                    if (running.get()) {
+                        DiagLogger.w("TUN", "Ошибка чтения TUN: ${exc.message}")
+                    }
                     -1
                 }
                 if (len <= 0) {
@@ -140,7 +158,16 @@ class SmartDnsVpnService : VpnService() {
                     }
                     continue
                 }
-                val parsed = Ipv4UdpPacket.parseUdpDns(buf, len) ?: continue
+                val parsed = Ipv4UdpPacket.parseUdpDns(buf, len)
+                if (parsed == null) {
+                    skippedNonUdpDns++
+                    if (skippedNonUdpDns <= 15 || skippedNonUdpDns % 50 == 0) {
+                        val ver = (buf[0].toInt() ushr 4) and 0x0F
+                        val proto = if (len > 9) (buf[9].toInt() and 0xFF) else -1
+                        DiagLogger.d("TUN", "Пропущен пакет #$skippedNonUdpDns: len=$len, ipVer=$ver, proto=$proto")
+                    }
+                    continue
+                }
                 pool.execute {
                     if (!running.get()) return@execute
                     val cfg = currentSettings ?: AppSettings.load(this)

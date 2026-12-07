@@ -358,7 +358,8 @@ class SmartDnsResolver(
                 s.connect(InetSocketAddress(ip, 443), 1200)
                 true
             }
-        } catch (_: Exception) {
+        } catch (exc: Exception) {
+            DiagLogger.w("ALIVE", "TCP:443 до $ip недоступен: ${exc.javaClass.simpleName}: ${exc.message}")
             false
         }
         livenessCache[ip] = LivenessEntry(alive, now)
@@ -459,18 +460,34 @@ class SmartDnsResolver(
             .header("User-Agent", "SmartDNS-AndroidTV/1.1")
             .post(queryWire.toRequestBody(dnsMediaType))
             .build()
+        val qHost = DnsCodec.parseQuestion(queryWire)?.qName ?: "?"
+        val tReq = System.nanoTime()
         return try {
             httpClient.newCall(req).execute().use { resp ->
+                val rMs = ((System.nanoTime() - tReq) / 1_000_000L).toInt()
                 if (resp.code == 429 || resp.code == 403) {
                     // Мягкая пауза 30 сек при rate-limit, чтобы не усугублять временный бан IP
                     providerCooldownUntil[provider.name] = System.currentTimeMillis() + 30_000L
+                    DiagLogger.w("DOH", "${provider.name} HTTP ${resp.code} для $qHost (${rMs}мс) -> cooldown 30с")
                     return null
                 }
-                if (!resp.isSuccessful) return null
+                if (!resp.isSuccessful) {
+                    DiagLogger.w("DOH", "${provider.name} HTTP ${resp.code} для $qHost (${rMs}мс)")
+                    return null
+                }
                 val body = resp.body?.bytes()
-                if (body != null && body.size >= 12) body else null
+                if (body != null && body.size >= 12) {
+                    val ips = DnsCodec.parseAnswerIpv4s(body)
+                    DiagLogger.d("DOH", "${provider.name} OK ${rMs}мс $qHost -> [${ips.joinToString(",")}]")
+                    body
+                } else {
+                    DiagLogger.w("DOH", "${provider.name} пустой DNS-ответ для $qHost (${body?.size ?: 0} Б)")
+                    null
+                }
             }
-        } catch (_: Exception) {
+        } catch (exc: Exception) {
+            val rMs = ((System.nanoTime() - tReq) / 1_000_000L).toInt()
+            DiagLogger.w("DOH", "${provider.name} ошибка для $qHost (${rMs}мс): ${exc.javaClass.simpleName}: ${exc.message}")
             null
         } finally {
             dohSemaphore.release()
@@ -493,7 +510,9 @@ class SmartDnsResolver(
                 if (recvPkt.length >= 12) {
                     return recvBuf.copyOf(recvPkt.length)
                 }
-            } catch (_: Exception) {
+            } catch (exc: Exception) {
+                val qHost = DnsCodec.parseQuestion(queryWire)?.qName ?: "?"
+                DiagLogger.w("UDP", "Прямой DNS $srv не ответил для $qHost: ${exc.javaClass.simpleName}: ${exc.message}")
             } finally {
                 try {
                     sock?.close()

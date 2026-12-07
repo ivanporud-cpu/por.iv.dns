@@ -412,11 +412,12 @@
 
         <!-- Живой журнал DNS -->
         <TextView
+            android:id="@+id/tvDnsLogsHeader"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:layout_marginBottom="6dp"
-            android:text="ПОСЛЕДНИЕ DNS-ЗАПРОСЫ"
+            android:text="ПОСЛЕДНИЕ DNS-ЗАПРОСЫ (0)"
             android:textColor="@color/text_muted"
             android:textSize="11sp"
             android:textStyle="bold" />
@@ -427,11 +428,77 @@
             android:layout_height="wrap_content"
             android:background="@drawable/bg_panel"
             android:fontFamily="monospace"
-            android:minHeight="96dp"
+            android:minHeight="90dp"
             android:padding="10dp"
             android:text="Ожидание включения SmartDNS…"
             android:textColor="@color/text_secondary"
             android:textSize="11sp" />
+
+        <!-- Кнопки сохранения журнала и подробного диагностического лога в TXT -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnDownloadJournal"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_focus_item"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
+                android:text="⬇ Скачать журнал"
+                android:textColor="#38BDF8"
+                android:textSize="12.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnDownloadLog"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_focus_item"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
+                android:text="⬇ Скачать лог"
+                android:textColor="#34D399"
+                android:textSize="12.5sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Подробный диагностический лог (DoH, TLS, TUN, сеть) -->
+        <TextView
+            android:id="@+id/tvDiagLogsHeader"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:layout_marginBottom="6dp"
+            android:text="ДИАГНОСТИЧЕСКИЙ ЛОГ (0)"
+            android:textColor="@color/text_muted"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvDiagLogs"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_panel"
+            android:fontFamily="monospace"
+            android:minHeight="84dp"
+            android:padding="10dp"
+            android:text="Лог событий (DoH, TLS, TUN, сеть) появится здесь…"
+            android:textColor="@color/text_secondary"
+            android:textSize="10.5sp" />
 
         <TextView
             android:layout_width="match_parent"

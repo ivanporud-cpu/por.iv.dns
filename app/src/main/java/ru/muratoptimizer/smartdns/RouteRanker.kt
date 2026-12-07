@@ -89,6 +89,7 @@ object RouteRanker {
         onProgress: (String) -> Unit
     ): RouteDiscoveryReport {
         val tAll = System.nanoTime()
+        DiagLogger.i("RANK", "Старт автоподбора: providers=${settings.enabledProviderNames()}, customDoh=${settings.customDohUrl.ifBlank { "none" }}")
         val rankedList = mutableListOf<RankedHost>()
         var failures = mutableListOf<HostRankFailure>()
         val triedByHost = HashMap<String, List<Pair<String, String>>>()
@@ -116,8 +117,10 @@ object RouteRanker {
             if (okIps.isNotEmpty()) {
                 val top = okIps.take(MAX_FALLBACKS)
                 rankedList.add(RankedHost(target.host, top, System.currentTimeMillis()))
+                DiagLogger.i("RANK", "✓ ${target.host}: ${okIps.size}/${candidates.size} OK, топ=${top.joinToString(",") { "${it.ip}(${it.rttMs}ms)" }}")
                 onProgress("✓ ${target.label}: прошли ${okIps.size}/${candidates.size}, лучший ${top.first().rttMs} мс (${top.first().ip})")
             } else {
+                DiagLogger.w("RANK", "✖ ${target.host}: 0/${candidates.size} OK, стадия=${failStage.name}, err=$sampleErr")
                 failures.add(HostRankFailure(target.host, target.label, candidates.size, failStage, sampleErr))
             }
         }
@@ -225,8 +228,10 @@ object RouteRanker {
                     null
                 } ?: continue
                 if (res.ok) {
+                    DiagLogger.d("PROBE", "OK  ${target.host} via ${res.ip} (${res.provider}) ${res.rttMs}мс")
                     passed.add(RankedIp(res.ip, res.rttMs, res.provider))
                 } else {
+                    DiagLogger.d("PROBE", "ERR ${target.host} via ${res.ip} (${res.provider}) [${res.stage.name}] ${res.error}")
                     if (res.stage.ordinal >= furthest.ordinal) {
                         furthest = res.stage
                         if (res.error.isNotBlank()) sampleErr = res.error
