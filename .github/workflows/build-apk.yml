@@ -26,7 +26,20 @@ jobs:
         with:
           gradle-version: 8.7
 
+      - name: Prepare optional custom keystore from GitHub Secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > app/custom_release.keystore
+            echo "SIGNING_KEYSTORE_PATH=custom_release.keystore" >> "$GITHUB_ENV"
+          fi
+
       - name: Build Debug and Release APK
+        env:
+          SIGNING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle assembleDebug assembleRelease --no-daemon --stacktrace
 
       - name: Upload Debug APK
@@ -56,6 +69,6 @@ jobs:
           else
             gh release create "${TAG}" "${APK_NAMED}" \
               --title "SmartDNS Bypass ${TAG}" \
-              --notes "Автоматическая сборка SmartDNS Bypass ${TAG} для Android и Android TV." \
+              --notes "Автоматическая сборка SmartDNS Bypass ${TAG} для Android и Android TV (постоянная подпись APK для обновлений поверх)." \
               --latest
           fi

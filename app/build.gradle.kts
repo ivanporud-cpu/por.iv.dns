@@ -7,6 +7,11 @@ val envGithubRepo = (System.getenv("GITHUB_REPOSITORY") ?: "").trim()
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
 
+val signingStorePath = (System.getenv("SIGNING_KEYSTORE_PATH") ?: "").trim()
+val signingStorePass = System.getenv("SIGNING_STORE_PASSWORD").takeIf { !it.isNullOrBlank() } ?: "smartdns2026"
+val signingKeyAlias = System.getenv("SIGNING_KEY_ALIAS").takeIf { !it.isNullOrBlank() } ?: "smartdns"
+val signingKeyPass = System.getenv("SIGNING_KEY_PASSWORD").takeIf { !it.isNullOrBlank() } ?: "smartdns2026"
+
 android {
     namespace = "ru.muratoptimizer.smartdns"
     compileSdk = 35
@@ -15,8 +20,8 @@ android {
         applicationId = "ru.muratoptimizer.smartdns"
         minSdk = 24
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.1.3"
+        versionCode = 7
+        versionName = "1.1.4"
 
         buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"$envGithubRepo\"")
     }
@@ -25,15 +30,35 @@ android {
         buildConfig = true
     }
 
+    signingConfigs {
+        create("stable") {
+            storeFile = if (signingStorePath.isNotEmpty()) {
+                file(signingStorePath)
+            } else {
+                file("smartdns_signing.keystore")
+            }
+            storePassword = signingStorePass
+            keyAlias = signingKeyAlias
+            keyPassword = signingKeyPass
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
+    }
+
     buildTypes {
+        debug {
+            // Единый постоянный ключ подписи: обновления между debug/release и CI-сборками не конфликтуют
+            signingConfig = signingConfigs.getByName("stable")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Подписываем debug-ключом по умолчанию, чтобы release APK ставился сразу на любой ТВ/смартфон
-            signingConfig = signingConfigs.getByName("debug")
+            // Постоянный ключ подписи проекта — каждый новый билд GitHub Actions ставится поверх старого без удаления
+            signingConfig = signingConfigs.getByName("stable")
         }
     }
 
