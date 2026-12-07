@@ -1,0 +1,453 @@
+package ru.muratoptimizer.smartdns
+
+import android.Manifest
+import android.app.Activity
+import android.app.UiModeManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.View
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : AppCompatActivity() {
+
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var settings: SettingsSnapshot
+
+    private lateinit var tvHeaderStatus: TextView
+    private lateinit var btnPower: LinearLayout
+    private lateinit var tvPowerTitle: TextView
+    private lateinit var tvPowerSub: TextView
+    private lateinit var tvStatSmart: TextView
+    private lateinit var tvStatDirect: TextView
+    private lateinit var tvStatCache: TextView
+    private lateinit var tvStatErr: TextView
+
+    private lateinit var btnModeAll: TextView
+    private lateinit var btnModeList: TextView
+    private lateinit var btnTestGemini: TextView
+    private lateinit var btnClearCache: TextView
+    private lateinit var tvTestResult: TextView
+
+    private lateinit var rowGeohide: LinearLayout
+    private lateinit var tvGeohideState: TextView
+    private lateinit var rowDnsAi: LinearLayout
+    private lateinit var tvDnsAiState: TextView
+    private lateinit var rowCustomDoh: LinearLayout
+    private lateinit var tvCustomDohVal: TextView
+
+    private lateinit var rowAutoBoot: LinearLayout
+    private lateinit var tvAutoBootState: TextView
+    private lateinit var rowIpv6Block: LinearLayout
+    private lateinit var tvIpv6State: TextView
+    private lateinit var rowCustomDomains: LinearLayout
+    private lateinit var tvDomainsSummary: TextView
+    private lateinit var tvDnsLogs: TextView
+
+    private val vpnPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            SmartDnsVpnService.startService(this)
+        } else {
+            Toast.makeText(this, "Нужно разрешить локальный VPN для перехвата DNS", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    private val stateListener: (VpnRuntimeSnapshot) -> Unit = { snap ->
+        runOnUiThread { renderRuntime(snap) }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        settings = AppSettings.load(this)
+        bindViews()
+        setupTvRemoteFocusAnimations()
+        setupClicks()
+        renderSettings()
+        renderRuntime(VpnStateBus.snapshot())
+
+        // Запрашиваем разрешение на уведомления (Android 13+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
+        // Ставим начальный фокус пульта прямо на главную кнопку питания
+        btnPower.post { btnPower.requestFocus() }
+
+        if (intent?.getBooleanExtra("auto_start_vpn", false) == true && !VpnStateBus.isRunning()) {
+            requestStartVpn()
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        VpnStateBus.addListener(stateListener)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        VpnStateBus.removeListener(stateListener)
+    }
+
+    override fun onDestroy() {
+        uiScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun isTelevision(): Boolean {
+        val uiModeMgr = getSystemService(UiModeManager::class.java)
+        return uiModeMgr?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+    }
+
+    private fun bindViews() {
+        tvHeaderStatus = findViewById(R.id.tvHeaderStatus)
+        btnPower = findViewById(R.id.btnPower)
+        tvPowerTitle = findViewById(R.id.tvPowerTitle)
+        tvPowerSub = findViewById(R.id.tvPowerSub)
+        tvStatSmart = findViewById(R.id.tvStatSmart)
+        tvStatDirect = findViewById(R.id.tvStatDirect)
+        tvStatCache = findViewById(R.id.tvStatCache)
+        tvStatErr = findViewById(R.id.tvStatErr)
+
+        btnModeAll = findViewById(R.id.btnModeAll)
+        btnModeList = findViewById(R.id.btnModeList)
+        btnTestGemini = findViewById(R.id.btnTestGemini)
+        btnClearCache = findViewById(R.id.btnClearCache)
+        tvTestResult = findViewById(R.id.tvTestResult)
+
+        rowGeohide = findViewById(R.id.rowGeohide)
+        tvGeohideState = findViewById(R.id.tvGeohideState)
+        rowDnsAi = findViewById(R.id.rowDnsAi)
+        tvDnsAiState = findViewById(R.id.tvDnsAiState)
+        rowCustomDoh = findViewById(R.id.rowCustomDoh)
+        tvCustomDohVal = findViewById(R.id.tvCustomDohVal)
+
+        rowAutoBoot = findViewById(R.id.rowAutoBoot)
+        tvAutoBootState = findViewById(R.id.tvAutoBootState)
+        rowIpv6Block = findViewById(R.id.rowIpv6Block)
+        tvIpv6State = findViewById(R.id.tvIpv6State)
+        rowCustomDomains = findViewById(R.id.rowCustomDomains)
+        tvDomainsSummary = findViewById(R.id.tvDomainsSummary)
+        tvDnsLogs = findViewById(R.id.tvDnsLogs)
+    }
+
+    private fun setupTvRemoteFocusAnimations() {
+        val focusables: List<View> = listOf(
+            btnPower, btnModeAll, btnModeList, btnTestGemini, btnClearCache,
+            rowGeohide, rowDnsAi, rowCustomDoh, rowAutoBoot, rowIpv6Block, rowCustomDomains
+        )
+        for (v in focusables) {
+            v.setOnFocusChangeListener { view, hasFocus ->
+                val scale = if (hasFocus) 1.025f else 1.0f
+                view.animate().scaleX(scale).scaleY(scale).setDuration(110).start()
+                view.elevation = if (hasFocus) 10f else 0f
+            }
+            // Поддержка кнопки OK / Enter на любом пульте Android TV
+            v.setOnKeyListener { view, keyCode, event ->
+                if (event.action == KeyEvent.ACTION_UP &&
+                    (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
+                ) {
+                    view.performClick()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    private fun setupClicks() {
+        btnPower.setOnClickListener {
+            if (VpnStateBus.isRunning()) {
+                SmartDnsVpnService.stopService(this)
+            } else {
+                requestStartVpn()
+            }
+        }
+
+        btnModeAll.setOnClickListener {
+            updateSettings(settings.copy(mode = AppSettings.MODE_ALL_EXCEPT_RU))
+        }
+
+        btnModeList.setOnClickListener {
+            updateSettings(settings.copy(mode = AppSettings.MODE_SMART_LIST))
+        }
+
+        rowGeohide.setOnClickListener {
+            val next = !settings.useGeohide
+            if (!next && !settings.useDnsAi && settings.customDohUrl.isBlank()) {
+                Toast.makeText(this, "Должен остаться хотя бы один DoH-провайдер", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            updateSettings(settings.copy(useGeohide = next))
+        }
+
+        rowDnsAi.setOnClickListener {
+            val next = !settings.useDnsAi
+            if (!next && !settings.useGeohide && settings.customDohUrl.isBlank()) {
+                Toast.makeText(this, "Должен остаться хотя бы один DoH-провайдер", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            updateSettings(settings.copy(useDnsAi = next))
+        }
+
+        rowCustomDoh.setOnClickListener { showCustomDohDialog() }
+
+        rowAutoBoot.setOnClickListener {
+            updateSettings(settings.copy(autoStartOnBoot = !settings.autoStartOnBoot))
+        }
+
+        rowIpv6Block.setOnClickListener {
+            updateSettings(settings.copy(blockIpv6OnSmartDns = !settings.blockIpv6OnSmartDns))
+        }
+
+        rowCustomDomains.setOnClickListener { showDomainsAndPacksDialog() }
+
+        btnClearCache.setOnClickListener {
+            SmartDnsVpnService.clearCache(this)
+            VpnStateBus.resetStats()
+            tvTestResult.setTextColor(Color.parseColor("#34D399"))
+            tvTestResult.text = "✓ Кэш SmartDNS и счётчики сброшены."
+        }
+
+        btnTestGemini.setOnClickListener { runDiagnosticTest("gemini.google.com") }
+    }
+
+    private fun requestStartVpn() {
+        val prepareIntent = try {
+            VpnService.prepare(this)
+        } catch (exc: Exception) {
+            tvTestResult.setTextColor(Color.parseColor("#F87171"))
+            tvTestResult.text = "✖ Прошивка ТВ не поддерживает стандартный VpnService: ${exc.message}"
+            return
+        }
+        if (prepareIntent != null) {
+            vpnPermissionLauncher.launch(prepareIntent)
+        } else {
+            SmartDnsVpnService.startService(this)
+        }
+    }
+
+    private fun updateSettings(next: SettingsSnapshot) {
+        settings = next
+        AppSettings.save(this, next)
+        renderSettings()
+        SmartDnsVpnService.reloadConfig(this)
+    }
+
+    private fun renderSettings() {
+        val isAll = settings.mode == AppSettings.MODE_ALL_EXCEPT_RU
+        btnModeAll.setBackgroundResource(if (isAll) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnModeList.setBackgroundResource(if (!isAll) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+
+        setToggleLabel(tvGeohideState, settings.useGeohide)
+        setToggleLabel(tvDnsAiState, settings.useDnsAi)
+        setToggleLabel(tvAutoBootState, settings.autoStartOnBoot)
+        setToggleLabel(tvIpv6State, settings.blockIpv6OnSmartDns)
+
+        tvCustomDohVal.text = if (settings.customDohUrl.isBlank()) {
+            "Не задан (нажмите OK, чтобы указать)"
+        } else {
+            settings.customDohUrl
+        }
+
+        val activePacks = mutableListOf<String>()
+        if (settings.packGoogleAi) activePacks.add("Google AI")
+        if (settings.packOpenAi) activePacks.add("ChatGPT")
+        if (settings.packClaude) activePacks.add("Claude")
+        if (settings.packDevAi) activePacks.add("Другие AI")
+        val packsStr = if (activePacks.isEmpty()) "наборы выкл." else activePacks.joinToString(", ")
+        tvDomainsSummary.text = "$packsStr · своих доменов: ${settings.customDomains.size}"
+    }
+
+    private fun setToggleLabel(tv: TextView, enabled: Boolean) {
+        tv.text = if (enabled) "ВКЛ" else "ВЫКЛ"
+        tv.setTextColor(Color.parseColor(if (enabled) "#34D399" else "#667B9C"))
+    }
+
+    private fun renderRuntime(snap: VpnRuntimeSnapshot) {
+        val modeShort = if (settings.mode == AppSettings.MODE_ALL_EXCEPT_RU) "Все зарубежные" else "По списку"
+        val provShort = settings.enabledProviderNames().joinToString(" + ")
+
+        if (snap.running) {
+            btnPower.setBackgroundResource(R.drawable.bg_power_on)
+            tvPowerTitle.text = "SMARTDNS АКТИВЕН (ВЫКЛЮЧИТЬ)"
+            tvPowerSub.text = "$provShort · $modeShort · 10.215.0.2"
+            tvHeaderStatus.text = "● Активен · $provShort"
+            tvHeaderStatus.setTextColor(Color.parseColor("#34D399"))
+        } else {
+            btnPower.setBackgroundResource(R.drawable.bg_power_off)
+            tvPowerTitle.text = "ВКЛЮЧИТЬ SMARTDNS"
+            tvPowerSub.text = if (isTelevision()) {
+                "Нажмите OK на пульте для запуска ($provShort)"
+            } else {
+                "Нажмите, чтобы включить ($provShort · $modeShort)"
+            }
+            tvHeaderStatus.text = if (isTelevision()) {
+                "Выключен · Управление с пульта (▲▼◄► + OK)"
+            } else {
+                "Выключен · трафик напрямую"
+            }
+            tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
+        }
+
+        tvStatSmart.text = snap.smartDnsHits.toString()
+        tvStatDirect.text = snap.directHits.toString()
+        tvStatCache.text = snap.cacheHits.toString()
+        tvStatErr.text = snap.errors.toString()
+
+        if (snap.logs.isEmpty()) {
+            tvDnsLogs.text = if (snap.running) {
+                "SmartDNS работает. Откройте браузер или приложение — запросы появятся здесь."
+            } else {
+                "Ожидание включения SmartDNS…"
+            }
+        } else {
+            val sb = StringBuilder()
+            for (item in snap.logs.take(10)) {
+                val mark = if (item.ok) "✓" else "✖"
+                sb.append("${item.ts} $mark ${item.host} [${item.qType}] → ${item.route} (${item.ip}, ${item.ms}мс)
+")
+            }
+            tvDnsLogs.text = sb.toString().trimEnd()
+        }
+    }
+
+    private fun runDiagnosticTest(host: String) {
+        btnTestGemini.isEnabled = false
+        tvTestResult.setTextColor(Color.parseColor("#93A7C6"))
+        tvTestResult.text = "Проверяю $host через ${settings.enabledProviderNames().joinToString(", ")} + TLS…"
+
+        val cfgSnap = settings
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                SmartDnsResolver().testDomain(host, cfgSnap)
+            }
+            btnTestGemini.isEnabled = true
+            if (res.ok) {
+                val tag = if (res.substituted) "SmartDNS-релей ✓" else "Прямой IP"
+                tvTestResult.setTextColor(Color.parseColor("#34D399"))
+                tvTestResult.text =
+                    "✓ ${res.host} доступен за ${res.totalMs} мс!
+" +
+                    "IP: ${res.ip} (${res.provider}, $tag) · DNS ${res.dnsMs} мс · TLS ${res.tlsMs} мс"
+            } else {
+                tvTestResult.setTextColor(Color.parseColor("#F87171"))
+                tvTestResult.text = "✖ ${res.error}"
+            }
+        }
+    }
+
+    private fun showCustomDohDialog() {
+        val input = EditText(this).apply {
+            setText(settings.customDohUrl)
+            hint = "https://example.com/dns-query|1.2.3.4"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#667B9C"))
+            setPadding(36, 28, 36, 28)
+        }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Свой DoH-сервер")
+            .setMessage("Введите HTTPS DoH URL (необязательно с bootstrap IP через |). Оставьте пустым для отключения.")
+            .setView(input)
+            .setPositiveButton("Сохранить") { _, _ ->
+                updateSettings(settings.copy(customDohUrl = input.text.toString().trim()))
+            }
+            .setNeutralButton("Очистить") { _, _ ->
+                updateSettings(settings.copy(customDohUrl = ""))
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun showDomainsAndPacksDialog() {
+        val items = arrayOf(
+            "Набор: Google Gemini / AI Studio / NotebookLM",
+            "Набор: ChatGPT / OpenAI / Sora",
+            "Набор: Claude / Anthropic",
+            "Набор: Copilot / Cursor / Perplexity / Grok / Spotify"
+        )
+        val checked = booleanArrayOf(
+            settings.packGoogleAi,
+            settings.packOpenAi,
+            settings.packClaude,
+            settings.packDevAi
+        )
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Наборы доменов (для режима «По списку»)")
+            .setMultiChoiceItems(items, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+            }
+            .setPositiveButton("Применить") { _, _ ->
+                updateSettings(
+                    settings.copy(
+                        packGoogleAi = checked[0],
+                        packOpenAi = checked[1],
+                        packClaude = checked[2],
+                        packDevAi = checked[3]
+                    )
+                )
+            }
+            .setNeutralButton("+ Свой домен") { _, _ ->
+                showAddCustomDomainDialog()
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun showAddCustomDomainDialog() {
+        val input = EditText(this).apply {
+            hint = "например: deepmind.google"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#667B9C"))
+            setPadding(36, 28, 36, 28)
+        }
+        val existing = if (settings.customDomains.isEmpty()) {
+            "Своих доменов пока нет."
+        } else {
+            "Текущие: " + settings.customDomains.joinToString(", ")
+        }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Добавить свой домен")
+            .setMessage(existing)
+            .setView(input)
+            .setPositiveButton("Добавить") { _, _ ->
+                val d = SettingsSnapshot.normalizeDomain(input.text.toString())
+                if (d.isNotEmpty()) {
+                    updateSettings(settings.copy(customDomains = settings.customDomains + d))
+                }
+            }
+            .setNeutralButton("Очистить свои") { _, _ ->
+                updateSettings(settings.copy(customDomains = emptySet()))
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+}
