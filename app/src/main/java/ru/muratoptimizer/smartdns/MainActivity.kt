@@ -237,7 +237,7 @@ class MainActivity : AppCompatActivity() {
             tvTestResult.text = "✓ Кэш SmartDNS и счётчики сброшены."
         }
 
-        btnTestGemini.setOnClickListener { runDiagnosticTest("gemini.google.com") }
+        btnTestGemini.setOnClickListener { runStrategyAutoSelect() }
     }
 
     private fun requestStartVpn() {
@@ -285,6 +285,20 @@ class MainActivity : AppCompatActivity() {
         if (settings.packDevAi) activePacks.add("Другие AI")
         val packsStr = if (activePacks.isEmpty()) "наборы выкл." else activePacks.joinToString(", ")
         tvDomainsSummary.text = "$packsStr · своих доменов: ${settings.customDomains.size}"
+        renderPinnedSummaryIfIdle()
+    }
+
+    private fun renderPinnedSummaryIfIdle() {
+        if (!btnTestGemini.isEnabled) return
+        val pins = AppSettings.loadRankedRoutes(this)
+        if (pins.isEmpty()) {
+            tvTestResult.setTextColor(Color.parseColor("#93A7C6"))
+            tvTestResult.text = "Нажмите «Автоподбор», чтобы перебрать DoH + 10 релеев GeoHide (TCP→TLS→HTTP) и закрепить топ-3 быстрых IP."
+        } else {
+            val lead = pins["gemini.google.com"]?.ips?.firstOrNull() ?: pins.values.first().ips.first()
+            tvTestResult.setTextColor(Color.parseColor("#34D399"))
+            tvTestResult.text = "✓ Закреплено маршрутов: ${pins.size}/${RouteRanker.CORE_TARGETS.size} · лучший: ${lead.ip} (${lead.rttMs} мс, ${lead.provider})"
+        }
     }
 
     private fun setToggleLabel(tv: TextView, enabled: Boolean) {
@@ -339,27 +353,69 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun runDiagnosticTest(host: String) {
+    private fun runStrategyAutoSelect() {
         btnTestGemini.isEnabled = false
-        tvTestResult.setTextColor(Color.parseColor("#93A7C6"))
-        tvTestResult.text = "Проверяю $host через ${settings.enabledProviderNames().joinToString(", ")} + TLS…"
+        btnTestGemini.text = "Подбор…"
+        tvTestResult.setTextColor(Color.parseColor("#38BDF8"))
+        tvTestResult.text = "Запуск перебора стратегий (DoH + 10 релеев GeoHide → TCP → TLS → HTTP)…"
 
         val cfgSnap = settings
+        val prevPins = AppSettings.loadRankedRoutes(this)
+
         uiScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                SmartDnsResolver().testDomain(host, cfgSnap)
+            val report = withContext(Dispatchers.IO) {
+                val r = SmartDnsResolver()
+                RouteRanker.discoverAndRank(
+                    resolver = r,
+                    settings = cfgSnap,
+                    previousPins = prevPins,
+                    onProgress = { msg ->
+                        runOnUiThread {
+                            tvTestResult.setTextColor(Color.parseColor("#93A7C6"))
+                            tvTestResult.text = msg
+                        }
+                    }
+                )
             }
+
             btnTestGemini.isEnabled = true
-            if (res.ok) {
-                val tag = if (res.substituted) "SmartDNS-релей ✓" else "Прямой IP"
-                tvTestResult.setTextColor(Color.parseColor("#34D399"))
-                tvTestResult.text =
-                    "✓ ${res.host} доступен за ${res.totalMs} мс!\n" +
-                    "IP: ${res.ip} (${res.provider}, $tag) · DNS ${res.dnsMs} мс · TLS ${res.tlsMs} мс"
-            } else {
-                tvTestResult.setTextColor(Color.parseColor("#F87171"))
-                tvTestResult.text = "✖ ${res.error}"
+            btnTestGemini.text = "Автоподбор"
+
+            if (report.ranked.isNotEmpty()) {
+                // Объединяем новые рабочие пины с уже сохранёнными, не затирая исправные хосты
+                val merged = LinkedHashMap<String, RankedHost>(prevPins)
+                for (rh in report.ranked) {
+                    merged[rh.host] = rh
+                }
+                AppSettings.saveRankedRoutes(this@MainActivity, merged.values.toList())
+                SmartDnsVpnService.reloadConfig(this@MainActivity)
             }
+
+            val sb = StringBuilder()
+            if (report.ranked.isNotEmpty()) {
+                sb.append("✓ Автоподбор завершён за ${report.totalMs} мс (закреплено ${report.ranked.size}/${RouteRanker.CORE_TARGETS.size}):\n")
+                for (rh in report.ranked) {
+                    val best = rh.ips.first()
+                    sb.append("• ${rh.host}: ${best.ip} (${best.rttMs} мс, резерв: ${rh.ips.size})\n")
+                }
+            }
+            if (report.failures.isNotEmpty()) {
+                val firstFail = report.failures.first()
+                sb.append("⚠ Не прошли (${report.failures.size}): ")
+                sb.append(report.failures.joinToString(", ") { "${it.label} [${it.stage.label}]" })
+                sb.append("\nСовет: ${firstFail.stage.advice}")
+            }
+
+            tvTestResult.setTextColor(
+                Color.parseColor(
+                    when {
+                        report.ranked.isNotEmpty() && report.failures.isEmpty() -> "#34D399"
+                        report.ranked.isNotEmpty() -> "#FBBF24"
+                        else -> "#F87171"
+                    }
+                )
+            )
+            tvTestResult.text = sb.toString().trimEnd()
         }
     }
 

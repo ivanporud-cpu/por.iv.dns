@@ -223,7 +223,7 @@
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center"
-                android:text="Тест Gemini"
+                android:text="Автоподбор"
                 android:textColor="#34D399"
                 android:textSize="13sp"
                 android:textStyle="bold" />

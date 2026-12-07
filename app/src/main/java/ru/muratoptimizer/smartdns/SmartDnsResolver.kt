@@ -8,35 +8,22 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
 
 data class DohProviderSpec(
     val name: String,
     val url: String,
     val host: String,
     val bootstrapIps: List<String>
-)
-
-data class DomainTestResult(
-    val ok: Boolean,
-    val host: String,
-    val ip: String = "",
-    val provider: String = "",
-    val substituted: Boolean = false,
-    val dnsMs: Int = 0,
-    val tlsMs: Int = 0,
-    val totalMs: Int = 0,
-    val cipher: String = "",
-    val error: String = ""
 )
 
 class SmartDnsResolver(
@@ -50,9 +37,27 @@ class SmartDnsResolver(
         val firstIp: String
     )
 
+    private data class LivenessEntry(
+        val alive: Boolean,
+        val checkedAtMs: Long
+    )
+
     private val dnsCache = ConcurrentHashMap<String, CacheEntry>()
     private val inflightLocks = ConcurrentHashMap<String, Any>()
-    private val cacheTtlMs = 180_000L
+    private val livenessCache = ConcurrentHashMap<String, LivenessEntry>()
+    private val providerCooldownUntil = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var pinnedRoutes: Map<String, RankedHost> = emptyMap()
+
+    // Ограничиваем параллельные запросы к DoH (макс. 4 одновременно), чтобы шквал запросов приложения Gemini не вызывал 429/бан
+    private val dohSemaphore = Semaphore(4, true)
+    private val racePool = Executors.newCachedThreadPool()
+
+    private val freshTtlMs = 300_000L   // 5 минут свежий кэш
+    private val staleTtlMs = 600_000L   // до 10 минут аварийный stale-ответ при сбое DoH
+    private val livenessAliveTtlMs = 60_000L
+    private val livenessDeadTtlMs = 20_000L
     private val dnsMediaType = "application/dns-message".toMediaType()
 
     private val protectedSocketFactory = object : SocketFactory() {
@@ -79,9 +84,9 @@ class SmartDnsResolver(
     private val bootstrapMap = ConcurrentHashMap<String, List<InetAddress>>()
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .writeTimeout(4, TimeUnit.SECONDS)
+        .connectTimeout(3500, TimeUnit.MILLISECONDS)
+        .readTimeout(3500, TimeUnit.MILLISECONDS)
+        .writeTimeout(3500, TimeUnit.MILLISECONDS)
         .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
         .socketFactory(protectedSocketFactory)
         .dns(object : Dns {
@@ -96,6 +101,10 @@ class SmartDnsResolver(
     init {
         registerBootstrap("eu.geohide.ru", listOf("217.60.245.219", "217.60.245.233"))
         registerBootstrap("dns.dns-ai.ru", listOf("45.151.102.219", "194.87.196.13"))
+    }
+
+    fun updatePinnedRoutes(routes: Map<String, RankedHost>) {
+        pinnedRoutes = routes
     }
 
     private fun registerBootstrap(host: String, ips: List<String>) {
@@ -113,6 +122,8 @@ class SmartDnsResolver(
 
     fun clearCache() {
         dnsCache.clear()
+        livenessCache.clear()
+        providerCooldownUntil.clear()
     }
 
     fun buildProviderList(settings: SettingsSnapshot): List<DohProviderSpec> {
@@ -157,16 +168,51 @@ class SmartDnsResolver(
         return out
     }
 
+    /**
+     * Параллельный сбор всех IP-кандидатов со всех включённых DoH-провайдеров (используется в RouteRanker).
+     */
+    fun collectCandidateIpsParallel(host: String, settings: SettingsSnapshot): List<Pair<String, String>> {
+        val providers = buildProviderList(settings)
+        val query = DnsCodec.buildQueryPacket(host, DnsCodec.TYPE_A)
+        val tasks = providers.map { prov ->
+            Callable {
+                val ans = queryDohOnce(prov, query, ignoreCooldown = true)
+                val ips = if (ans != null) DnsCodec.parseAnswerIpv4s(ans) else emptyList()
+                prov.name to ips
+            }
+        }
+        val out = mutableListOf<Pair<String, String>>()
+        val seen = HashSet<String>()
+        try {
+            val futures = racePool.invokeAll(tasks, 4200L, TimeUnit.MILLISECONDS)
+            for (f in futures) {
+                if (f.isCancelled) continue
+                val pair = try {
+                    f.get()
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                for (ip in pair.second) {
+                    if (seen.add(ip)) {
+                        out.add(ip to pair.first)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
     fun resolvePacket(queryWire: ByteArray, settings: SettingsSnapshot): ByteArray {
         val q = DnsCodec.parseQuestion(queryWire) ?: return DnsCodec.buildServFailResponse(queryWire)
         val host = q.qName
         val t0 = System.nanoTime()
         val useSmart = settings.shouldRouteViaSmartDns(host)
 
-        // 1) Прямые домены (.ru / .рф / gstatic.com / LAN) — быстрый прямой UDP-запрос мимо SmartDNS
+        // 1) Прямые домены (.ru / .рф / gstatic.com / телеметрия Android / LAN) — быстрый прямой UDP-запрос
         if (!useSmart) {
             val cacheKey = "dir:$host:${q.qType}"
-            val cached = getValidCache(cacheKey)
+            val cached = getFreshCache(cacheKey)
             if (cached != null) {
                 VpnStateBus.recordEvent(host, q.qType, "DIRECT", cached.firstIp, 0, true, fromCache = true)
                 return DnsCodec.rewriteTxId(cached.responseWire, queryWire)
@@ -183,68 +229,74 @@ class SmartDnsResolver(
             return DnsCodec.buildServFailResponse(queryWire)
         }
 
-        // 2) Защита от утечки IPv6 / QUIC для доменов, идущих через SmartDNS SNI-релей
+        // 2) Защита от утечки IPv6 / QUIC для зарубежных доменов (как answered_locally в relay.rs)
         if (settings.blockIpv6OnSmartDns && (q.qType == DnsCodec.TYPE_AAAA || q.qType == DnsCodec.TYPE_HTTPS || q.qType == DnsCodec.TYPE_SVCB)) {
             return DnsCodec.buildEmptyNoErrorResponse(queryWire)
         }
 
-        // 3) SmartDNS DoH (с кэшем и singleflight по домену)
+        // 3) ПРИОРИТЕТ 0: Локально закреплённые проверенные IP от RouteRanker (0 мс, 0 запросов в DoH!)
+        if (q.qType == DnsCodec.TYPE_A) {
+            val pinResp = tryResolveFromPins(host, queryWire)
+            if (pinResp != null) {
+                return pinResp
+            }
+        }
+
+        // 4) ПРИОРИТЕТ 1: Свежий кэш SmartDNS (5 минут)
         val cacheKey = "sdns:$host:${q.qType}"
-        val cached = getValidCache(cacheKey)
+        val cached = getFreshCache(cacheKey)
         if (cached != null) {
             VpnStateBus.recordEvent(host, q.qType, cached.provider, cached.firstIp, 0, true, fromCache = true)
             return DnsCodec.rewriteTxId(cached.responseWire, queryWire)
         }
 
+        // 5) ПРИОРИТЕТ 2: Параллельная гонка DoH-провайдеров (с singleflight и защитой от rate-limit)
         val lock = inflightLocks.computeIfAbsent(cacheKey) { Any() }
         synchronized(lock) {
             try {
-                val cached2 = getValidCache(cacheKey)
+                val cached2 = getFreshCache(cacheKey)
                 if (cached2 != null) {
                     VpnStateBus.recordEvent(host, q.qType, cached2.provider, cached2.firstIp, 0, true, fromCache = true)
                     return DnsCodec.rewriteTxId(cached2.responseWire, queryWire)
                 }
 
                 val providers = buildProviderList(settings)
-                var bestResp: ByteArray? = null
-                var bestProvider = ""
-                var bestIp = ""
-                var gotSubstituted = false
+                val (bestResp, bestProvider, bestIp, gotSubstituted) = raceDohProviders(providers, queryWire)
 
-                for (prov in providers) {
-                    val ans = queryDohOnce(prov, queryWire) ?: continue
-                    val ips = DnsCodec.parseAnswerIpv4s(ans)
-                    val firstIp = ips.firstOrNull() ?: ""
-                    val sub = firstIp.isNotEmpty() && !looksGoogle(firstIp)
+                var finalResp = bestResp
+                var finalProv = bestProvider
+                var finalIp = bestIp
 
-                    if (bestResp == null || sub) {
-                        bestResp = ans
-                        bestProvider = prov.name
-                        bestIp = firstIp.ifEmpty { "ok" }
+                // Если DoH не дал подмену для известных Google AI-хостов — берём проверенный пин-лидер или GeoHide TLS-фронтенды
+                if (!gotSubstituted && q.qType == DnsCodec.TYPE_A && isGoogleAiRelayHost(host)) {
+                    val pinnedFallbackIps = bestPinnedRelayIps()
+                    if (pinnedFallbackIps.isNotEmpty()) {
+                        finalResp = DnsCodec.buildSyntheticAResponse(queryWire, pinnedFallbackIps, ttlSec = 120)
+                        finalProv = "pin-relay"
+                        finalIp = pinnedFallbackIps.first()
+                    } else if (settings.useGeohide) {
+                        val aliveSeeds = GEOHIDE_FALLBACK_V4.filter { isIpAlive(it) }.ifEmpty { GEOHIDE_FALLBACK_V4.take(4) }
+                        finalResp = DnsCodec.buildSyntheticAResponse(queryWire, aliveSeeds.take(3), ttlSec = 120)
+                        finalProv = "geohide-tls"
+                        finalIp = aliveSeeds.first()
                     }
-                    if (sub) {
-                        gotSubstituted = true
-                        break
-                    }
-                }
-
-                // Резервные GeoHide TLS-фронтенды строго для 8 проверенных Google AI-хостов (НИКОГДА для gstatic.com!)
-                if (!gotSubstituted && q.qType == DnsCodec.TYPE_A && settings.useGeohide && GEOHIDE_SNI_HOSTS.contains(host)) {
-                    val synth = DnsCodec.buildSyntheticAResponse(queryWire, GEOHIDE_FALLBACK_V4.take(4), ttlSec = 120)
-                    bestResp = synth
-                    bestProvider = "geohide-tls"
-                    bestIp = GEOHIDE_FALLBACK_V4[0]
-                    gotSubstituted = true
                 }
 
                 val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt()
-                if (bestResp != null) {
-                    dnsCache[cacheKey] = CacheEntry(System.currentTimeMillis(), bestResp, bestProvider, bestIp)
-                    VpnStateBus.recordEvent(host, q.qType, bestProvider, bestIp, ms, true)
-                    return DnsCodec.rewriteTxId(bestResp, queryWire)
+                if (finalResp != null) {
+                    dnsCache[cacheKey] = CacheEntry(System.currentTimeMillis(), finalResp, finalProv, finalIp)
+                    VpnStateBus.recordEvent(host, q.qType, finalProv, finalIp, ms, true)
+                    return DnsCodec.rewriteTxId(finalResp, queryWire)
                 }
 
-                // Аварийный фоллбек на прямой UDP DNS, чтобы браузер не зависал при временном сбое DoH
+                // Аварийный stale-кэш (до 10 минут), если DoH временно замолчал
+                val stale = getStaleCache(cacheKey)
+                if (stale != null) {
+                    VpnStateBus.recordEvent(host, q.qType, "stale", stale.firstIp, ms, true, fromCache = true)
+                    return DnsCodec.rewriteTxId(stale.responseWire, queryWire)
+                }
+
+                // Последний фоллбек: прямой UDP DNS, чтобы браузер не зависал
                 val fallback = forwardDirectUdp(queryWire, settings.directUpstreamDns)
                 if (fallback != null) {
                     val ip = DnsCodec.parseAnswerIpv4s(fallback).firstOrNull() ?: "ok"
@@ -260,30 +312,168 @@ class SmartDnsResolver(
         }
     }
 
-    private fun getValidCache(key: String): CacheEntry? {
+    private fun tryResolveFromPins(host: String, queryWire: ByteArray): ByteArray? {
+        val exact = pinnedRoutes[host]
+        if (exact != null && exact.ips.isNotEmpty()) {
+            val aliveIps = exact.ips.map { it.ip }.filter { isIpAlive(it) }
+            val chosen = if (aliveIps.isNotEmpty()) aliveIps else exact.ips.map { it.ip }
+            val wire = DnsCodec.buildSyntheticAResponse(queryWire, chosen, ttlSec = 90)
+            VpnStateBus.recordEvent(host, DnsCodec.TYPE_A, "PIN", chosen.first(), 0, true, fromCache = true)
+            return DnsCodec.rewriteTxId(wire, queryWire)
+        }
+        // Для вспомогательных доменов мобильного приложения Gemini (waa-pa, signaler-pa, assistant-s3-pa, robin-pa и др.)
+        // сразу отдаём проверенный лучший релей, чтобы при открытии Gemini App вообще не слать шквал в DoH!
+        if (isGoogleAiRelayHost(host)) {
+            val relayIps = bestPinnedRelayIps()
+            if (relayIps.isNotEmpty()) {
+                val wire = DnsCodec.buildSyntheticAResponse(queryWire, relayIps, ttlSec = 90)
+                VpnStateBus.recordEvent(host, DnsCodec.TYPE_A, "PIN-AI", relayIps.first(), 0, true, fromCache = true)
+                return DnsCodec.rewriteTxId(wire, queryWire)
+            }
+        }
+        return null
+    }
+
+    private fun bestPinnedRelayIps(): List<String> {
+        val preferred = pinnedRoutes["gemini.google.com"]
+            ?: pinnedRoutes["generativelanguage.googleapis.com"]
+            ?: pinnedRoutes["aistudio.google.com"]
+            ?: pinnedRoutes.values.firstOrNull()
+            ?: return emptyList()
+        val alive = preferred.ips.map { it.ip }.filter { isIpAlive(it) }
+        return if (alive.isNotEmpty()) alive else preferred.ips.map { it.ip }
+    }
+
+    private fun isIpAlive(ip: String): Boolean {
+        val now = System.currentTimeMillis()
+        val prev = livenessCache[ip]
+        if (prev != null) {
+            val ttl = if (prev.alive) livenessAliveTtlMs else livenessDeadTtlMs
+            if (now - prev.checkedAtMs < ttl) {
+                return prev.alive
+            }
+        }
+        val alive = try {
+            protectedSocketFactory.createSocket().use { s ->
+                s.connect(InetSocketAddress(ip, 443), 1200)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+        livenessCache[ip] = LivenessEntry(alive, now)
+        return alive
+    }
+
+    private data class RaceOutcome(
+        val resp: ByteArray?,
+        val provider: String,
+        val firstIp: String,
+        val substituted: Boolean
+    )
+
+    private fun raceDohProviders(providers: List<DohProviderSpec>, queryWire: ByteArray): RaceOutcome {
+        if (providers.size == 1) {
+            val p = providers[0]
+            val ans = queryDohOnce(p, queryWire)
+            if (ans != null) {
+                val ip = DnsCodec.parseAnswerIpv4s(ans).firstOrNull() ?: ""
+                return RaceOutcome(ans, p.name, ip.ifEmpty { "ok" }, ip.isNotEmpty() && !looksGoogle(ip))
+            }
+            return RaceOutcome(null, "", "", false)
+        }
+
+        val tasks = providers.mapIndexed { idx, prov ->
+            Callable {
+                val ans = queryDohOnce(prov, queryWire)
+                val ip = if (ans != null) DnsCodec.parseAnswerIpv4s(ans).firstOrNull() ?: "" else ""
+                val sub = ip.isNotEmpty() && !looksGoogle(ip)
+                Triple(idx, prov.name, Triple(ans, ip, sub))
+            }
+        }
+
+        var best: RaceOutcome = RaceOutcome(null, "", "", false)
+        var bestScore = 99
+        try {
+            val futures = racePool.invokeAll(tasks, 3800L, TimeUnit.MILLISECONDS)
+            for (f in futures) {
+                if (f.isCancelled) continue
+                val res = try {
+                    f.get()
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                val provName = res.second
+                val ans = res.third.first ?: continue
+                val ip = res.third.second
+                val sub = res.third.third
+                val score = when {
+                    sub -> 0
+                    ip.isNotEmpty() -> 1
+                    else -> 2
+                }
+                if (score < bestScore) {
+                    bestScore = score
+                    best = RaceOutcome(ans, provName, ip.ifEmpty { "ok" }, sub)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return best
+    }
+
+    private fun getFreshCache(key: String): CacheEntry? {
         val entry = dnsCache[key] ?: return null
-        if (System.currentTimeMillis() - entry.savedAtMs < cacheTtlMs) {
+        if (System.currentTimeMillis() - entry.savedAtMs < freshTtlMs) {
+            return entry
+        }
+        return null
+    }
+
+    private fun getStaleCache(key: String): CacheEntry? {
+        val entry = dnsCache[key] ?: return null
+        if (System.currentTimeMillis() - entry.savedAtMs < staleTtlMs) {
             return entry
         }
         dnsCache.remove(key, entry)
         return null
     }
 
-    private fun queryDohOnce(provider: DohProviderSpec, queryWire: ByteArray): ByteArray? {
+    private fun queryDohOnce(provider: DohProviderSpec, queryWire: ByteArray, ignoreCooldown: Boolean = false): ByteArray? {
+        val now = System.currentTimeMillis()
+        if (!ignoreCooldown) {
+            val coolUntil = providerCooldownUntil[provider.name] ?: 0L
+            if (now < coolUntil) return null
+        }
+
+        val acquired = try {
+            dohSemaphore.tryAcquire(2500, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+        if (!acquired) return null
+
         val req = Request.Builder()
             .url(provider.url)
             .header("Accept", "application/dns-message")
-            .header("User-Agent", "SmartDNS-AndroidTV/1.0")
+            .header("User-Agent", "SmartDNS-AndroidTV/1.1")
             .post(queryWire.toRequestBody(dnsMediaType))
             .build()
         return try {
             httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 429 || resp.code == 403) {
+                    // Мягкая пауза 30 сек при rate-limit, чтобы не усугублять временный бан IP
+                    providerCooldownUntil[provider.name] = System.currentTimeMillis() + 30_000L
+                    return null
+                }
                 if (!resp.isSuccessful) return null
                 val body = resp.body?.bytes()
                 if (body != null && body.size >= 12) body else null
             }
         } catch (_: Exception) {
             null
+        } finally {
+            dohSemaphore.release()
         }
     }
 
@@ -314,108 +504,26 @@ class SmartDnsResolver(
         return null
     }
 
-    fun testDomain(rawHost: String, settings: SettingsSnapshot): DomainTestResult {
-        val host = SettingsSnapshot.normalizeDomain(rawHost).ifEmpty { "gemini.google.com" }
-        val tAll = System.nanoTime()
-        val providers = buildProviderList(settings)
-        val query = DnsCodec.buildQueryPacket(host, DnsCodec.TYPE_A)
-
-        var chosenIp = ""
-        var chosenProv = ""
-        var substituted = false
-
-        val tDns0 = System.nanoTime()
-        for (prov in providers) {
-            val ans = queryDohOnce(prov, query) ?: continue
-            val ips = DnsCodec.parseAnswerIpv4s(ans)
-            for (ip in ips) {
-                val sub = !looksGoogle(ip)
-                if (chosenIp.isEmpty() || sub) {
-                    chosenIp = ip
-                    chosenProv = prov.name
-                    substituted = sub
-                }
-                if (sub) break
-            }
-            if (substituted) break
-        }
-        if (!substituted && settings.useGeohide && GEOHIDE_SNI_HOSTS.contains(host)) {
-            chosenIp = GEOHIDE_FALLBACK_V4[0]
-            chosenProv = "geohide-tls"
-            substituted = true
-        }
-        val dnsMs = ((System.nanoTime() - tDns0) / 1_000_000L).toInt()
-
-        if (chosenIp.isEmpty()) {
-            return DomainTestResult(
-                ok = false,
-                host = host,
-                dnsMs = dnsMs,
-                totalMs = ((System.nanoTime() - tAll) / 1_000_000L).toInt(),
-                error = "DoH-провайдеры не вернули IP для $host"
-            )
-        }
-
-        val tTls0 = System.nanoTime()
-        var rawSock: Socket? = null
-        var sslSock: SSLSocket? = null
-        return try {
-            rawSock = protectedSocketFactory.createSocket()
-            rawSock.connect(InetSocketAddress(chosenIp, 443), 5000)
-            rawSock.soTimeout = 5000
-            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-            sslSock = sslFactory.createSocket(rawSock, host, 443, true) as SSLSocket
-            sslSock.startHandshake()
-            val cipher = sslSock.session?.cipherSuite ?: "TLS"
-            val tlsMs = ((System.nanoTime() - tTls0) / 1_000_000L).toInt()
-            DomainTestResult(
-                ok = true,
-                host = host,
-                ip = chosenIp,
-                provider = chosenProv,
-                substituted = substituted,
-                dnsMs = dnsMs,
-                tlsMs = tlsMs,
-                totalMs = ((System.nanoTime() - tAll) / 1_000_000L).toInt(),
-                cipher = cipher
-            )
-        } catch (exc: Exception) {
-            DomainTestResult(
-                ok = false,
-                host = host,
-                ip = chosenIp,
-                provider = chosenProv,
-                substituted = substituted,
-                dnsMs = dnsMs,
-                totalMs = ((System.nanoTime() - tAll) / 1_000_000L).toInt(),
-                error = "TLS к $host ($chosenIp) не прошёл: ${exc.message ?: exc.javaClass.simpleName}"
-            )
-        } finally {
-            try { sslSock?.close() } catch (_: Exception) {}
-            try { rawSock?.close() } catch (_: Exception) {}
-        }
-    }
-
     companion object {
+        // Все 10 резервных GeoHide TLS-фронтендов из antigravity-bypass-russia (src/net/provider.rs)
         val GEOHIDE_FALLBACK_V4 = listOf(
             "193.233.112.68",
             "193.233.112.88",
             "5.175.161.40",
             "5.175.161.3",
             "45.13.237.213",
-            "159.194.200.33"
+            "159.194.200.33",
+            "193.233.112.67",
+            "37.221.93.141",
+            "143.20.64.192",
+            "37.221.93.128"
         )
 
-        val GEOHIDE_SNI_HOSTS = setOf(
-            "gemini.google.com",
-            "aistudio.google.com",
-            "makersuite.google.com",
-            "generativelanguage.googleapis.com",
-            "notebooklm.google.com",
-            "cloudcode-pa.googleapis.com",
-            "daily-cloudcode-pa.googleapis.com",
-            "aicode.googleapis.com"
-        )
+        fun isGoogleAiRelayHost(host: String): Boolean {
+            val h = host.lowercase().trimEnd('.')
+            if (h == "gstatic.com" || h.endsWith(".gstatic.com")) return false
+            return SettingsSnapshot.matchesAny(h, AppSettings.PACK_GOOGLE_AI)
+        }
 
         // Точные IPv4-диапазоны Google для определения подмены SmartDNS
         private val GOOGLE_V4_CIDRS: List<Pair<Long, Long>> = listOf(

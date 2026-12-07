@@ -1,14 +1,28 @@
 package ru.muratoptimizer.smartdns
 
 import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
 import java.net.URI
+
+data class RankedIp(
+    val ip: String,
+    val rttMs: Int,
+    val provider: String = "ranked"
+)
+
+data class RankedHost(
+    val host: String,
+    val ips: List<RankedIp>,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
 
 data class SettingsSnapshot(
     val mode: String,               // "all_except_ru" (по умолчанию) | "smart_list"
     val useGeohide: Boolean,        // true по умолчанию
     val useDnsAi: Boolean,          // false по умолчанию
     val customDohUrl: String,
-    val directUpstreamDns: String,  // 77.88.8.8 (Яндекс DNS) для .ru / gstatic.com
+    val directUpstreamDns: String,  // 77.88.8.8 (Яндекс DNS) для .ru / gstatic.com / телеметрии
     val blockIpv6OnSmartDns: Boolean,
     val autoStartOnBoot: Boolean,
     val packGoogleAi: Boolean,
@@ -56,8 +70,13 @@ data class SettingsSnapshot(
             }
         }
 
-        // Проверяем совпадение с выбранными наборами и пользовательскими доменами
+        // Проверяем явное совпадение с выбранными наборами и пользовательскими доменами (высший приоритет)
         if (matchesEnabledPacks(h)) return true
+
+        // Отсекаем шумную фоновую телеметрию Android / Google Play от DoH, чтобы избежать rate-limit на публичных серверах
+        if (matchesAny(h, AppSettings.ANDROID_TELEMETRY_DIRECT)) {
+            return false
+        }
 
         // Режим «Все зарубежные» (по умолчанию): всё, кроме .ru / .рф / .su / .by, идёт через SmartDNS
         if (mode == AppSettings.MODE_ALL_EXCEPT_RU) {
@@ -103,7 +122,7 @@ data class SettingsSnapshot(
             }
         }
 
-        private fun matchesAny(host: String, domains: Collection<String>): Boolean {
+        fun matchesAny(host: String, domains: Collection<String>): Boolean {
             for (d in domains) {
                 if (host == d || host.endsWith(".$d")) return true
             }
@@ -130,6 +149,31 @@ object AppSettings {
     private const val KEY_PACK_CLAUDE = "pack_claude"
     private const val KEY_PACK_DEV = "pack_dev"
     private const val KEY_CUSTOM_DOMAINS = "custom_domains"
+    private const val KEY_RANKED_ROUTES = "ranked_routes_json"
+
+    // Фоновая телеметрия Android / Google Play — всегда идёт DIRECT, чтобы не забивать лимит DoH при открытии приложений
+    val ANDROID_TELEMETRY_DIRECT = listOf(
+        "play.googleapis.com",
+        "firebaselogging.googleapis.com",
+        "firebaselogging-pa.googleapis.com",
+        "firebaseinstallations.googleapis.com",
+        "firebaseremoteconfig.googleapis.com",
+        "app-measurement.com",
+        "crashlytics.com",
+        "crashlyticsreports-pa.googleapis.com",
+        "mtalk.google.com",
+        "android.clients.google.com",
+        "update.googleapis.com",
+        "safebrowsing.googleapis.com",
+        "clientservices.googleapis.com",
+        "optimizationguide-pa.googleapis.com",
+        "time.android.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com"
+    )
 
     val PACK_GOOGLE_AI = listOf(
         "gemini.google.com",
@@ -146,6 +190,13 @@ object AppSettings {
         "webchannel-alkalimakersuite-pa.clients6.google.com",
         "alkalimakersuite-pa.googleapis.com",
         "alkalimakersuiteapplets.pa.googleapis.com",
+        "waa-pa.clients6.google.com",
+        "signaler-pa.clients6.google.com",
+        "proactivebackend-pa.googleapis.com",
+        "jnn-pa.googleapis.com",
+        "assistant-s3-pa.googleapis.com",
+        "robin-pa.googleapis.com",
+        "ogs.google.com",
         "notebooklm.google.com",
         "notebooklm.google",
         "notebooklm.googleapis.com",
@@ -230,5 +281,64 @@ object AppSettings {
             .putBoolean(KEY_PACK_DEV, s.packDevAi)
             .putStringSet(KEY_CUSTOM_DOMAINS, s.customDomains.toSet())
             .apply()
+    }
+
+    fun saveRankedRoutes(context: Context, routes: List<RankedHost>) {
+        val arr = JSONArray()
+        for (rh in routes) {
+            if (rh.ips.isEmpty()) continue
+            val obj = JSONObject()
+            obj.put("host", rh.host.lowercase())
+            obj.put("updatedAtMs", rh.updatedAtMs)
+            val ipArr = JSONArray()
+            for (item in rh.ips) {
+                val ipObj = JSONObject()
+                ipObj.put("ip", item.ip)
+                ipObj.put("rttMs", item.rttMs)
+                ipObj.put("provider", item.provider)
+                ipArr.put(ipObj)
+            }
+            obj.put("ips", ipArr)
+            arr.put(obj)
+        }
+        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        p.edit().putString(KEY_RANKED_ROUTES, arr.toString()).apply()
+    }
+
+    fun loadRankedRoutes(context: Context): Map<String, RankedHost> {
+        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = p.getString(KEY_RANKED_ROUTES, "") ?: ""
+        if (raw.isBlank()) return emptyMap()
+        val result = LinkedHashMap<String, RankedHost>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val host = obj.optString("host", "").trim().lowercase()
+                if (host.isEmpty()) continue
+                val updatedAt = obj.optLong("updatedAtMs", 0L)
+                val ipArr = obj.optJSONArray("ips") ?: continue
+                val ips = mutableListOf<RankedIp>()
+                for (j in 0 until ipArr.length()) {
+                    val ipObj = ipArr.optJSONObject(j) ?: continue
+                    val ip = ipObj.optString("ip", "").trim()
+                    val rtt = ipObj.optInt("rttMs", 0)
+                    val prov = ipObj.optString("provider", "ranked")
+                    if (ip.isNotEmpty() && !SmartDnsResolver.looksGoogle(ip)) {
+                        ips.add(RankedIp(ip, rtt, prov))
+                    }
+                }
+                if (ips.isNotEmpty()) {
+                    result[host] = RankedHost(host, ips, updatedAt)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
+    fun clearRankedRoutes(context: Context) {
+        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        p.edit().remove(KEY_RANKED_ROUTES).apply()
     }
 }

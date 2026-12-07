@@ -37,6 +37,7 @@ class SmartDnsVpnService : VpnService() {
             protectDatagram = { dg -> protect(dg) }
         )
         currentSettings = AppSettings.load(this)
+        resolver.updatePinnedRoutes(AppSettings.loadRankedRoutes(this))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -47,6 +48,7 @@ class SmartDnsVpnService : VpnService() {
             }
             ACTION_RELOAD -> {
                 currentSettings = AppSettings.load(this)
+                resolver.updatePinnedRoutes(AppSettings.loadRankedRoutes(this))
                 resolver.clearCache()
                 if (running.get()) {
                     updateNotification()
@@ -59,6 +61,7 @@ class SmartDnsVpnService : VpnService() {
             }
             else -> {
                 currentSettings = AppSettings.load(this)
+                resolver.updatePinnedRoutes(AppSettings.loadRankedRoutes(this))
                 if (!running.get()) {
                     startVpn()
                 } else {
