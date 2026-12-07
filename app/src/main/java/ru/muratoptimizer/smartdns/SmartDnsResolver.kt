@@ -1,6 +1,5 @@
 package ru.muratoptimizer.smartdns
 
-import android.net.VpnService
 import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
@@ -57,15 +56,15 @@ class SmartDnsResolver(
     private val dnsMediaType = "application/dns-message".toMediaType()
 
     private val protectedSocketFactory = object : SocketFactory() {
-        private val delegate = getDefault()
+        private val delegate = SocketFactory.getDefault()
         override fun createSocket(): Socket = delegate.createSocket().also { protectSocket?.invoke(it) }
         override fun createSocket(host: String?, port: Int): Socket = createSocket().apply {
-            connect(InetSocketAddress(host, port), 4500)
+            connect(InetSocketAddress(host ?: "", port), 4500)
         }
         override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
             createSocket().apply {
                 if (localHost != null) bind(InetSocketAddress(localHost, localPort))
-                connect(InetSocketAddress(host, port), 4500)
+                connect(InetSocketAddress(host ?: "", port), 4500)
             }
         override fun createSocket(host: InetAddress?, port: Int): Socket = createSocket().apply {
             connect(InetSocketAddress(host, port), 4500)

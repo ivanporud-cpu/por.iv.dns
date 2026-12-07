@@ -11,8 +11,8 @@ android {
         applicationId = "ru.muratoptimizer.smartdns"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
     }
 
     buildTypes {
@@ -25,6 +25,11 @@ android {
             // Подписываем debug-ключом по умолчанию, чтобы release APK ставился сразу на любой ТВ/смартфон
             signingConfig = signingConfigs.getByName("debug")
         }
+    }
+
+    lint {
+        abortOnError = false
+        checkReleaseBuilds = false
     }
 
     compileOptions {

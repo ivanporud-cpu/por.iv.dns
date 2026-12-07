@@ -333,8 +333,7 @@ class MainActivity : AppCompatActivity() {
             val sb = StringBuilder()
             for (item in snap.logs.take(10)) {
                 val mark = if (item.ok) "✓" else "✖"
-                sb.append("${item.ts} $mark ${item.host} [${item.qType}] → ${item.route} (${item.ip}, ${item.ms}мс)
-")
+                sb.append("${item.ts} $mark ${item.host} [${item.qType}] → ${item.route} (${item.ip}, ${item.ms}мс)\n")
             }
             tvDnsLogs.text = sb.toString().trimEnd()
         }
@@ -355,8 +354,7 @@ class MainActivity : AppCompatActivity() {
                 val tag = if (res.substituted) "SmartDNS-релей ✓" else "Прямой IP"
                 tvTestResult.setTextColor(Color.parseColor("#34D399"))
                 tvTestResult.text =
-                    "✓ ${res.host} доступен за ${res.totalMs} мс!
-" +
+                    "✓ ${res.host} доступен за ${res.totalMs} мс!\n" +
                     "IP: ${res.ip} (${res.provider}, $tag) · DNS ${res.dnsMs} мс · TLS ${res.tlsMs} мс"
             } else {
                 tvTestResult.setTextColor(Color.parseColor("#F87171"))
