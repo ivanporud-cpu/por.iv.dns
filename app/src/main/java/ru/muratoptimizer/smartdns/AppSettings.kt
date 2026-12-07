@@ -30,7 +30,8 @@ data class SettingsSnapshot(
     val packClaude: Boolean,
     val packDevAi: Boolean,
     val customDomains: Set<String>,
-    val githubRepo: String          // "owner/repo" для автообновлений из GitHub Releases
+    val githubRepo: String,         // "owner/repo" для автообновлений из GitHub Releases
+    val excludeGeminiInAllMode: Boolean = true // в режиме «Все зарубежные» отправлять Gemini в обход SmartDNS (защита от бана)
 ) {
     fun enabledProviderNames(): List<String> {
         val list = mutableListOf<String>()
@@ -71,6 +72,12 @@ data class SettingsSnapshot(
             }
         }
 
+        // Защита от 5-минутного бана eu.geohide.ru в режиме «Все зарубежные»:
+        // если включён чекбокс исключения Gemini — все домены Gemini идут мимо SmartDNS (DIRECT)
+        if (isGeminiExcludedInAllMode(h)) {
+            return false
+        }
+
         // Проверяем явное совпадение с выбранными наборами и пользовательскими доменами (высший приоритет)
         if (matchesEnabledPacks(h)) return true
 
@@ -87,6 +94,13 @@ data class SettingsSnapshot(
             return true
         }
         return false
+    }
+
+    fun isGeminiExcludedInAllMode(rawHost: String): Boolean {
+        if (mode != AppSettings.MODE_ALL_EXCEPT_RU || !excludeGeminiInAllMode) return false
+        val h = normalizeDomain(rawHost)
+        if (h.isEmpty()) return false
+        return matchesAny(h, AppSettings.PACK_GOOGLE_AI)
     }
 
     private fun matchesEnabledPacks(host: String): Boolean {
@@ -153,6 +167,7 @@ object AppSettings {
     private const val KEY_RANKED_ROUTES = "ranked_routes_json"
     private const val KEY_GITHUB_REPO = "github_repo"
     private const val KEY_LAST_UPDATE_CHECK = "last_update_check_ms"
+    private const val KEY_EXCLUDE_GEMINI_IN_ALL = "exclude_gemini_in_all"
 
     // Фоновая телеметрия Android / Google Play — всегда идёт DIRECT, чтобы не забивать лимит DoH при открытии приложений
     val ANDROID_TELEMETRY_DIRECT = listOf(
@@ -275,7 +290,8 @@ object AppSettings {
             packClaude = p.getBoolean(KEY_PACK_CLAUDE, true),
             packDevAi = p.getBoolean(KEY_PACK_DEV, false),
             customDomains = cleanCustom,
-            githubRepo = effectiveRepo
+            githubRepo = effectiveRepo,
+            excludeGeminiInAllMode = p.getBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, true)
         )
     }
 
@@ -295,6 +311,7 @@ object AppSettings {
             .putBoolean(KEY_PACK_DEV, s.packDevAi)
             .putStringSet(KEY_CUSTOM_DOMAINS, s.customDomains.toSet())
             .putString(KEY_GITHUB_REPO, GithubUpdater.normalizeRepo(s.githubRepo))
+            .putBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, s.excludeGeminiInAllMode)
             .apply()
     }
 

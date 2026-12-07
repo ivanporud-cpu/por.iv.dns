@@ -56,6 +56,7 @@ class SmartDnsVpnService : VpnService() {
                 DiagLogger.i("VPN", "Перезагрузка настроек: mode=${cfg.mode}, doh=${cfg.enabledProviderNames()}, pins=${pins.size}")
                 if (running.get()) {
                     updateNotification()
+                    SmartDnsTileService.requestTileRefresh(this)
                 }
                 return START_STICKY
             }

@@ -208,6 +208,53 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
+        <!-- Чекбокс исключения Gemini в режиме «Все зарубежные» (защита от бана eu.geohide.ru) -->
+        <LinearLayout
+            android:id="@+id/rowExcludeGemini"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_focus_item"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:padding="10dp">
+
+            <CheckBox
+                android:id="@+id/cbExcludeGemini"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:buttonTint="@color/accent_emerald"
+                android:checked="true"
+                android:clickable="false"
+                android:focusable="false" />
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Блокировать Gemini в «Все зарубежные»"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvExcludeGeminiSub"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Сработает при выборе «Все зарубежные» (защита от бана)"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp" />
+            </LinearLayout>
+        </LinearLayout>
+
         <!-- Быстрая диагностика и кэш -->
         <TextView
             android:layout_width="wrap_content"
@@ -409,6 +456,24 @@
         </LinearLayout>
 
         <LinearLayout
+            android:id="@+id/rowQuickTile"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:background="@drawable/bg_focus_item"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:padding="11dp">
+            <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Значок в шторке (рядом с Wi-Fi и Bluetooth)" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
+                <TextView android:id="@+id/tvQuickTileSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Быстрое вкл/выкл SmartDNS в одно нажатие из шторки" android:textColor="@color/text_secondary" android:textSize="11sp" />
+            </LinearLayout>
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="+ ДОБАВИТЬ" android:textColor="#34D399" android:textSize="11.5sp" android:textStyle="bold" />
+        </LinearLayout>
+
+        <LinearLayout
             android:id="@+id/rowUpdates"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -421,7 +486,7 @@
             android:padding="11dp">
             <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
                 <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Обновления через GitHub" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
-                <TextView android:id="@+id/tvUpdateSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="v1.1.2 · нажмите OK для проверки" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                <TextView android:id="@+id/tvUpdateSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="v1.1.3 · нажмите OK для проверки" android:textColor="@color/text_secondary" android:textSize="11sp" />
             </LinearLayout>
             <TextView android:id="@+id/tvUpdateState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ПРОВЕРИТЬ" android:textColor="#38BDF8" android:textSize="11.5sp" android:textStyle="bold" />
         </LinearLayout>

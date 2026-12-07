@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.View
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -46,6 +47,9 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var btnModeAll: TextView
     private lateinit var btnModeList: TextView
+    private lateinit var rowExcludeGemini: LinearLayout
+    private lateinit var cbExcludeGemini: CheckBox
+    private lateinit var tvExcludeGeminiSub: TextView
     private lateinit var btnTestGemini: TextView
     private lateinit var btnClearCache: TextView
     private lateinit var tvTestResult: TextView
@@ -63,6 +67,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvIpv6State: TextView
     private lateinit var rowCustomDomains: LinearLayout
     private lateinit var tvDomainsSummary: TextView
+    private lateinit var rowQuickTile: LinearLayout
+    private lateinit var tvQuickTileSub: TextView
     private lateinit var rowUpdates: LinearLayout
     private lateinit var tvUpdateSub: TextView
     private lateinit var tvUpdateState: TextView
@@ -177,6 +183,9 @@ class MainActivity : AppCompatActivity() {
 
         btnModeAll = findViewById(R.id.btnModeAll)
         btnModeList = findViewById(R.id.btnModeList)
+        rowExcludeGemini = findViewById(R.id.rowExcludeGemini)
+        cbExcludeGemini = findViewById(R.id.cbExcludeGemini)
+        tvExcludeGeminiSub = findViewById(R.id.tvExcludeGeminiSub)
         btnTestGemini = findViewById(R.id.btnTestGemini)
         btnClearCache = findViewById(R.id.btnClearCache)
         tvTestResult = findViewById(R.id.tvTestResult)
@@ -194,6 +203,8 @@ class MainActivity : AppCompatActivity() {
         tvIpv6State = findViewById(R.id.tvIpv6State)
         rowCustomDomains = findViewById(R.id.rowCustomDomains)
         tvDomainsSummary = findViewById(R.id.tvDomainsSummary)
+        rowQuickTile = findViewById(R.id.rowQuickTile)
+        tvQuickTileSub = findViewById(R.id.tvQuickTileSub)
         rowUpdates = findViewById(R.id.rowUpdates)
         tvUpdateSub = findViewById(R.id.tvUpdateSub)
         tvUpdateState = findViewById(R.id.tvUpdateState)
@@ -207,9 +218,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupTvRemoteFocusAnimations() {
         val focusables: List<View> = listOf(
-            btnPower, btnModeAll, btnModeList, btnTestGemini, btnClearCache,
+            btnPower, btnModeAll, btnModeList, rowExcludeGemini, btnTestGemini, btnClearCache,
             rowGeohide, rowDnsAi, rowCustomDoh, rowAutoBoot, rowIpv6Block, rowCustomDomains,
-            rowUpdates, btnDownloadJournal, btnDownloadLog
+            rowQuickTile, rowUpdates, btnDownloadJournal, btnDownloadLog
         )
         for (v in focusables) {
             v.setOnFocusChangeListener { view, hasFocus ->
@@ -248,6 +259,10 @@ class MainActivity : AppCompatActivity() {
             updateSettings(settings.copy(mode = AppSettings.MODE_SMART_LIST))
         }
 
+        rowExcludeGemini.setOnClickListener {
+            updateSettings(settings.copy(excludeGeminiInAllMode = !settings.excludeGeminiInAllMode))
+        }
+
         rowGeohide.setOnClickListener {
             val next = !settings.useGeohide
             if (!next && !settings.useDnsAi && settings.customDohUrl.isBlank()) {
@@ -277,6 +292,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         rowCustomDomains.setOnClickListener { showDomainsAndPacksDialog() }
+        rowQuickTile.setOnClickListener { onQuickTileRowClicked() }
         rowUpdates.setOnClickListener { showUpdateMenuDialog() }
 
         btnClearCache.setOnClickListener {
@@ -318,6 +334,27 @@ class MainActivity : AppCompatActivity() {
         val isAll = settings.mode == AppSettings.MODE_ALL_EXCEPT_RU
         btnModeAll.setBackgroundResource(if (isAll) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnModeList.setBackgroundResource(if (!isAll) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+
+        cbExcludeGemini.isChecked = settings.excludeGeminiInAllMode
+        rowExcludeGemini.alpha = if (isAll) 1.0f else 0.65f
+        tvExcludeGeminiSub.text = when {
+            isAll && settings.excludeGeminiInAllMode ->
+                "Активно: Gemini идёт в обход SmartDNS (DIRECT), защита от бана"
+            isAll && !settings.excludeGeminiInAllMode ->
+                "Выключено: Gemini идёт через SmartDNS вместе с остальными сайтами"
+            else ->
+                "Сработает при выборе «Все зарубежные» (сейчас выбран «По списку»)"
+        }
+
+        // На Android TV шторки быстрых настроек нет — скрываем эту строку на ТВ
+        rowQuickTile.visibility = if (isTelevision()) View.GONE else View.VISIBLE
+        if (!isTelevision()) {
+            tvQuickTileSub.text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                "Нажмите, чтобы добавить плитку SmartDNS в шторку в 1 клик"
+            } else {
+                "Плитка «SmartDNS» готова — нажмите для инструкции по добавлению в шторку"
+            }
+        }
 
         setToggleLabel(tvGeohideState, settings.useGeohide)
         setToggleLabel(tvDnsAiState, settings.useDnsAi)
@@ -364,7 +401,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderRuntime(snap: VpnRuntimeSnapshot) {
-        val modeShort = if (settings.mode == AppSettings.MODE_ALL_EXCEPT_RU) "Все зарубежные" else "По списку"
+        val modeShort = when {
+            settings.mode == AppSettings.MODE_ALL_EXCEPT_RU && settings.excludeGeminiInAllMode -> "Все зарубежные (без Gemini)"
+            settings.mode == AppSettings.MODE_ALL_EXCEPT_RU -> "Все зарубежные"
+            else -> "По списку"
+        }
         val provShort = settings.enabledProviderNames().joinToString(" + ")
 
         if (snap.running) {
@@ -734,6 +775,36 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun onQuickTileRowClicked() {
+        val launchedNativePrompt = SmartDnsTileService.requestPinTileIfSupported(this) { code ->
+            runOnUiThread {
+                val msg = when (code) {
+                    1 -> "✓ Плитка «SmartDNS» добавлена в шторку быстрых настроек!"
+                    2 -> "✓ Плитка «SmartDNS» уже есть в шторке быстрых настроек."
+                    else -> "Можно добавить вручную: свайп шторки вниз → ✎ → перетащите «SmartDNS»."
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                tvTestResult.setTextColor(Color.parseColor("#34D399"))
+                tvTestResult.text = msg
+            }
+        }
+        if (launchedNativePrompt) return
+
+        // Android 7–12 (включая TECNO Android 12): плитка уже зарегистрирована в системе — показываем 3 коротких шага
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Значок SmartDNS в шторке")
+            .setMessage(
+                "Кнопка «SmartDNS» уже добавлена в список быстрых настроек Android!\n\n" +
+                "Как вынести её рядом с Wi-Fi и Bluetooth:\n" +
+                "1. Свайпните верхнюю шторку вниз дважды (до полного раскрытия).\n" +
+                "2. Нажмите значок карандаша (✎) или «Изменить».\n" +
+                "3. Найдите внизу плитку «SmartDNS» и перетащите её наверх.\n\n" +
+                "Короткое нажатие — вкл/выкл SmartDNS. Удержание — открыть настройки."
+            )
+            .setPositiveButton("Понятно", null)
+            .show()
     }
 
     private fun showCustomDohDialog() {

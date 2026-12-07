@@ -140,7 +140,7 @@ object DiagLogger {
         sb.append("Статус VPN     : ${if (snap.running) "АКТИВЕН" else "ВЫКЛЮЧЕН"}\n")
         sb.append("Счётчики DNS   : SmartDNS=${snap.smartDnsHits}, Direct=${snap.directHits}, Cache=${snap.cacheHits}, Errors=${snap.errors}, Journal=${snap.totalJournalCount}\n")
         sb.append("\n--- НАСТРОЙКИ ---\n")
-        sb.append("Режим          : ${settings.mode}\n")
+        sb.append("Режим          : ${settings.mode} (excludeGeminiInAll=${settings.excludeGeminiInAllMode})\n")
         sb.append("DoH-провайдеры : ${settings.enabledProviderNames().joinToString(", ")} (geohide=${settings.useGeohide}, dnsai=${settings.useDnsAi})\n")
         sb.append("Свой DoH       : ${settings.customDohUrl.ifBlank { "(не задан)" }}\n")
         sb.append("Прямой DNS     : ${settings.directUpstreamDns}\n")

@@ -71,7 +71,7 @@ object VpnStateBus {
             errCount.incrementAndGet()
         } else if (fromCache) {
             cacheHits.incrementAndGet()
-        } else if (route == "DIRECT") {
+        } else if (route == "DIRECT" || route.startsWith("DIRECT")) {
             directHits.incrementAndGet()
         } else {
             smartHits.incrementAndGet()

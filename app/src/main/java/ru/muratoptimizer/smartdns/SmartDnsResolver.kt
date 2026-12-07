@@ -209,23 +209,24 @@ class SmartDnsResolver(
         val t0 = System.nanoTime()
         val useSmart = settings.shouldRouteViaSmartDns(host)
 
-        // 1) Прямые домены (.ru / .рф / gstatic.com / телеметрия Android / LAN) — быстрый прямой UDP-запрос
+        // 1) Прямые домены (.ru / .рф / gstatic.com / телеметрия Android / исключённый Gemini / LAN) — прямой UDP-запрос
         if (!useSmart) {
+            val routeLabel = if (settings.isGeminiExcludedInAllMode(host)) "DIRECT-NO-GEM" else "DIRECT"
             val cacheKey = "dir:$host:${q.qType}"
             val cached = getFreshCache(cacheKey)
             if (cached != null) {
-                VpnStateBus.recordEvent(host, q.qType, "DIRECT", cached.firstIp, 0, true, fromCache = true)
+                VpnStateBus.recordEvent(host, q.qType, routeLabel, cached.firstIp, 0, true, fromCache = true)
                 return DnsCodec.rewriteTxId(cached.responseWire, queryWire)
             }
             val directResp = forwardDirectUdp(queryWire, settings.directUpstreamDns)
             val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt()
             if (directResp != null) {
                 val ip = DnsCodec.parseAnswerIpv4s(directResp).firstOrNull() ?: "ok"
-                dnsCache[cacheKey] = CacheEntry(System.currentTimeMillis(), directResp, "DIRECT", ip)
-                VpnStateBus.recordEvent(host, q.qType, "DIRECT", ip, ms, true)
+                dnsCache[cacheKey] = CacheEntry(System.currentTimeMillis(), directResp, routeLabel, ip)
+                VpnStateBus.recordEvent(host, q.qType, routeLabel, ip, ms, true)
                 return DnsCodec.rewriteTxId(directResp, queryWire)
             }
-            VpnStateBus.recordEvent(host, q.qType, "DIRECT", "timeout", ms, false)
+            VpnStateBus.recordEvent(host, q.qType, routeLabel, "timeout", ms, false)
             return DnsCodec.buildServFailResponse(queryWire)
         }
 
