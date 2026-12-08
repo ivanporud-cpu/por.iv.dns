@@ -1,9 +1,10 @@
-#define _GNU_SOURCE
+#include <android/log.h>
 #include <dlfcn.h>
 #include <jni.h>
 #include <pthread.h>
 
-#include "byedpi/error.h"
+#define HEV_TAG "HevTunnelJNI"
+#define HEV_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, HEV_TAG, __VA_ARGS__)
 
 static pthread_once_t tunnel_once = PTHREAD_ONCE_INIT;
 static int (*tunnel_main)(const unsigned char *, unsigned int, int);
@@ -12,7 +13,7 @@ static void (*tunnel_quit)(void);
 static void load_tunnel(void) {
     void *library = dlopen("libhev-socks5-tunnel.so", RTLD_NOW | RTLD_LOCAL);
     if (!library) {
-        LOG(LOG_S, "failed to load libhev-socks5-tunnel.so: %s", dlerror());
+        HEV_LOGE("failed to load libhev-socks5-tunnel.so: %s", dlerror());
         return;
     }
 
@@ -28,7 +29,7 @@ Java_ru_muratoptimizer_smartdns_dpi_TProxyService_startTunnel(
         jint fd) {
     pthread_once(&tunnel_once, load_tunnel);
     if (!tunnel_main || !tunnel_quit) {
-        LOG(LOG_S, "tunnel entry points unavailable");
+        HEV_LOGE("tunnel entry points unavailable");
         return -1;
     }
 

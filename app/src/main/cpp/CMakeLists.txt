@@ -12,7 +12,7 @@ target_compile_options(byedpi PRIVATE
     -std=gnu99 -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
     -Wall -Wno-unused -Wextra -Wno-unused-parameter
 )
-target_compile_definitions(byedpi PRIVATE ANDROID_APP _GNU_SOURCE)
+target_compile_definitions(byedpi PRIVATE ANDROID_APP)
 
 target_link_libraries(byedpi PRIVATE android log dl)
 target_link_options(byedpi PRIVATE
