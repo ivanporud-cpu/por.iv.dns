@@ -7,6 +7,8 @@ val envGithubRepo = (System.getenv("GITHUB_REPOSITORY") ?: "").trim()
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
 
+val envNdkVersion = (System.getenv("ANDROID_NDK_VERSION") ?: "").trim()
+
 val signingStorePath = (System.getenv("SIGNING_KEYSTORE_PATH") ?: "").trim()
 val signingStorePass = System.getenv("SIGNING_STORE_PASSWORD").takeIf { !it.isNullOrBlank() } ?: "smartdns2026"
 val signingKeyAlias = System.getenv("SIGNING_KEY_ALIAS").takeIf { !it.isNullOrBlank() } ?: "smartdns"
@@ -17,6 +19,9 @@ val abis = setOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
 android {
     namespace = "ru.muratoptimizer.smartdns"
     compileSdk = 35
+    if (envNdkVersion.isNotEmpty()) {
+        ndkVersion = envNdkVersion
+    }
 
     defaultConfig {
         applicationId = "ru.muratoptimizer.smartdns"
@@ -95,24 +100,56 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }
 
+fun resolveNdkBuildExecutable(): File {
+    val isWin = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
+    val binName = if (isWin) "ndk-build.cmd" else "ndk-build"
+
+    val candidates = mutableListOf<File>()
+    try {
+        candidates.add(File(android.ndkDirectory, binName))
+    } catch (_: Exception) {
+    }
+    for (envKey in listOf("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK_LATEST_HOME")) {
+        val dir = System.getenv(envKey)?.trim().orEmpty()
+        if (dir.isNotEmpty()) candidates.add(File(dir, binName))
+    }
+    for (sdkKey in listOf("ANDROID_SDK_ROOT", "ANDROID_HOME")) {
+        val sdk = System.getenv(sdkKey)?.trim().orEmpty()
+        if (sdk.isNotEmpty()) {
+            val ndkParent = File(sdk, "ndk")
+            if (ndkParent.isDirectory) {
+                ndkParent.listFiles()
+                    ?.filter { it.isDirectory }
+                    ?.sortedByDescending { it.name }
+                    ?.forEach { candidates.add(File(it, binName)) }
+            }
+        }
+    }
+    return candidates.firstOrNull { it.isFile }
+        ?: throw GradleException(
+            "ndk-build не найден! Проверены пути: " + candidates.joinToString(", ") { it.absolutePath }
+        )
+}
+
 tasks.register<Exec>("runNdkBuild") {
     group = "build"
     description = "Builds libhev-socks5-tunnel.so for all ABIs via ndk-build"
+    workingDir = projectDir
 
-    val ndkDir = android.ndkDirectory
-    executable = if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
-        "$ndkDir\\ndk-build.cmd"
-    } else {
-        "$ndkDir/ndk-build"
-    }
-    setArgs(
-        listOf(
-            "NDK_PROJECT_PATH=build/intermediates/ndkBuild",
-            "NDK_LIBS_OUT=src/main/jniLibs",
-            "APP_BUILD_SCRIPT=src/main/jni/Android.mk",
-            "NDK_APPLICATION_MK=src/main/jni/Application.mk"
+    doFirst {
+        val ndkBuild = resolveNdkBuildExecutable()
+        println("Using ndk-build: ${ndkBuild.absolutePath}")
+        executable = ndkBuild.absolutePath
+        setArgs(
+            listOf(
+                "-j4",
+                "NDK_PROJECT_PATH=build/intermediates/ndkBuild",
+                "NDK_LIBS_OUT=src/main/jniLibs",
+                "APP_BUILD_SCRIPT=src/main/jni/Android.mk",
+                "NDK_APPLICATION_MK=src/main/jni/Application.mk"
+            )
         )
-    )
+    }
 }
 
 tasks.preBuild {

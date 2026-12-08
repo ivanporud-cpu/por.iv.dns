@@ -32,6 +32,13 @@ private data class IpHostProbeOutcome(
     val detail: String = ""
 )
 
+private data class Phase1Item(
+    val strategy: StrategyCandidate,
+    val dnsAlive: Boolean,
+    val canaryPassed: Int,
+    val canaryResults: Map<String, TargetProbeResult>
+)
+
 object RouteRanker {
     private const val PROBE_TIMEOUT_MS = 3200
     private const val DNS_SCAN_TIMEOUT_MS = 2300
@@ -79,13 +86,6 @@ object RouteRanker {
         val phase1Done = AtomicInteger(0)
         onProgress(0, phase1Total * 2, "Фаза 1/2: опрос всех ${allStrategies.size} DNS и релеев…")
 
-        data class Phase1Item(
-            val strategy: StrategyCandidate,
-            val dnsAlive: Boolean,
-            val canaryPassed: Int,
-            val canaryResults: Map<String, TargetProbeResult>
-        )
-
         val screenPool = Executors.newFixedThreadPool(14)
         val phase1Items: List<Phase1Item> = try {
             val tasks = allStrategies.map { strat ->
@@ -105,7 +105,7 @@ object RouteRanker {
                             )
                             continue
                         }
-                        val tr = testStrategyOnTarget(strat, target, resolver, ::cachedProbe)
+                        val tr = testStrategyOnTarget(strat, target, resolver, { t, ip -> cachedProbe(t, ip) })
                         resMap[target.host] = tr
                         if (tr.ip.isNotEmpty()) {
                             anyDnsOk = true
@@ -175,7 +175,7 @@ object RouteRanker {
                                     FailureStage.NO_ADDRESSES, "таймаут DNS"
                                 )
                             } else {
-                                val fresh = testStrategyOnTarget(strat, target, resolver, ::cachedProbe)
+                                val fresh = testStrategyOnTarget(strat, target, resolver, { t, ip -> cachedProbe(t, ip) })
                                 if (fresh.ip.isEmpty()) consecutiveDnsFails++ else consecutiveDnsFails = 0
                                 fresh
                             }

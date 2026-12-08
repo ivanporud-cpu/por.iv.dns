@@ -9,10 +9,10 @@ add_library(byedpi SHARED ${BYE_DPI_SRC} byedpi-jni.c hev-jni.c)
 target_include_directories(byedpi PRIVATE byedpi)
 
 target_compile_options(byedpi PRIVATE
-    -std=c99 -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
-    -Wall -Wno-unused -Wextra -Wno-unused-parameter -pedantic
+    -std=gnu99 -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+    -Wall -Wno-unused -Wextra -Wno-unused-parameter
 )
-target_compile_definitions(byedpi PRIVATE ANDROID_APP)
+target_compile_definitions(byedpi PRIVATE ANDROID_APP _GNU_SOURCE)
 
 target_link_libraries(byedpi PRIVATE android log dl)
 target_link_options(byedpi PRIVATE

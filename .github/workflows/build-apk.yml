@@ -32,14 +32,31 @@ jobs:
             git clone --recursive --depth 1 https://github.com/heiher/hev-socks5-tunnel.git app/src/main/jni/hev-socks5-tunnel
           fi
 
-      - name: Ensure Android CMake 3.22.1 is installed
+      - name: Ensure Android NDK & CMake 3.22.1 are installed
         run: |
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-          if [ -x "$SDKMANAGER" ]; then
-            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-            "$SDKMANAGER" "cmake;3.22.1" >/dev/null 2>&1 || true
+
+          # Используем уже установленную NDK или доустанавливаем 26.1.10909125
+          NDK_VER=""
+          if [ -d "${SDK_ROOT}/ndk" ]; then
+            NDK_VER=$(ls -1 "${SDK_ROOT}/ndk" | sort -V | tail -n 1 || true)
           fi
+          if [ -z "$NDK_VER" ] || [ ! -x "${SDK_ROOT}/ndk/${NDK_VER}/ndk-build" ]; then
+            NDK_VER="26.1.10909125"
+            if [ -x "$SDKMANAGER" ]; then
+              yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+              "$SDKMANAGER" "ndk;${NDK_VER}"
+            fi
+          fi
+          if [ ! -d "${SDK_ROOT}/cmake/3.22.1" ] && [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" "cmake;3.22.1"
+          fi
+
+          echo "ANDROID_NDK_VERSION=${NDK_VER}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
+          echo "Detected NDK: ${NDK_VER} at ${SDK_ROOT}/ndk/${NDK_VER}"
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4

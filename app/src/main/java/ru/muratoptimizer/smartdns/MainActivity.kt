@@ -48,6 +48,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
+    private data class AppRow(val name: String, val pkg: String)
+
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val speedHandler = Handler(Looper.getMainLooper())
     private lateinit var settings: SettingsSnapshot
@@ -1192,7 +1194,6 @@ class MainActivity : AppCompatActivity() {
             .show()
 
         uiScope.launch {
-            data class AppRow(val name: String, val pkg: String)
             val allApps = withContext(Dispatchers.IO) {
                 val pm = packageManager
                 val installed = try {

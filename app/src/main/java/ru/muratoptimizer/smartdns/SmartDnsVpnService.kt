@@ -20,6 +20,7 @@ import java.io.FileOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 
 class SmartDnsVpnService : VpnService() {
 
@@ -218,7 +219,7 @@ class SmartDnsVpnService : VpnService() {
         dpiClient = client
 
         // Запускаем нативный :native в фоновом потоке, чтобы не блокировать MainThread сервиса
-        Thread({
+        thread(name = "DpiVpnStarter", isDaemon = true) {
             val dupFd = try {
                 ParcelFileDescriptor.dup(pfd.fileDescriptor)
             } catch (e: Exception) {
@@ -228,7 +229,7 @@ class SmartDnsVpnService : VpnService() {
             if (dupFd == null) {
                 VpnStateBus.setRunning(false, error = "Ошибка передачи TUN fd в ByeDPI")
                 stopVpn(stopServiceSelf = true)
-                return@Thread
+                return@thread
             }
             val (ok, err) = client.startBlocking(
                 args = argv,
@@ -246,16 +247,13 @@ class SmartDnsVpnService : VpnService() {
                     VpnStateBus.setRunning(false, error = "Ошибка ByeDPI: $err")
                     stopVpn(stopServiceSelf = true)
                 }
-                return@Thread
+                return@thread
             }
 
             DiagLogger.i("VPN", "✓ Одновременный режим ${cfg.activeEngineSummary()} активен (SOCKS5:1080 + SmartDNS:1053)")
             VpnStateBus.setRunning(true, dpiActive = true, banner = cfg.activeEngineSummary())
             updateNotification()
             SmartDnsTileService.requestTileRefresh(this)
-        }, "DpiVpnStarter").apply {
-            isDaemon = true
-            start()
         }
     }
 
