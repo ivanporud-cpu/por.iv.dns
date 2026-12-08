@@ -4,8 +4,10 @@ import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLHandshakeException
@@ -14,262 +16,346 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 enum class FailureStage(val label: String, val advice: String) {
-    NO_ADDRESSES(
-        "DoH не вернул адресов",
-        "Ни один DoH-провайдер не ответил. Проверьте сеть, отключите Частный DNS или включите dns-ai.ru / свой DoH."
-    ),
-    TCP(
-        "TCP:443 недоступен",
-        "Оператор блокирует TCP до IP релея. Включите второй DoH-провайдер или проверьте Wi-Fi."
-    ),
-    TLS(
-        "обрыв TLS-рукопожатия",
-        "Соединение рвётся на этапе TLS (релей не поддерживает SNI или DPI). Попробуйте другой DoH-провайдер."
-    ),
-    CERTIFICATE(
-        "ошибка сертификата",
-        "IP вернул чужой сертификат (не Google) и был отклонён ради безопасности."
-    ),
-    REGION_BLOCK(
-        "региональный редирект",
-        "Релей открывается, но Google перенаправляет на /available-regions. Попробуйте другой DoH-провайдер."
-    ),
-    HTTP(
-        "ошибка HTTP 5xx",
-        "Релей ответил ошибкой сервера (5xx). Повторите подбор через минуту."
-    )
+    NO_ADDRESSES("DNS не ответил", "DNS-сервер не вернул IP. Выберите другую стратегию."),
+    TCP("TCP:443 недоступен", "Оператор блокирует TCP до IP релея."),
+    TLS("обрыв TLS / DPI", "Обрыв TLS (SNI-фильтрация провайдера). Включите ByeDPI или выберите другой релей."),
+    CERTIFICATE("ошибка сертификата", "IP вернул чужой сертификат."),
+    REGION_BLOCK("геоблок региона", "Региональное ограничение сервиса."),
+    HTTP("ошибка HTTP 5xx", "Сервер ответил ошибкой 5xx.")
 }
 
-data class ProbeTarget(
-    val host: String,
-    val label: String,
-    val browserPath: String? = null // non-null -> GET <path> + check /sorry and /available-regions
-)
-
-data class HostRankFailure(
-    val host: String,
-    val label: String,
-    val attempted: Int,
-    val stage: FailureStage,
-    val sampleError: String
-)
-
-data class RouteDiscoveryReport(
-    val ranked: List<RankedHost>,
-    val failures: List<HostRankFailure>,
-    val totalMs: Int
-)
-
-private data class SingleIpProbeResult(
-    val ip: String,
-    val provider: String,
+private data class IpHostProbeOutcome(
     val ok: Boolean,
     val rttMs: Int = 0,
-    val stage: FailureStage = FailureStage.TCP,
-    val error: String = ""
+    val httpCode: Int = 0,
+    val stage: FailureStage? = null,
+    val detail: String = ""
 )
 
 object RouteRanker {
-    private const val MAX_FALLBACKS = 3
-    private const val PROBE_TIMEOUT_MS = 4000
-    private const val RETRY_PAUSE_MS = 1800L
+    private const val PROBE_TIMEOUT_MS = 3200
+    private const val DNS_SCAN_TIMEOUT_MS = 2300
 
-    val CORE_TARGETS: List<ProbeTarget> = listOf(
-        ProbeTarget("gemini.google.com", "Gemini Web", browserPath = "/app"),
-        ProbeTarget("generativelanguage.googleapis.com", "Gemini API", browserPath = null),
-        ProbeTarget("aistudio.google.com", "AI Studio", browserPath = "/welcome"),
-        ProbeTarget("alkalicore-pa.clients6.google.com", "Gemini Backend", browserPath = null),
-        ProbeTarget("robinfrontend-pa.googleapis.com", "Gemini App", browserPath = null),
-        ProbeTarget("signaler-pa.googleapis.com", "Gemini Stream", browserPath = null),
-        ProbeTarget("subscriptionsfirstparty-pa.googleapis.com", "Gemini Sub", browserPath = null)
-    )
-
-    fun discoverAndRank(
+    fun runExhaustiveStrategyScan(
+        scope: StrategyScope,
         resolver: SmartDnsResolver,
         settings: SettingsSnapshot,
-        previousPins: Map<String, RankedHost>,
-        targets: List<ProbeTarget> = CORE_TARGETS,
-        onProgress: (String) -> Unit
-    ): RouteDiscoveryReport {
-        val tAll = System.nanoTime()
-        DiagLogger.i("RANK", "Старт автоподбора (${targets.size} хостов): providers=${settings.enabledProviderNames()}, customDoh=${settings.customDohUrl.ifBlank { "none" }}")
-        val rankedList = mutableListOf<RankedHost>()
-        var failures = mutableListOf<HostRankFailure>()
-        val triedByHost = HashMap<String, List<Pair<String, String>>>()
-        val discoveredRelays = LinkedHashMap<String, String>() // живые IP релеев, найденные в текущем прогоне
+        cancelFlag: AtomicBoolean,
+        onProgress: (done: Int, total: Int, statusText: String) -> Unit
+    ): FullStrategyScanReport {
+        val tStart = System.nanoTime()
+        val allStrategies = DnsCatalog.buildAllStrategies(settings)
+        val fullTargets = DnsCatalog.targetsFor(scope)
+        val canaryTargets = DnsCatalog.canaryTargetsFor(scope)
 
-        for ((idx, target) in targets.withIndex()) {
-            onProgress("Подбор ${idx + 1}/${targets.size}: ищу адреса для ${target.label}…")
-            val candidates = collectCandidates(
-                resolver = resolver,
-                settings = settings,
-                host = target.host,
-                previous = previousPins[target.host],
-                discoveredRelays = discoveredRelays
-            )
-            triedByHost[target.host] = candidates
+        DiagLogger.i(
+            "SCAN",
+            "=== Старт полного подбора [${scope.title}]: стратегий=${allStrategies.size}, целей=${fullTargets.size} ==="
+        )
 
-            if (candidates.isEmpty()) {
-                DiagLogger.w("RANK", "✖ ${target.host}: нет IP-кандидатов")
-                failures.add(
-                    HostRankFailure(
-                        host = target.host,
-                        label = target.label,
-                        attempted = 0,
-                        stage = FailureStage.NO_ADDRESSES,
-                        sampleError = "Нет подменённых IP"
-                    )
+        val probeCache = ConcurrentHashMap<String, IpHostProbeOutcome>()
+        val probeInflight = ConcurrentHashMap<String, Any>()
+
+        fun cachedProbe(target: ProbeTarget, ip: String): IpHostProbeOutcome {
+            if (target.requireSubstituted && SmartDnsResolver.looksGoogle(ip)) {
+                return IpHostProbeOutcome(false, 0, 0, FailureStage.REGION_BLOCK, "прямой IP Google (геоблок РФ)")
+            }
+            val key = "${target.host}|$ip"
+            probeCache[key]?.let { return it }
+            val lock = probeInflight.computeIfAbsent(key) { Any() }
+            synchronized(lock) {
+                try {
+                    probeCache[key]?.let { return it }
+                    val res = probeSingleHostIp(ip, target)
+                    probeCache[key] = res
+                    return res
+                } finally {
+                    probeInflight.remove(key, lock)
+                }
+            }
+        }
+
+        val phase1Total = allStrategies.size
+        val phase1Done = AtomicInteger(0)
+        onProgress(0, phase1Total * 2, "Фаза 1/2: опрос всех ${allStrategies.size} DNS и релеев…")
+
+        data class Phase1Item(
+            val strategy: StrategyCandidate,
+            val dnsAlive: Boolean,
+            val canaryPassed: Int,
+            val canaryResults: Map<String, TargetProbeResult>
+        )
+
+        val screenPool = Executors.newFixedThreadPool(14)
+        val phase1Items: List<Phase1Item> = try {
+            val tasks = allStrategies.map { strat ->
+                Callable {
+                    if (cancelFlag.get()) return@Callable Phase1Item(strat, false, 0, emptyMap())
+                    var anyDnsOk = false
+                    var passed = 0
+                    val resMap = LinkedHashMap<String, TargetProbeResult>()
+                    var consecutiveDnsFails = 0
+
+                    for (target in canaryTargets) {
+                        if (cancelFlag.get()) break
+                        if (consecutiveDnsFails >= 2 && strat.transport != StrategyTransport.DIRECT_RELAY) {
+                            resMap[target.host] = TargetProbeResult(
+                                target.host, target.label, target.group, false, false, "", 0, 0, 0,
+                                FailureStage.NO_ADDRESSES, "пропущено (DNS не отвечает)"
+                            )
+                            continue
+                        }
+                        val tr = testStrategyOnTarget(strat, target, resolver, ::cachedProbe)
+                        resMap[target.host] = tr
+                        if (tr.ip.isNotEmpty()) {
+                            anyDnsOk = true
+                            consecutiveDnsFails = 0
+                        } else {
+                            consecutiveDnsFails++
+                        }
+                        if (tr.ok) passed++
+                    }
+
+                    val doneNow = phase1Done.incrementAndGet()
+                    val mark = when {
+                        passed > 0 -> "✓ $passed/${canaryTargets.size}"
+                        anyDnsOk -> "DNS OK"
+                        else -> "нет ответа"
+                    }
+                    onProgress(doneNow, phase1Total * 2, "Фаза 1/2 ($doneNow/$phase1Total): ${strat.name} → $mark")
+                    Phase1Item(strat, anyDnsOk, passed, resMap)
+                }
+            }
+            screenPool.invokeAll(tasks).mapNotNull { try { it.get() } catch (_: Exception) { null } }
+        } finally {
+            screenPool.shutdownNow()
+        }
+
+        val liveForPhase2 = phase1Items.filter { item ->
+            if (item.strategy.transport == StrategyTransport.DIRECT_RELAY) item.canaryPassed > 0 else item.dnsAlive
+        }
+        val deadPhase1 = phase1Items.filter { it !in liveForPhase2 }
+
+        DiagLogger.i("SCAN", "Фаза 1 завершена: живых=${liveForPhase2.size}, не ответили=${deadPhase1.size}, IP=${probeCache.size}")
+
+        val finalResults = mutableListOf<StrategyEvalResult>()
+        for (dead in deadPhase1) {
+            val fullList = fullTargets.map { t ->
+                dead.canaryResults[t.host] ?: TargetProbeResult(
+                    t.host, t.label, t.group, false, false, "", 0, 0, 0,
+                    if (dead.strategy.transport == StrategyTransport.DIRECT_RELAY) FailureStage.TLS else FailureStage.NO_ADDRESSES,
+                    if (dead.strategy.transport == StrategyTransport.DIRECT_RELAY) "релей недоступен" else "DNS не ответил"
                 )
-                continue
             }
-
-            onProgress("Подбор ${idx + 1}/${targets.size}: проверяю ${candidates.size} IP (TCP→TLS→HTTP) для ${target.label}…")
-            val (okIps, failStage, sampleErr) = probeAllCandidates(target, candidates)
-            if (okIps.isNotEmpty()) {
-                val top = okIps.take(MAX_FALLBACKS)
-                rankedList.add(RankedHost(target.host, top, System.currentTimeMillis()))
-                for (r in top) {
-                    discoveredRelays.putIfAbsent(r.ip, r.provider)
-                }
-                DiagLogger.i("RANK", "✓ ${target.host}: ${okIps.size}/${candidates.size} OK, топ=${top.joinToString(",") { "${it.ip}(${it.rttMs}ms)" }}")
-                onProgress("✓ ${target.label}: прошли ${okIps.size}/${candidates.size}, лучший ${top.first().rttMs} мс (${top.first().ip})")
-            } else {
-                DiagLogger.w("RANK", "✖ ${target.host}: 0/${candidates.size} OK, стадия=${failStage.name}, err=$sampleErr")
-                failures.add(HostRankFailure(target.host, target.label, candidates.size, failStage, sampleErr))
-            }
+            finalResults.add(
+                StrategyEvalResult(dead.strategy, scope, 0, fullTargets.size, 0, 9999, 9999, dead.dnsAlive, fullList, emptyList())
+            )
         }
 
-        // Одна автоматическая повторная попытка только если сбои не связаны с отсутствием поддержки SNI на релее
-        if (failures.isNotEmpty() && rankedList.isEmpty()) {
-            onProgress("Повторная проверка ${failures.size} хост(ов) через 2 сек…")
-            try {
-                Thread.sleep(RETRY_PAUSE_MS)
-            } catch (_: InterruptedException) {
-            }
-            val stillFailed = mutableListOf<HostRankFailure>()
-            for (fail in failures) {
-                val target = targets.firstOrNull { it.host == fail.host } ?: continue
-                val prevCands = triedByHost[fail.host].orEmpty()
-                val freshCands = collectCandidates(resolver, settings, fail.host, previousPins[fail.host], discoveredRelays)
-                val merged = mergeCandidates(prevCands, freshCands)
-                if (merged.isEmpty()) {
-                    stillFailed.add(fail)
-                    continue
-                }
-                onProgress("Повтор: проверяю ${merged.size} IP для ${target.label}…")
-                val (okIps, failStage, sampleErr) = probeAllCandidates(target, merged)
-                if (okIps.isNotEmpty()) {
-                    val top = okIps.take(MAX_FALLBACKS)
-                    rankedList.add(RankedHost(target.host, top, System.currentTimeMillis()))
-                    for (r in top) discoveredRelays.putIfAbsent(r.ip, r.provider)
-                } else {
-                    stillFailed.add(HostRankFailure(target.host, target.label, merged.size, failStage, sampleErr))
-                }
-            }
-            failures = stillFailed
-        }
+        if (liveForPhase2.isNotEmpty() && !cancelFlag.get()) {
+            val phase2Total = liveForPhase2.size
+            val phase2Done = AtomicInteger(0)
+            val deepPool = Executors.newFixedThreadPool(10)
+            val deepEvaluated: List<StrategyEvalResult> = try {
+                val tasks = liveForPhase2.map { item ->
+                    Callable {
+                        val strat = item.strategy
+                        val tResults = mutableListOf<TargetProbeResult>()
+                        val hostPins = mutableListOf<RankedHost>()
+                        var consecutiveDnsFails = 0
 
-        val totalMs = ((System.nanoTime() - tAll) / 1_000_000L).toInt()
-        return RouteDiscoveryReport(rankedList, failures, totalMs)
-    }
+                        for (target in fullTargets) {
+                            if (cancelFlag.get()) break
+                            val prev = item.canaryResults[target.host]
+                            val tr = if (prev != null) {
+                                prev
+                            } else if (consecutiveDnsFails >= 3 && strat.transport != StrategyTransport.DIRECT_RELAY) {
+                                TargetProbeResult(
+                                    target.host, target.label, target.group, false, false, "", 0, 0, 0,
+                                    FailureStage.NO_ADDRESSES, "таймаут DNS"
+                                )
+                            } else {
+                                val fresh = testStrategyOnTarget(strat, target, resolver, ::cachedProbe)
+                                if (fresh.ip.isEmpty()) consecutiveDnsFails++ else consecutiveDnsFails = 0
+                                fresh
+                            }
+                            tResults.add(tr)
+                            if (tr.ok && tr.ip.isNotEmpty()) {
+                                val pinOk = !target.requireSubstituted || !SmartDnsResolver.looksGoogle(tr.ip)
+                                if (pinOk) {
+                                    hostPins.add(RankedHost(target.host, listOf(RankedIp(tr.ip, tr.tlsMs.coerceAtLeast(1), strat.name))))
+                                }
+                            }
+                        }
 
-    private fun collectCandidates(
-        resolver: SmartDnsResolver,
-        settings: SettingsSnapshot,
-        host: String,
-        previous: RankedHost?,
-        discoveredRelays: Map<String, String>
-    ): List<Pair<String, String>> {
-        val seen = LinkedHashMap<String, String>() // ip -> provider
+                        val okList = tResults.filter { it.ok }
+                        val subOkCount = okList.count { it.substituted }
+                        val pings = okList.map { it.tlsMs + it.dnsMs }.filter { it > 0 }
+                        val avgPing = if (pings.isNotEmpty()) (pings.sum() / pings.size) else 9999
+                        val bestPing = pings.minOrNull() ?: 9999
 
-        // 1) Параллельно опрашиваем ВСЕ включённые DoH-провайдеры (eu.geohide.ru, dns-ai.ru, custom DoH)
-        val dohHits = resolver.collectCandidateIpsParallel(host, settings)
-        for ((ip, prov) in dohHits) {
-            if (!SmartDnsResolver.looksGoogle(ip) && !seen.containsKey(ip)) {
-                seen[ip] = prov
-            }
-        }
-
-        // 2) Подкладываем уже найденные в этом прогоне рабочие IP релеев (напр. 45.131.64.204 от gemini.google.com),
-        //    чтобы проверить, принимает ли этот же релей SNI мобильного Gemini (robinfrontend-pa / signaler-pa)!
-        for ((ip, prov) in discoveredRelays) {
-            if (!SmartDnsResolver.looksGoogle(ip) && !seen.containsKey(ip)) {
-                seen[ip] = "$prov-relay"
-            }
-        }
-
-        // 3) Предыдущие проверенные пины этого хоста
-        if (previous != null) {
-            for (r in previous.ips) {
-                if (!SmartDnsResolver.looksGoogle(r.ip) && !seen.containsKey(r.ip)) {
-                    seen[r.ip] = r.provider
-                }
-            }
-        }
-
-        // 4) Старые резервные сиды GeoHide используем ТОЛЬКО в аварийном случае, если DoH вообще не вернул ни одного IP
-        if (seen.isEmpty() && settings.useGeohide) {
-            for (seedIp in SmartDnsResolver.GEOHIDE_FALLBACK_V4) {
-                if (!seen.containsKey(seedIp)) {
-                    seen[seedIp] = "geohide-tls"
-                }
-            }
-        }
-
-        return seen.entries.take(16).map { it.key to it.value }
-    }
-
-    private fun mergeCandidates(
-        a: List<Pair<String, String>>,
-        b: List<Pair<String, String>>
-    ): List<Pair<String, String>> {
-        val seen = LinkedHashMap<String, String>()
-        for ((ip, prov) in a) seen.putIfAbsent(ip, prov)
-        for ((ip, prov) in b) seen.putIfAbsent(ip, prov)
-        return seen.entries.take(16).map { it.key to it.value }
-    }
-
-    private fun probeAllCandidates(
-        target: ProbeTarget,
-        candidates: List<Pair<String, String>>
-    ): Triple<List<RankedIp>, FailureStage, String> {
-        val poolSize = minOf(8, maxOf(1, candidates.size))
-        val pool = Executors.newFixedThreadPool(poolSize)
-        return try {
-            val tasks = candidates.map { (ip, prov) ->
-                Callable { probeSingleIp(ip, prov, target) }
-            }
-            val futures = pool.invokeAll(tasks, PROBE_TIMEOUT_MS.toLong() + 1000L, TimeUnit.MILLISECONDS)
-            val passed = mutableListOf<RankedIp>()
-            var furthest = FailureStage.TCP
-            var sampleErr = ""
-
-            for (f in futures) {
-                if (f.isCancelled) continue
-                val res = try {
-                    f.get()
-                } catch (_: Exception) {
-                    null
-                } ?: continue
-                if (res.ok) {
-                    DiagLogger.d("PROBE", "OK  ${target.host} via ${res.ip} (${res.provider}) ${res.rttMs}мс")
-                    passed.add(RankedIp(res.ip, res.rttMs, res.provider))
-                } else {
-                    DiagLogger.d("PROBE", "ERR ${target.host} via ${res.ip} (${res.provider}) [${res.stage.name}] ${res.error}")
-                    if (res.stage.ordinal >= furthest.ordinal) {
-                        furthest = res.stage
-                        if (res.error.isNotBlank()) sampleErr = res.error
+                        val done2 = phase2Done.incrementAndGet()
+                        val overallProgress = phase1Total + (done2 * phase1Total / maxOf(1, phase2Total))
+                        onProgress(
+                            overallProgress,
+                            phase1Total * 2,
+                            "Фаза 2/2 ($done2/$phase2Total): ${strat.name} → ${okList.size}/${fullTargets.size} (${if (avgPing < 9000) "${avgPing} мс" else "—"})"
+                        )
+                        DiagLogger.i("SCAN", "  [${strat.transport.label}] ${strat.name}: OK=${okList.size}/${fullTargets.size}, SmartDNS=$subOkCount, avgPing=${avgPing}ms")
+                        StrategyEvalResult(strat, scope, okList.size, fullTargets.size, subOkCount, avgPing, bestPing, item.dnsAlive, tResults, hostPins)
                     }
                 }
+                deepPool.invokeAll(tasks).mapNotNull { try { it.get() } catch (_: Exception) { null } }
+            } finally {
+                deepPool.shutdownNow()
             }
-            passed.sortBy { it.rttMs }
-            Triple(passed, furthest, sampleErr)
-        } finally {
-            pool.shutdownNow()
+            finalResults.addAll(deepEvaluated)
+        }
+
+        buildComboStrategyResult(scope, fullTargets, finalResults)?.let { finalResults.add(it) }
+
+        val sorted = sortResults(finalResults, StrategySortMode.BY_PING)
+        val elapsedMs = ((System.nanoTime() - tStart) / 1_000_000L).toInt()
+        DiagLogger.i("SCAN", "=== Подбор [${scope.title}] завершён за ${elapsedMs} мс: всего=${sorted.size}, рабочих=${sorted.count { it.passedCount > 0 }} ===")
+
+        val report = FullStrategyScanReport(
+            scope = scope,
+            results = sorted,
+            totalStrategiesTested = allStrategies.size,
+            totalTargets = fullTargets.size,
+            uniqueIpsProbed = probeCache.size,
+            elapsedMs = elapsedMs,
+            cancelled = cancelFlag.get()
+        )
+        DiagLogger.storeScanReport(report)
+        return report
+    }
+
+    fun sortResults(list: List<StrategyEvalResult>, mode: StrategySortMode): List<StrategyEvalResult> {
+        return when (mode) {
+            StrategySortMode.BY_PING -> list.sortedWith(
+                compareBy<StrategyEvalResult>(
+                    { if (it.passedCount > 0) 0 else 1 },
+                    { if (it.strategy.transport == StrategyTransport.MULTI_AUTO && it.passedCount > 0) 0 else 1 },
+                    { it.avgPingMs },
+                    { -it.passedCount },
+                    { -it.substitutedCount },
+                    { if (it.dnsWorking) 0 else 1 }
+                )
+            )
+            StrategySortMode.BY_COVERAGE -> list.sortedWith(
+                compareBy<StrategyEvalResult>(
+                    { -it.passedCount },
+                    { -it.substitutedCount },
+                    { it.avgPingMs },
+                    { if (it.dnsWorking) 0 else 1 }
+                )
+            )
         }
     }
 
-    private fun probeSingleIp(ip: String, provider: String, target: ProbeTarget): SingleIpProbeResult {
+    private fun buildComboStrategyResult(
+        scope: StrategyScope,
+        targets: List<ProbeTarget>,
+        evaluated: List<StrategyEvalResult>
+    ): StrategyEvalResult? {
+        val workingNonCombo = evaluated.filter { it.passedCount > 0 && it.strategy.transport != StrategyTransport.MULTI_AUTO }
+        if (workingNonCombo.isEmpty()) return null
+
+        val bestBase = workingNonCombo
+            .filter { it.strategy.transport == StrategyTransport.DOH || it.strategy.transport == StrategyTransport.UDP53 }
+            .sortedWith(compareBy<StrategyEvalResult>({ -it.passedCount }, { it.avgPingMs }))
+            .firstOrNull()
+            ?: workingNonCombo.minByOrNull { it.avgPingMs }
+            ?: return null
+
+        val comboTargets = mutableListOf<TargetProbeResult>()
+        val comboPins = mutableListOf<RankedHost>()
+
+        for (t in targets) {
+            val candidatesForHost = mutableListOf<Pair<TargetProbeResult, String>>()
+            for (ev in workingNonCombo) {
+                val tr = ev.targetResults.firstOrNull { it.host == t.host && it.ok && it.ip.isNotEmpty() } ?: continue
+                candidatesForHost.add(tr to ev.strategy.name)
+            }
+            if (candidatesForHost.isNotEmpty()) {
+                candidatesForHost.sortWith(compareBy<Pair<TargetProbeResult, String>>({ if (it.first.substituted) 0 else 1 }, { it.first.tlsMs }))
+                val best = candidatesForHost.first()
+                comboTargets.add(best.first.copy(detail = "${best.first.detail} [${best.second}]"))
+
+                val uniqueIps = LinkedHashMap<String, RankedIp>()
+                for ((tr, provName) in candidatesForHost) {
+                    if (!uniqueIps.containsKey(tr.ip)) {
+                        uniqueIps[tr.ip] = RankedIp(tr.ip, tr.tlsMs.coerceAtLeast(1), provName)
+                    }
+                    if (uniqueIps.size >= 3) break
+                }
+                comboPins.add(RankedHost(t.host, uniqueIps.values.toList()))
+            } else {
+                comboTargets.add(
+                    TargetProbeResult(t.host, t.label, t.group, false, false, "", 0, 0, 0, FailureStage.TLS, "ни одна стратегия не прошла")
+                )
+            }
+        }
+
+        val okList = comboTargets.filter { it.ok }
+        if (okList.isEmpty()) return null
+        val avgPing = okList.map { it.tlsMs }.filter { it > 0 }.let { if (it.isEmpty()) 9999 else it.sum() / it.size }
+        val bestPing = okList.map { it.tlsMs }.filter { it > 0 }.minOrNull() ?: 9999
+
+        val comboStrat = StrategyCandidate(
+            id = "combo:${scope.key}",
+            name = "⚡ Авто-комбо (Лучшие IP · база: ${bestBase.strategy.name})",
+            category = "Combo",
+            transport = StrategyTransport.MULTI_AUTO,
+            endpoint = bestBase.strategy.endpoint,
+            host = bestBase.strategy.host,
+            bootstrapIps = bestBase.strategy.bootstrapIps,
+            note = "Для каждого сервиса закреплён самый быстрый IP из всех проверенных DNS"
+        )
+        return StrategyEvalResult(comboStrat, scope, okList.size, targets.size, okList.count { it.substituted }, avgPing, bestPing, true, comboTargets, comboPins)
+    }
+
+    private fun testStrategyOnTarget(
+        strategy: StrategyCandidate,
+        target: ProbeTarget,
+        resolver: SmartDnsResolver,
+        cachedProbe: (ProbeTarget, String) -> IpHostProbeOutcome
+    ): TargetProbeResult {
+        val (ips, dnsMs, dnsErr) = resolver.queryStrategyIpv4(strategy, target.host, DNS_SCAN_TIMEOUT_MS)
+        if (ips.isEmpty()) {
+            return TargetProbeResult(
+                target.host, target.label, target.group, false, false, "", dnsMs, 0, 0,
+                FailureStage.NO_ADDRESSES, dnsErr.ifBlank { "DNS не ответил" }
+            )
+        }
+
+        val ordered = ips.sortedBy { if (!SmartDnsResolver.looksGoogle(it)) 0 else 1 }.take(2)
+        var bestOutcome: IpHostProbeOutcome? = null
+        var bestIp = ordered.first()
+
+        for (ip in ordered) {
+            val out = cachedProbe(target, ip)
+            if (out.ok) {
+                return TargetProbeResult(
+                    target.host, target.label, target.group, true, !SmartDnsResolver.looksGoogle(ip),
+                    ip, dnsMs, out.rttMs, out.httpCode, null, out.detail
+                )
+            }
+            if (bestOutcome == null || (out.stage?.ordinal ?: 0) >= (bestOutcome.stage?.ordinal ?: 0)) {
+                bestOutcome = out
+                bestIp = ip
+            }
+        }
+
+        return TargetProbeResult(
+            target.host, target.label, target.group, false, !SmartDnsResolver.looksGoogle(bestIp),
+            bestIp, dnsMs, bestOutcome?.rttMs ?: 0, bestOutcome?.httpCode ?: 0,
+            bestOutcome?.stage ?: FailureStage.TCP, bestOutcome?.detail ?: "недоступен"
+        )
+    }
+
+    private fun probeSingleHostIp(ip: String, target: ProbeTarget): IpHostProbeOutcome {
         val t0 = System.nanoTime()
         var rawSock: Socket? = null
         var sslSock: SSLSocket? = null
@@ -284,32 +370,26 @@ object RouteRanker {
             sslSock.soTimeout = PROBE_TIMEOUT_MS
             try {
                 sslSock.startHandshake()
-            } catch (e: SSLPeerUnverifiedException) {
-                return SingleIpProbeResult(ip, provider, false, stage = FailureStage.CERTIFICATE, error = e.message ?: "cert error")
+            } catch (_: SSLPeerUnverifiedException) {
+                return IpHostProbeOutcome(false, stage = FailureStage.CERTIFICATE, detail = "чужой сертификат")
             } catch (e: SSLHandshakeException) {
                 val msg = (e.message ?: "").lowercase()
-                val st = if (msg.contains("cert") || msg.contains("trust") || msg.contains("anchor")) {
-                    FailureStage.CERTIFICATE
-                } else {
-                    FailureStage.TLS
-                }
-                return SingleIpProbeResult(ip, provider, false, stage = st, error = e.message ?: "tls handshake failed")
+                val st = if (msg.contains("cert") || msg.contains("trust") || msg.contains("anchor")) FailureStage.CERTIFICATE else FailureStage.TLS
+                return IpHostProbeOutcome(false, stage = st, detail = (e.message ?: "обрыв TLS").take(60))
             }
 
             val verifier = HttpsURLConnection.getDefaultHostnameVerifier()
             if (!verifier.verify(target.host, sslSock.session)) {
-                return SingleIpProbeResult(ip, provider, false, stage = FailureStage.CERTIFICATE, error = "hostname mismatch")
+                return IpHostProbeOutcome(false, stage = FailureStage.CERTIFICATE, detail = "hostname mismatch")
             }
 
-            val reqLine = if (target.browserPath != null) {
-                "GET ${target.browserPath} HTTP/1.1\r\n"
-            } else {
-                "HEAD / HTTP/1.1\r\n"
-            }
+            val path = target.browserPath ?: "/"
+            val method = if (target.browserPath != null) "GET" else "HEAD"
             val reqBytes = (
-                reqLine +
+                "$method $path HTTP/1.1\r\n" +
                 "Host: ${target.host}\r\n" +
-                "User-Agent: Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36\r\n" +
+                "User-Agent: Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36\r\n" +
+                "Accept: text/html,application/json,*/*;q=0.8\r\n" +
                 "Accept-Encoding: identity\r\n" +
                 "Connection: close\r\n\r\n"
             ).toByteArray(Charsets.US_ASCII)
@@ -317,64 +397,79 @@ object RouteRanker {
             sslSock.outputStream.write(reqBytes)
             sslSock.outputStream.flush()
 
-            val headerBytes = readHttpHeaders(sslSock, maxBytes = 16384)
-            val headerStr = String(headerBytes, Charsets.ISO_8859_1)
-            val firstLine = headerStr.lineSequence().firstOrNull()?.trim() ?: ""
+            val respBytes = readHttpPreview(sslSock, maxBytes = 8192)
+            val respStr = String(respBytes, Charsets.ISO_8859_1)
+            val headEnd = respStr.indexOf("\r\n\r\n")
+            val headerPart = if (headEnd > 0) respStr.substring(0, headEnd) else respStr
+            val bodyPart = if (headEnd > 0) respStr.substring(headEnd + 4).lowercase() else ""
+            val firstLine = headerPart.lineSequence().firstOrNull()?.trim() ?: ""
             val statusCode = parseHttpStatus(firstLine)
-                ?: return SingleIpProbeResult(ip, provider, false, stage = FailureStage.HTTP, error = "некорректный HTTP-ответ")
+                ?: return IpHostProbeOutcome(false, stage = FailureStage.HTTP, detail = "пустой HTTP-ответ")
 
-            if (target.browserPath != null) {
-                if (statusCode !in 200..399) {
-                    return SingleIpProbeResult(ip, provider, false, stage = FailureStage.HTTP, error = "HTTP $statusCode")
-                }
-                if (statusCode in 300..399) {
-                    val loc = headerStr.lineSequence()
-                        .firstOrNull { it.startsWith("location:", ignoreCase = true) }
-                        ?.substringAfter(':')
-                        ?.trim()
-                        ?.substringBefore('?')
-                        ?.lowercase()
-                        ?: ""
-                    if (loc.contains("/sorry") || loc.contains("/available-regions")) {
-                        return SingleIpProbeResult(ip, provider, false, stage = FailureStage.REGION_BLOCK, error = "редирект на $loc")
-                    }
-                }
-            } else {
-                if (statusCode >= 500) {
-                    return SingleIpProbeResult(ip, provider, false, stage = FailureStage.HTTP, error = "HTTP $statusCode")
-                }
+            val location = headerPart.lineSequence()
+                .firstOrNull { it.startsWith("location:", ignoreCase = true) }
+                ?.substringAfter(':')
+                ?.trim()
+                ?.lowercase()
+                ?: ""
+            val isCfChallenge = headerPart.contains("cf-mitigated", ignoreCase = true) ||
+                (headerPart.contains("cloudflare", ignoreCase = true) && statusCode == 403)
+
+            if (statusCode == 451) {
+                return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.REGION_BLOCK, detail = "HTTP 451 (геоблок)")
+            }
+            if (location.contains("/available-regions") || location.contains("/sorry") ||
+                location.contains("blockpage") || location.contains("rkn") || location.contains("forbidden")
+            ) {
+                return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.REGION_BLOCK, detail = "редирект ${location.substringBefore('?').take(40)}")
+            }
+            if (bodyPart.contains("user location is not supported") ||
+                bodyPart.contains("unsupported_country") ||
+                bodyPart.contains("not available in your country") ||
+                bodyPart.contains("not available in your region") ||
+                bodyPart.contains("access from your country is restricted")
+            ) {
+                return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.REGION_BLOCK, detail = "HTTP $statusCode (геоблок)")
+            }
+            if (statusCode >= 500) {
+                return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.HTTP, detail = "HTTP $statusCode")
+            }
+
+            val isGoogleApiAuth = target.host.contains("googleapis.com") && statusCode in listOf(400, 401, 403, 404)
+            if (statusCode == 403 && !isCfChallenge && !isGoogleApiAuth && target.browserPath != null) {
+                return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.REGION_BLOCK, detail = "HTTP 403 (отказ)")
             }
 
             val rttMs = maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
-            return SingleIpProbeResult(ip, provider, true, rttMs = rttMs)
+            val detail = when {
+                isCfChallenge -> "TLS OK (CF $statusCode)"
+                isGoogleApiAuth -> "Google API ($statusCode)"
+                else -> "HTTP $statusCode"
+            }
+            return IpHostProbeOutcome(true, rttMs = rttMs, httpCode = statusCode, stage = null, detail = detail)
         } catch (exc: Exception) {
-            return SingleIpProbeResult(
-                ip = ip,
-                provider = provider,
-                ok = false,
-                stage = FailureStage.TCP,
-                error = exc.message ?: exc.javaClass.simpleName
-            )
+            return IpHostProbeOutcome(false, stage = FailureStage.TCP, detail = (exc.message ?: exc.javaClass.simpleName).take(60))
         } finally {
             try { sslSock?.close() } catch (_: Exception) {}
             try { rawSock?.close() } catch (_: Exception) {}
         }
     }
 
-    private fun readHttpHeaders(sock: SSLSocket, maxBytes: Int): ByteArray {
+    private fun readHttpPreview(sock: SSLSocket, maxBytes: Int): ByteArray {
         val inp = sock.inputStream
         val out = ByteArrayOutputStream()
         val buf = ByteArray(2048)
+        var gotHeaders = false
         while (out.size() < maxBytes) {
-            val n = try {
-                inp.read(buf)
-            } catch (_: Exception) {
-                break
-            }
+            val n = try { inp.read(buf) } catch (_: Exception) { break }
             if (n <= 0) break
             out.write(buf, 0, n)
             val arr = out.toByteArray()
-            if (containsHeaderEnd(arr)) return arr
+            if (!gotHeaders && containsHeaderEnd(arr)) {
+                gotHeaders = true
+                if (arr.size >= 1536) return arr
+                try { sock.soTimeout = 350 } catch (_: Exception) {}
+            }
         }
         return out.toByteArray()
     }
@@ -383,9 +478,7 @@ object RouteRanker {
         for (i in 0 until bytes.size - 3) {
             if (bytes[i] == 13.toByte() && bytes[i + 1] == 10.toByte() &&
                 bytes[i + 2] == 13.toByte() && bytes[i + 3] == 10.toByte()
-            ) {
-                return true
-            }
+            ) return true
         }
         return false
     }

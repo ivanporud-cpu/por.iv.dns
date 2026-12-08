@@ -7,16 +7,26 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.net.TrafficStats
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.KeyEvent
 import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.ProgressBar
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,58 +39,170 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import ru.muratoptimizer.smartdns.dpi.DpiCatalog
+import ru.muratoptimizer.smartdns.dpi.DpiStrategyResult
+import ru.muratoptimizer.smartdns.dpi.DpiStrategyTester
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val speedHandler = Handler(Looper.getMainLooper())
     private lateinit var settings: SettingsSnapshot
 
+    private var activeTabIndex: Int = 0 // 0=Home, 1=AI, 2=Web, 3=DPI, 4=Settings
+
+    // --- Header & Tabs ---
     private lateinit var tvHeaderStatus: TextView
+    private lateinit var tabBtnHome: TextView
+    private lateinit var tabBtnAi: TextView
+    private lateinit var tabBtnWeb: TextView
+    private lateinit var tabBtnDpi: TextView
+    private lateinit var tabBtnSettings: TextView
+
+    private lateinit var panelHome: LinearLayout
+    private lateinit var panelAi: LinearLayout
+    private lateinit var panelWeb: LinearLayout
+    private lateinit var panelDpi: LinearLayout
+    private lateinit var panelSettings: LinearLayout
+
+    // --- Tab 1: Home ---
     private lateinit var btnPower: LinearLayout
     private lateinit var tvPowerTitle: TextView
     private lateinit var tvPowerSub: TextView
+    private lateinit var tvSpeedDown: TextView
+    private lateinit var tvSpeedUp: TextView
+    private lateinit var tvDnsPing: TextView
+    private lateinit var speedSparkline: SpeedSparklineView
+    private lateinit var tvSessionBytes: TextView
+    private lateinit var tvQpm: TextView
+    private lateinit var tvSessionUptime: TextView
     private lateinit var tvStatSmart: TextView
     private lateinit var tvStatDirect: TextView
     private lateinit var tvStatCache: TextView
     private lateinit var tvStatErr: TextView
-
+    private lateinit var btnToggleDns: TextView
+    private lateinit var btnToggleDpi: TextView
+    private lateinit var tvActiveDnsSummary: TextView
+    private lateinit var tvActiveDpiSummary: TextView
+    private lateinit var tvWhitelistBadge: TextView
     private lateinit var btnModeAll: TextView
     private lateinit var btnModeList: TextView
     private lateinit var rowExcludeGemini: LinearLayout
     private lateinit var cbExcludeGemini: CheckBox
     private lateinit var tvExcludeGeminiSub: TextView
-    private lateinit var btnTestGemini: TextView
     private lateinit var btnClearCache: TextView
-    private lateinit var tvTestResult: TextView
+    private lateinit var btnHomeDownloadLog: TextView
+    private lateinit var btnHomeDownloadJournal: TextView
+    private lateinit var tvHomeNotice: TextView
 
+    // --- Tab 2: AI ---
+    private lateinit var btnAiStartScan: TextView
+    private lateinit var btnAiDownloadLog: TextView
+    private lateinit var pbAiScan: ProgressBar
+    private lateinit var tvAiScanStatus: TextView
+    private lateinit var btnAiSortPing: TextView
+    private lateinit var btnAiSortCoverage: TextView
+    private lateinit var spinnerAiStrategies: Spinner
+    private lateinit var tvAiSelectedSummary: TextView
+    private lateinit var tvAiTargetsDetail: TextView
+
+    // --- Tab 3: Web ---
+    private lateinit var btnWebStartScan: TextView
+    private lateinit var btnWebDownloadLog: TextView
+    private lateinit var pbWebScan: ProgressBar
+    private lateinit var tvWebScanStatus: TextView
+    private lateinit var btnWebSortPing: TextView
+    private lateinit var btnWebSortCoverage: TextView
+    private lateinit var spinnerWebStrategies: Spinner
+    private lateinit var tvWebSelectedSummary: TextView
+    private lateinit var tvWebTargetsDetail: TextView
+
+    // --- Tab 4: DPI ---
+    private lateinit var spinnerDpiPack: Spinner
+    private lateinit var btnDpiEditSni: TextView
+    private lateinit var btnDpiStartScan: TextView
+    private lateinit var btnDpiDownloadLog: TextView
+    private lateinit var pbDpiScan: ProgressBar
+    private lateinit var tvDpiScanStatus: TextView
+    private lateinit var btnDpiSortPing: TextView
+    private lateinit var btnDpiSortCoverage: TextView
+    private lateinit var spinnerDpiStrategies: Spinner
+    private lateinit var tvDpiActiveCmd: TextView
+    private lateinit var tvDpiSitesDetail: TextView
+
+    // --- Tab 5: Settings ---
+    private lateinit var rowWhitelistToggle: LinearLayout
+    private lateinit var tvWhitelistState: TextView
+    private lateinit var rowWhitelistApps: LinearLayout
+    private lateinit var tvWhitelistAppsSub: TextView
     private lateinit var rowGeohide: LinearLayout
     private lateinit var tvGeohideState: TextView
+    private lateinit var rowBezmezhau: LinearLayout
+    private lateinit var tvBezmezhauState: TextView
     private lateinit var rowDnsAi: LinearLayout
     private lateinit var tvDnsAiState: TextView
     private lateinit var rowCustomDoh: LinearLayout
     private lateinit var tvCustomDohVal: TextView
-
+    private lateinit var btnResetStrategy: TextView
+    private lateinit var rowCustomDomains: LinearLayout
+    private lateinit var tvDomainsSummary: TextView
     private lateinit var rowAutoBoot: LinearLayout
     private lateinit var tvAutoBootState: TextView
     private lateinit var rowIpv6Block: LinearLayout
     private lateinit var tvIpv6State: TextView
-    private lateinit var rowCustomDomains: LinearLayout
-    private lateinit var tvDomainsSummary: TextView
     private lateinit var rowQuickTile: LinearLayout
     private lateinit var tvQuickTileSub: TextView
     private lateinit var rowUpdates: LinearLayout
     private lateinit var tvUpdateSub: TextView
     private lateinit var tvUpdateState: TextView
-    private lateinit var tvDnsLogsHeader: TextView
-
-    private var pendingInstallApk: File? = null
-    private var updateBusy: Boolean = false
-    private lateinit var tvDnsLogs: TextView
     private lateinit var btnDownloadJournal: TextView
     private lateinit var btnDownloadLog: TextView
+    private lateinit var tvDnsLogsHeader: TextView
+    private lateinit var tvDnsLogs: TextView
     private lateinit var tvDiagLogsHeader: TextView
     private lateinit var tvDiagLogs: TextView
+
+    // --- Scan States ---
+    private var aiResults: List<StrategyEvalResult> = emptyList()
+    private var aiSortMode: StrategySortMode = StrategySortMode.BY_PING
+    private var aiScanRunning: Boolean = false
+    private val aiCancelFlag = AtomicBoolean(false)
+    private var suppressAiSpinner: Boolean = false
+
+    private var webResults: List<StrategyEvalResult> = emptyList()
+    private var webSortMode: StrategySortMode = StrategySortMode.BY_PING
+    private var webScanRunning: Boolean = false
+    private val webCancelFlag = AtomicBoolean(false)
+    private var suppressWebSpinner: Boolean = false
+
+    private var dpiResults: List<DpiStrategyResult> = emptyList()
+    private var dpiSortMode: StrategySortMode = StrategySortMode.BY_PING
+    private var dpiScanRunning: Boolean = false
+    private val dpiCancelFlag = AtomicBoolean(false)
+    private var suppressDpiSpinner: Boolean = false
+    private var suppressDpiPackSpinner: Boolean = false
+
+    // --- Traffic Speed Telemetry ---
+    private var lastSampleRx: Long = -1L
+    private var lastSampleTx: Long = -1L
+    private var lastSampleTimeMs: Long = 0L
+    private var sessionBaseRx: Long = -1L
+    private var sessionBaseTx: Long = -1L
+    private var wasVpnRunningForTraffic: Boolean = false
+
+    // --- Updates ---
+    private var pendingInstallApk: File? = null
+    private var updateBusy: Boolean = false
+
+    private val speedTickRunnable = object : Runnable {
+        override fun run() {
+            updateTrafficTelemetry()
+            speedHandler.postDelayed(this, 1000L)
+        }
+    }
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -88,7 +210,7 @@ class MainActivity : AppCompatActivity() {
         if (res.resultCode == Activity.RESULT_OK) {
             SmartDnsVpnService.startService(this)
         } else {
-            Toast.makeText(this, "Нужно разрешить локальный VPN для перехвата DNS", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Нужно разрешить локальный VPN для работы SmartDNS + DPI", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -123,29 +245,39 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         settings = AppSettings.load(this)
-        DiagLogger.i("APP", "Открыт главный экран SmartDNS v${BuildConfig.VERSION_NAME} (TV=${isTelevision()}, mode=${settings.mode}, doh=${settings.enabledProviderNames()}, repo=${settings.githubRepo.ifBlank { "none" }})")
+        aiResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.AI), aiSortMode)
+        webResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.WEB), webSortMode)
+        dpiResults = DpiStrategyTester.sortDpiResults(AppSettings.loadDpiScanResults(this), dpiSortMode)
+
+        DiagLogger.i(
+            "APP",
+            "Открыт главный экран SmartDNS+DPI v${BuildConfig.VERSION_NAME} (TV=${isTelevision()}, engines=${settings.activeEngineSummary()}, wl=${settings.useAppWhitelist}(${settings.whitelistedApps.size}))"
+        )
         DiagLogger.logNetworkSnapshot(this, "APP_OPEN")
+
         bindViews()
         setupTvRemoteFocusAnimations()
+        setupSpinners()
         setupClicks()
+        selectTab(0)
         renderSettings()
+        renderDnsScanTab(StrategyScope.AI, selectActive = true)
+        renderDnsScanTab(StrategyScope.WEB, selectActive = true)
+        renderDpiScanTab(selectActive = true)
         renderRuntime(VpnStateBus.snapshot())
 
-        // Запрашиваем разрешение на уведомления (Android 13+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
 
-        // Ставим начальный фокус пульта прямо на главную кнопку питания
         btnPower.post { btnPower.requestFocus() }
 
         if (intent?.getBooleanExtra("auto_start_vpn", false) == true && !VpnStateBus.isRunning()) {
             requestStartVpn()
         }
 
-        // Тихая автопроверка обновлений на GitHub при запуске (не чаще 1 раза в 6 часов)
         maybeAutoCheckGithubUpdate()
     }
 
@@ -153,15 +285,24 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         VpnStateBus.addListener(stateListener)
         DiagLogger.addListener(diagListener)
+        lastSampleRx = TrafficStats.getTotalRxBytes()
+        lastSampleTx = TrafficStats.getTotalTxBytes()
+        lastSampleTimeMs = System.currentTimeMillis()
+        speedHandler.removeCallbacks(speedTickRunnable)
+        speedHandler.postDelayed(speedTickRunnable, 800L)
     }
 
     override fun onStop() {
         super.onStop()
+        speedHandler.removeCallbacks(speedTickRunnable)
         VpnStateBus.removeListener(stateListener)
         DiagLogger.removeListener(diagListener)
     }
 
     override fun onDestroy() {
+        aiCancelFlag.set(true)
+        webCancelFlag.set(true)
+        dpiCancelFlag.set(true)
         uiScope.cancel()
         super.onDestroy()
     }
@@ -173,76 +314,206 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindViews() {
         tvHeaderStatus = findViewById(R.id.tvHeaderStatus)
+        tabBtnHome = findViewById(R.id.tabBtnHome)
+        tabBtnAi = findViewById(R.id.tabBtnAi)
+        tabBtnWeb = findViewById(R.id.tabBtnWeb)
+        tabBtnDpi = findViewById(R.id.tabBtnDpi)
+        tabBtnSettings = findViewById(R.id.tabBtnSettings)
+
+        panelHome = findViewById(R.id.panelHome)
+        panelAi = findViewById(R.id.panelAi)
+        panelWeb = findViewById(R.id.panelWeb)
+        panelDpi = findViewById(R.id.panelDpi)
+        panelSettings = findViewById(R.id.panelSettings)
+
+        // Home
         btnPower = findViewById(R.id.btnPower)
         tvPowerTitle = findViewById(R.id.tvPowerTitle)
         tvPowerSub = findViewById(R.id.tvPowerSub)
+        tvSpeedDown = findViewById(R.id.tvSpeedDown)
+        tvSpeedUp = findViewById(R.id.tvSpeedUp)
+        tvDnsPing = findViewById(R.id.tvDnsPing)
+        speedSparkline = findViewById(R.id.speedSparkline)
+        tvSessionBytes = findViewById(R.id.tvSessionBytes)
+        tvQpm = findViewById(R.id.tvQpm)
+        tvSessionUptime = findViewById(R.id.tvSessionUptime)
         tvStatSmart = findViewById(R.id.tvStatSmart)
         tvStatDirect = findViewById(R.id.tvStatDirect)
         tvStatCache = findViewById(R.id.tvStatCache)
         tvStatErr = findViewById(R.id.tvStatErr)
-
+        btnToggleDns = findViewById(R.id.btnToggleDns)
+        btnToggleDpi = findViewById(R.id.btnToggleDpi)
+        tvActiveDnsSummary = findViewById(R.id.tvActiveDnsSummary)
+        tvActiveDpiSummary = findViewById(R.id.tvActiveDpiSummary)
+        tvWhitelistBadge = findViewById(R.id.tvWhitelistBadge)
         btnModeAll = findViewById(R.id.btnModeAll)
         btnModeList = findViewById(R.id.btnModeList)
         rowExcludeGemini = findViewById(R.id.rowExcludeGemini)
         cbExcludeGemini = findViewById(R.id.cbExcludeGemini)
         tvExcludeGeminiSub = findViewById(R.id.tvExcludeGeminiSub)
-        btnTestGemini = findViewById(R.id.btnTestGemini)
         btnClearCache = findViewById(R.id.btnClearCache)
-        tvTestResult = findViewById(R.id.tvTestResult)
+        btnHomeDownloadLog = findViewById(R.id.btnHomeDownloadLog)
+        btnHomeDownloadJournal = findViewById(R.id.btnHomeDownloadJournal)
+        tvHomeNotice = findViewById(R.id.tvHomeNotice)
 
+        // AI
+        btnAiStartScan = findViewById(R.id.btnAiStartScan)
+        btnAiDownloadLog = findViewById(R.id.btnAiDownloadLog)
+        pbAiScan = findViewById(R.id.pbAiScan)
+        tvAiScanStatus = findViewById(R.id.tvAiScanStatus)
+        btnAiSortPing = findViewById(R.id.btnAiSortPing)
+        btnAiSortCoverage = findViewById(R.id.btnAiSortCoverage)
+        spinnerAiStrategies = findViewById(R.id.spinnerAiStrategies)
+        tvAiSelectedSummary = findViewById(R.id.tvAiSelectedSummary)
+        tvAiTargetsDetail = findViewById(R.id.tvAiTargetsDetail)
+
+        // Web
+        btnWebStartScan = findViewById(R.id.btnWebStartScan)
+        btnWebDownloadLog = findViewById(R.id.btnWebDownloadLog)
+        pbWebScan = findViewById(R.id.pbWebScan)
+        tvWebScanStatus = findViewById(R.id.tvWebScanStatus)
+        btnWebSortPing = findViewById(R.id.btnWebSortPing)
+        btnWebSortCoverage = findViewById(R.id.btnWebSortCoverage)
+        spinnerWebStrategies = findViewById(R.id.spinnerWebStrategies)
+        tvWebSelectedSummary = findViewById(R.id.tvWebSelectedSummary)
+        tvWebTargetsDetail = findViewById(R.id.tvWebTargetsDetail)
+
+        // DPI
+        spinnerDpiPack = findViewById(R.id.spinnerDpiPack)
+        btnDpiEditSni = findViewById(R.id.btnDpiEditSni)
+        btnDpiStartScan = findViewById(R.id.btnDpiStartScan)
+        btnDpiDownloadLog = findViewById(R.id.btnDpiDownloadLog)
+        pbDpiScan = findViewById(R.id.pbDpiScan)
+        tvDpiScanStatus = findViewById(R.id.tvDpiScanStatus)
+        btnDpiSortPing = findViewById(R.id.btnDpiSortPing)
+        btnDpiSortCoverage = findViewById(R.id.btnDpiSortCoverage)
+        spinnerDpiStrategies = findViewById(R.id.spinnerDpiStrategies)
+        tvDpiActiveCmd = findViewById(R.id.tvDpiActiveCmd)
+        tvDpiSitesDetail = findViewById(R.id.tvDpiSitesDetail)
+
+        // Settings
+        rowWhitelistToggle = findViewById(R.id.rowWhitelistToggle)
+        tvWhitelistState = findViewById(R.id.tvWhitelistState)
+        rowWhitelistApps = findViewById(R.id.rowWhitelistApps)
+        tvWhitelistAppsSub = findViewById(R.id.tvWhitelistAppsSub)
         rowGeohide = findViewById(R.id.rowGeohide)
         tvGeohideState = findViewById(R.id.tvGeohideState)
+        rowBezmezhau = findViewById(R.id.rowBezmezhau)
+        tvBezmezhauState = findViewById(R.id.tvBezmezhauState)
         rowDnsAi = findViewById(R.id.rowDnsAi)
         tvDnsAiState = findViewById(R.id.tvDnsAiState)
         rowCustomDoh = findViewById(R.id.rowCustomDoh)
         tvCustomDohVal = findViewById(R.id.tvCustomDohVal)
-
+        btnResetStrategy = findViewById(R.id.btnResetStrategy)
+        rowCustomDomains = findViewById(R.id.rowCustomDomains)
+        tvDomainsSummary = findViewById(R.id.tvDomainsSummary)
         rowAutoBoot = findViewById(R.id.rowAutoBoot)
         tvAutoBootState = findViewById(R.id.tvAutoBootState)
         rowIpv6Block = findViewById(R.id.rowIpv6Block)
         tvIpv6State = findViewById(R.id.tvIpv6State)
-        rowCustomDomains = findViewById(R.id.rowCustomDomains)
-        tvDomainsSummary = findViewById(R.id.tvDomainsSummary)
         rowQuickTile = findViewById(R.id.rowQuickTile)
         tvQuickTileSub = findViewById(R.id.tvQuickTileSub)
         rowUpdates = findViewById(R.id.rowUpdates)
         tvUpdateSub = findViewById(R.id.tvUpdateSub)
         tvUpdateState = findViewById(R.id.tvUpdateState)
-        tvDnsLogsHeader = findViewById(R.id.tvDnsLogsHeader)
-        tvDnsLogs = findViewById(R.id.tvDnsLogs)
         btnDownloadJournal = findViewById(R.id.btnDownloadJournal)
         btnDownloadLog = findViewById(R.id.btnDownloadLog)
+        tvDnsLogsHeader = findViewById(R.id.tvDnsLogsHeader)
+        tvDnsLogs = findViewById(R.id.tvDnsLogs)
         tvDiagLogsHeader = findViewById(R.id.tvDiagLogsHeader)
         tvDiagLogs = findViewById(R.id.tvDiagLogs)
     }
 
     private fun setupTvRemoteFocusAnimations() {
         val focusables: List<View> = listOf(
-            btnPower, btnModeAll, btnModeList, rowExcludeGemini, btnTestGemini, btnClearCache,
-            rowGeohide, rowDnsAi, rowCustomDoh, rowAutoBoot, rowIpv6Block, rowCustomDomains,
-            rowQuickTile, rowUpdates, btnDownloadJournal, btnDownloadLog
+            tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnSettings,
+            btnPower, btnToggleDns, btnToggleDpi, tvWhitelistBadge,
+            btnModeAll, btnModeList, rowExcludeGemini,
+            btnClearCache, btnHomeDownloadLog, btnHomeDownloadJournal,
+            btnAiStartScan, btnAiDownloadLog, btnAiSortPing, btnAiSortCoverage,
+            btnWebStartScan, btnWebDownloadLog, btnWebSortPing, btnWebSortCoverage,
+            btnDpiEditSni, btnDpiStartScan, btnDpiDownloadLog, btnDpiSortPing, btnDpiSortCoverage, tvDpiActiveCmd,
+            rowWhitelistToggle, rowWhitelistApps, rowGeohide, rowBezmezhau, rowDnsAi, rowCustomDoh,
+            btnResetStrategy, rowCustomDomains, rowAutoBoot, rowIpv6Block, rowQuickTile, rowUpdates,
+            btnDownloadJournal, btnDownloadLog
         )
         for (v in focusables) {
             v.setOnFocusChangeListener { view, hasFocus ->
-                val scale = if (hasFocus) 1.025f else 1.0f
-                view.animate().scaleX(scale).scaleY(scale).setDuration(110).start()
-                view.elevation = if (hasFocus) 10f else 0f
+                val scale = if (hasFocus) 1.02f else 1.0f
+                view.animate().scaleX(scale).scaleY(scale).setDuration(100).start()
+                view.elevation = if (hasFocus) 8f else 0f
             }
-            // Поддержка кнопки OK / Enter на любом пульте Android TV
             v.setOnKeyListener { view, keyCode, event ->
                 if (event.action == KeyEvent.ACTION_UP &&
                     (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
                 ) {
                     view.performClick()
                     true
-                } else {
-                    false
-                }
+                } else false
             }
         }
     }
 
+    private fun setupSpinners() {
+        // AI strategies spinner -> auto-apply on user selection
+        spinnerAiStrategies.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressAiSpinner) return
+                val ev = aiResults.getOrNull(position) ?: return
+                applyDnsStrategy(ev, notifyUser = true)
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        // Web strategies spinner -> auto-apply on user selection
+        spinnerWebStrategies.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressWebSpinner) return
+                val ev = webResults.getOrNull(position) ?: return
+                applyDnsStrategy(ev, notifyUser = true)
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        // DPI site packs spinner
+        val dpiPackLabels = DpiCatalog.SITE_PACKS.map { it.title }
+        val packAdapter = ArrayAdapter(this, R.layout.item_spinner_dark, dpiPackLabels).apply {
+            setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
+        }
+        suppressDpiPackSpinner = true
+        spinnerDpiPack.adapter = packAdapter
+        val curPackIdx = DpiCatalog.SITE_PACKS.indexOfFirst { it.id == settings.dpiSitePackId }.coerceAtLeast(0)
+        spinnerDpiPack.setSelection(curPackIdx, false)
+        suppressDpiPackSpinner = false
+        spinnerDpiPack.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressDpiPackSpinner) return
+                val pack = DpiCatalog.SITE_PACKS.getOrNull(position) ?: return
+                if (pack.id != settings.dpiSitePackId) {
+                    updateSettings(settings.copy(dpiSitePackId = pack.id), reloadVpn = false)
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        // DPI strategies spinner -> auto-apply on user selection
+        spinnerDpiStrategies.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressDpiSpinner) return
+                val ev = dpiResults.getOrNull(position) ?: return
+                applyDpiStrategy(ev, notifyUser = true)
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+    }
+
     private fun setupClicks() {
+        tabBtnHome.setOnClickListener { selectTab(0) }
+        tabBtnAi.setOnClickListener { selectTab(1) }
+        tabBtnWeb.setOnClickListener { selectTab(2) }
+        tabBtnDpi.setOnClickListener { selectTab(3) }
+        tabBtnSettings.setOnClickListener { selectTab(4) }
+
         btnPower.setOnClickListener {
             if (VpnStateBus.isRunning()) {
                 SmartDnsVpnService.stopService(this)
@@ -251,69 +522,170 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        btnModeAll.setOnClickListener {
-            updateSettings(settings.copy(mode = AppSettings.MODE_ALL_EXCEPT_RU))
+        btnToggleDns.setOnClickListener {
+            val next = !settings.dnsEnabled
+            if (!next && !settings.dpiEnabled) {
+                Toast.makeText(this, "Должен быть включён хотя бы SmartDNS или ByeDPI", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            updateSettings(settings.copy(dnsEnabled = next))
         }
 
-        btnModeList.setOnClickListener {
-            updateSettings(settings.copy(mode = AppSettings.MODE_SMART_LIST))
+        btnToggleDpi.setOnClickListener {
+            val next = !settings.dpiEnabled
+            if (!next && !settings.dnsEnabled) {
+                Toast.makeText(this, "Должен быть включён хотя бы SmartDNS или ByeDPI", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            updateSettings(settings.copy(dpiEnabled = next))
         }
 
+        tvWhitelistBadge.setOnClickListener {
+            selectTab(4)
+            showAppWhitelistPickerDialog()
+        }
+
+        btnModeAll.setOnClickListener { updateSettings(settings.copy(mode = AppSettings.MODE_ALL_EXCEPT_RU)) }
+        btnModeList.setOnClickListener { updateSettings(settings.copy(mode = AppSettings.MODE_SMART_LIST)) }
         rowExcludeGemini.setOnClickListener {
             updateSettings(settings.copy(excludeGeminiInAllMode = !settings.excludeGeminiInAllMode))
         }
 
+        btnClearCache.setOnClickListener {
+            SmartDnsVpnService.clearCache(this)
+            VpnStateBus.resetStats()
+            speedSparkline.reset()
+            DiagLogger.i("APP", "Пользователь сбросил кэш и статистику")
+            showNotice("✓ Кэш SmartDNS и счётчики сброшены.", "#34D399")
+        }
+
+        btnHomeDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnHomeDownloadLog, origLabel = "⬇ Скачать лог") }
+        btnHomeDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false, triggerBtn = btnHomeDownloadJournal, origLabel = "⬇ Журнал DNS") }
+
+        // AI tab
+        btnAiStartScan.setOnClickListener { toggleDnsScan(StrategyScope.AI) }
+        btnAiDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnAiDownloadLog, origLabel = "⬇ Лог") }
+        btnAiSortPing.setOnClickListener {
+            aiSortMode = StrategySortMode.BY_PING
+            aiResults = RouteRanker.sortResults(aiResults, aiSortMode)
+            renderDnsScanTab(StrategyScope.AI, selectActive = true)
+        }
+        btnAiSortCoverage.setOnClickListener {
+            aiSortMode = StrategySortMode.BY_COVERAGE
+            aiResults = RouteRanker.sortResults(aiResults, aiSortMode)
+            renderDnsScanTab(StrategyScope.AI, selectActive = true)
+        }
+
+        // Web tab
+        btnWebStartScan.setOnClickListener { toggleDnsScan(StrategyScope.WEB) }
+        btnWebDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnWebDownloadLog, origLabel = "⬇ Лог") }
+        btnWebSortPing.setOnClickListener {
+            webSortMode = StrategySortMode.BY_PING
+            webResults = RouteRanker.sortResults(webResults, webSortMode)
+            renderDnsScanTab(StrategyScope.WEB, selectActive = true)
+        }
+        btnWebSortCoverage.setOnClickListener {
+            webSortMode = StrategySortMode.BY_COVERAGE
+            webResults = RouteRanker.sortResults(webResults, webSortMode)
+            renderDnsScanTab(StrategyScope.WEB, selectActive = true)
+        }
+
+        // DPI tab
+        btnDpiEditSni.setOnClickListener { showEditDpiSniDialog() }
+        btnDpiStartScan.setOnClickListener { toggleDpiScan() }
+        btnDpiDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDpiDownloadLog, origLabel = "⬇ Лог") }
+        btnDpiSortPing.setOnClickListener {
+            dpiSortMode = StrategySortMode.BY_PING
+            dpiResults = DpiStrategyTester.sortDpiResults(dpiResults, dpiSortMode)
+            renderDpiScanTab(selectActive = true)
+        }
+        btnDpiSortCoverage.setOnClickListener {
+            dpiSortMode = StrategySortMode.BY_COVERAGE
+            dpiResults = DpiStrategyTester.sortDpiResults(dpiResults, dpiSortMode)
+            renderDpiScanTab(selectActive = true)
+        }
+        tvDpiActiveCmd.setOnClickListener { showEditDpiCommandDialog() }
+
+        // Settings tab
+        rowWhitelistToggle.setOnClickListener {
+            val next = !settings.useAppWhitelist
+            updateSettings(settings.copy(useAppWhitelist = next))
+            if (next && settings.whitelistedApps.isEmpty()) {
+                Toast.makeText(this, "Выберите приложения для белого списка", Toast.LENGTH_SHORT).show()
+                showAppWhitelistPickerDialog()
+            }
+        }
+        rowWhitelistApps.setOnClickListener { showAppWhitelistPickerDialog() }
+
         rowGeohide.setOnClickListener {
             val next = !settings.useGeohide
-            if (!next && !settings.useDnsAi && settings.customDohUrl.isBlank()) {
+            if (!next && !settings.useBezmezhau && !settings.useDnsAi && settings.customDohUrl.isBlank()) {
                 Toast.makeText(this, "Должен остаться хотя бы один DoH-провайдер", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             updateSettings(settings.copy(useGeohide = next))
         }
-
+        rowBezmezhau.setOnClickListener {
+            val next = !settings.useBezmezhau
+            if (!next && !settings.useGeohide && !settings.useDnsAi && settings.customDohUrl.isBlank()) {
+                Toast.makeText(this, "Должен остаться хотя бы один DoH-провайдер", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            updateSettings(settings.copy(useBezmezhau = next))
+        }
         rowDnsAi.setOnClickListener {
             val next = !settings.useDnsAi
-            if (!next && !settings.useGeohide && settings.customDohUrl.isBlank()) {
+            if (!next && !settings.useGeohide && !settings.useBezmezhau && settings.customDohUrl.isBlank()) {
                 Toast.makeText(this, "Должен остаться хотя бы один DoH-провайдер", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             updateSettings(settings.copy(useDnsAi = next))
         }
-
         rowCustomDoh.setOnClickListener { showCustomDohDialog() }
-
-        rowAutoBoot.setOnClickListener {
-            updateSettings(settings.copy(autoStartOnBoot = !settings.autoStartOnBoot))
+        btnResetStrategy.setOnClickListener {
+            AppSettings.clearRankedRoutes(this)
+            updateSettings(
+                settings.copy(
+                    activeStrategyId = "",
+                    activeStrategyName = "",
+                    activeStrategyTransport = "",
+                    activeStrategyEndpoint = "",
+                    activeStrategyHost = "",
+                    activeStrategyBootstrap = emptyList(),
+                    activeStrategyPingMs = 0
+                )
+            )
+            Toast.makeText(this, "DNS-стратегия и пины сброшены на авто-DoH", Toast.LENGTH_SHORT).show()
         }
-
-        rowIpv6Block.setOnClickListener {
-            updateSettings(settings.copy(blockIpv6OnSmartDns = !settings.blockIpv6OnSmartDns))
-        }
-
         rowCustomDomains.setOnClickListener { showDomainsAndPacksDialog() }
+        rowAutoBoot.setOnClickListener { updateSettings(settings.copy(autoStartOnBoot = !settings.autoStartOnBoot)) }
+        rowIpv6Block.setOnClickListener { updateSettings(settings.copy(blockIpv6OnSmartDns = !settings.blockIpv6OnSmartDns)) }
         rowQuickTile.setOnClickListener { onQuickTileRowClicked() }
         rowUpdates.setOnClickListener { showUpdateMenuDialog() }
+        btnDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false, triggerBtn = btnDownloadJournal, origLabel = "⬇ Скачать журнал") }
+        btnDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDownloadLog, origLabel = "⬇ Скачать лог") }
+    }
 
-        btnClearCache.setOnClickListener {
-            SmartDnsVpnService.clearCache(this)
-            VpnStateBus.resetStats()
-            DiagLogger.i("APP", "Пользователь сбросил кэш и журнал DNS")
-            tvTestResult.setTextColor(Color.parseColor("#34D399"))
-            tvTestResult.text = "✓ Кэш SmartDNS и счётчики сброшены."
+    private fun selectTab(idx: Int) {
+        activeTabIndex = idx
+        val tabs = listOf(tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnSettings)
+        val panels = listOf(panelHome, panelAi, panelWeb, panelDpi, panelSettings)
+        for (i in tabs.indices) {
+            tabs[i].setBackgroundResource(if (i == idx) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+            panels[i].visibility = if (i == idx) View.VISIBLE else View.GONE
         }
+    }
 
-        btnTestGemini.setOnClickListener { runStrategyAutoSelect() }
-        btnDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false) }
-        btnDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true) }
+    private fun showNotice(text: String, hexColor: String) {
+        tvHomeNotice.setTextColor(Color.parseColor(hexColor))
+        tvHomeNotice.text = text
     }
 
     private fun requestStartVpn() {
         val prepareIntent = try {
             VpnService.prepare(this)
         } catch (exc: Exception) {
-            tvTestResult.setTextColor(Color.parseColor("#F87171"))
-            tvTestResult.text = "✖ Прошивка ТВ не поддерживает стандартный VpnService: ${exc.message}"
+            showNotice("✖ Прошивка не поддерживает стандартный VpnService: ${exc.message}", "#F87171")
             return
         }
         if (prepareIntent != null) {
@@ -323,14 +695,47 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateSettings(next: SettingsSnapshot) {
+    private fun updateSettings(next: SettingsSnapshot, reloadVpn: Boolean = true) {
         settings = next
         AppSettings.save(this, next)
         renderSettings()
-        SmartDnsVpnService.reloadConfig(this)
+        if (reloadVpn) {
+            SmartDnsVpnService.reloadConfig(this)
+        }
     }
 
     private fun renderSettings() {
+        btnToggleDns.setBackgroundResource(if (settings.dnsEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnToggleDns.text = if (settings.dnsEnabled) "SmartDNS: ВКЛ" else "SmartDNS: ВЫКЛ"
+        btnToggleDpi.setBackgroundResource(if (settings.dpiEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnToggleDpi.text = if (settings.dpiEnabled) "ByeDPI: ВКЛ" else "ByeDPI: ВЫКЛ"
+
+        val dnsStrat = settings.activeStrategyOrNull()
+        tvActiveDnsSummary.text = if (!settings.dnsEnabled) {
+            "DNS: выключен (прямой системный DNS)"
+        } else if (dnsStrat != null) {
+            val pingTxt = if (settings.activeStrategyPingMs in 1..8999) " · ${settings.activeStrategyPingMs} мс" else ""
+            "DNS: ${dnsStrat.name}$pingTxt"
+        } else {
+            "DNS: авто (${settings.enabledProviderNames().joinToString(" + ")})"
+        }
+        tvActiveDnsSummary.setTextColor(Color.parseColor(if (settings.dnsEnabled) "#34D399" else "#667B9C"))
+
+        val dpiPingTxt = if (settings.dpiActivePingMs in 1..8999) " (${settings.dpiActivePingMs} мс)" else ""
+        tvActiveDpiSummary.text = if (settings.dpiEnabled) {
+            "DPI$dpiPingTxt: ${settings.dpiCommand}"
+        } else {
+            "DPI: выключен (только перехват DNS)"
+        }
+        tvActiveDpiSummary.setTextColor(Color.parseColor(if (settings.dpiEnabled) "#38BDF8" else "#667B9C"))
+
+        tvWhitelistBadge.text = if (settings.useAppWhitelist) {
+            "Белый список: ВКЛ (${settings.whitelistedApps.size} прил.) · Изменить →"
+        } else {
+            "Белый список: ВЫКЛ (весь трафик устройства) · Настроить →"
+        }
+        tvWhitelistBadge.setTextColor(Color.parseColor(if (settings.useAppWhitelist) "#FBBF24" else "#93A7C6"))
+
         val isAll = settings.mode == AppSettings.MODE_ALL_EXCEPT_RU
         btnModeAll.setBackgroundResource(if (isAll) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnModeList.setBackgroundResource(if (!isAll) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
@@ -338,60 +743,51 @@ class MainActivity : AppCompatActivity() {
         cbExcludeGemini.isChecked = settings.excludeGeminiInAllMode
         rowExcludeGemini.alpha = if (isAll) 1.0f else 0.65f
         tvExcludeGeminiSub.text = when {
-            isAll && settings.excludeGeminiInAllMode ->
-                "Активно: Gemini идёт в обход SmartDNS (DIRECT), защита от бана"
-            isAll && !settings.excludeGeminiInAllMode ->
-                "Выключено: Gemini идёт через SmartDNS вместе с остальными сайтами"
-            else ->
-                "Сработает при выборе «Все зарубежные» (сейчас выбран «По списку»)"
+            isAll && settings.excludeGeminiInAllMode -> "Активно: Gemini идёт в обход SmartDNS (DIRECT), защита от бана"
+            isAll && !settings.excludeGeminiInAllMode -> "Выключено: Gemini идёт через SmartDNS вместе с остальными сайтами"
+            else -> "Сработает при выборе «Все зарубежные» (сейчас выбран «По списку»)"
         }
 
-        // На Android TV шторки быстрых настроек нет — скрываем эту строку на ТВ
-        rowQuickTile.visibility = if (isTelevision()) View.GONE else View.VISIBLE
-        if (!isTelevision()) {
-            tvQuickTileSub.text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                "Нажмите, чтобы добавить плитку SmartDNS в шторку в 1 клик"
-            } else {
-                "Плитка «SmartDNS» готова — нажмите для инструкции по добавлению в шторку"
-            }
+        btnDpiEditSni.text = "SNI: ${settings.dpiSni}"
+        tvDpiActiveCmd.text = "Активная команда (нажмите для правки): ${settings.dpiCommand}"
+
+        setToggleLabel(tvWhitelistState, settings.useAppWhitelist)
+        tvWhitelistAppsSub.text = if (settings.whitelistedApps.isEmpty()) {
+            "Выбрано приложений: 0 (нажмите, чтобы добавить)"
+        } else {
+            "Выбрано приложений: ${settings.whitelistedApps.size} (${settings.whitelistedApps.take(3).joinToString(", ")}${if (settings.whitelistedApps.size > 3) "…" else ""})"
         }
 
         setToggleLabel(tvGeohideState, settings.useGeohide)
+        setToggleLabel(tvBezmezhauState, settings.useBezmezhau)
         setToggleLabel(tvDnsAiState, settings.useDnsAi)
         setToggleLabel(tvAutoBootState, settings.autoStartOnBoot)
         setToggleLabel(tvIpv6State, settings.blockIpv6OnSmartDns)
 
-        tvCustomDohVal.text = if (settings.customDohUrl.isBlank()) {
-            "Не задан (нажмите OK, чтобы указать)"
-        } else {
-            settings.customDohUrl
-        }
+        tvCustomDohVal.text = settings.customDohUrl.ifBlank { "Не задан (нажмите, чтобы указать)" }
 
         val activePacks = mutableListOf<String>()
         if (settings.packGoogleAi) activePacks.add("Google AI")
         if (settings.packOpenAi) activePacks.add("ChatGPT")
         if (settings.packClaude) activePacks.add("Claude")
         if (settings.packDevAi) activePacks.add("Другие AI")
+        if (settings.packGeoWeb) activePacks.add("Гео-сайты РФ")
         val packsStr = if (activePacks.isEmpty()) "наборы выкл." else activePacks.joinToString(", ")
-        tvDomainsSummary.text = "$packsStr · своих доменов: ${settings.customDomains.size}"
+        tvDomainsSummary.text = "$packsStr · своих: ${settings.customDomains.size}"
+
+        rowQuickTile.visibility = if (isTelevision()) View.GONE else View.VISIBLE
+        if (!isTelevision()) {
+            tvQuickTileSub.text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                "Нажмите, чтобы добавить плитку SmartDNS в шторку в 1 клик"
+            } else {
+                "Плитка «SmartDNS» готова — нажмите для инструкции"
+            }
+        }
+
         tvUpdateSub.text = if (settings.githubRepo.isBlank()) {
             "v${BuildConfig.VERSION_NAME} · укажите GitHub owner/repo"
         } else {
             "v${BuildConfig.VERSION_NAME} · ${settings.githubRepo}"
-        }
-        renderPinnedSummaryIfIdle()
-    }
-
-    private fun renderPinnedSummaryIfIdle() {
-        if (!btnTestGemini.isEnabled) return
-        val pins = AppSettings.loadRankedRoutes(this)
-        if (pins.isEmpty()) {
-            tvTestResult.setTextColor(Color.parseColor("#93A7C6"))
-            tvTestResult.text = "Нажмите «Автоподбор», чтобы перебрать DoH + 10 релеев GeoHide (TCP→TLS→HTTP) и закрепить топ-3 быстрых IP."
-        } else {
-            val lead = pins["gemini.google.com"]?.ips?.firstOrNull() ?: pins.values.first().ips.first()
-            tvTestResult.setTextColor(Color.parseColor("#34D399"))
-            tvTestResult.text = "✓ Закреплено маршрутов: ${pins.size}/${RouteRanker.CORE_TARGETS.size} · лучший: ${lead.ip} (${lead.rttMs} мс, ${lead.provider})"
         }
     }
 
@@ -401,50 +797,45 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderRuntime(snap: VpnRuntimeSnapshot) {
-        val modeShort = when {
-            settings.mode == AppSettings.MODE_ALL_EXCEPT_RU && settings.excludeGeminiInAllMode -> "Все зарубежные (без Gemini)"
-            settings.mode == AppSettings.MODE_ALL_EXCEPT_RU -> "Все зарубежные"
-            else -> "По списку"
-        }
-        val provShort = settings.enabledProviderNames().joinToString(" + ")
-
+        val engines = settings.activeEngineSummary()
+        val wlShort = if (settings.useAppWhitelist) " · Белый список (${settings.whitelistedApps.size})" else ""
         if (snap.running) {
+            if (!wasVpnRunningForTraffic) {
+                wasVpnRunningForTraffic = true
+                sessionBaseRx = TrafficStats.getTotalRxBytes()
+                sessionBaseTx = TrafficStats.getTotalTxBytes()
+            }
             btnPower.setBackgroundResource(R.drawable.bg_power_on)
-            tvPowerTitle.text = "SMARTDNS АКТИВЕН (ВЫКЛЮЧИТЬ)"
-            tvPowerSub.text = "$provShort · $modeShort · 10.215.0.2"
-            tvHeaderStatus.text = "● Активен · $provShort"
+            tvPowerTitle.text = "${snap.activeModeBanner.uppercase(Locale.ROOT)} АКТИВЕН"
+            tvPowerSub.text = "Нажмите, чтобы выключить$wlShort"
+            tvHeaderStatus.text = "● Активен · ${snap.activeModeBanner}$wlShort"
             tvHeaderStatus.setTextColor(Color.parseColor("#34D399"))
         } else {
+            wasVpnRunningForTraffic = false
             btnPower.setBackgroundResource(R.drawable.bg_power_off)
-            tvPowerTitle.text = "ВКЛЮЧИТЬ SMARTDNS"
-            tvPowerSub.text = if (isTelevision()) {
-                "Нажмите OK на пульте для запуска ($provShort)"
-            } else {
-                "Нажмите, чтобы включить ($provShort · $modeShort)"
-            }
-            tvHeaderStatus.text = if (isTelevision()) {
-                "Выключен · Управление с пульта (▲▼◄► + OK)"
-            } else {
-                "Выключен · трафик напрямую"
-            }
+            tvPowerTitle.text = "ВКЛЮЧИТЬ ${engines.uppercase(Locale.ROOT)}"
+            tvPowerSub.text = "Нажмите для запуска ($engines$wlShort)"
+            tvHeaderStatus.text = "Выключен · $engines"
             tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
+        }
+
+        if (snap.lastError.isNotBlank() && !snap.running) {
+            showNotice("✖ ${snap.lastError}", "#F87171")
         }
 
         tvStatSmart.text = snap.smartDnsHits.toString()
         tvStatDirect.text = snap.directHits.toString()
         tvStatCache.text = snap.cacheHits.toString()
         tvStatErr.text = snap.errors.toString()
+        tvDnsPing.text = if (snap.avgDnsMs > 0) "${snap.avgDnsMs} мс" else "— мс"
+        tvQpm.text = "${snap.queriesPerMin} зап/мин"
         tvDnsLogsHeader.text = "ПОСЛЕДНИЕ DNS-ЗАПРОСЫ (в журнале: ${snap.totalJournalCount})"
 
         if (snap.logs.isEmpty()) {
-            tvDnsLogs.text = if (snap.running) {
-                "SmartDNS работает. Откройте браузер или приложение — запросы появятся здесь."
-            } else {
-                "Ожидание включения SmartDNS…"
-            }
+            tvDnsLogs.text = if (snap.running) "Активно. Откройте браузер или приложение — запросы появятся здесь." else "Ожидание включения…"
         } else {
             val sb = StringBuilder()
-            for (item in snap.logs.take(10)) {
+            for (item in snap.logs.take(12)) {
                 val mark = if (item.ok) "✓" else "✖"
                 sb.append("${item.ts} $mark ${item.host} [${item.qType}] → ${item.route} (${item.ip}, ${item.ms}мс)\n")
             }
@@ -452,358 +843,489 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderDiagLogs(recent: List<String>, total: Int) {
-        tvDiagLogsHeader.text = "ДИАГНОСТИЧЕСКИЙ ЛОГ (строк: $total)"
-        if (recent.isEmpty()) {
-            tvDiagLogs.text = "Лог событий (DoH, TLS, TUN, сеть) появится здесь…"
+    private fun updateTrafficTelemetry() {
+        val now = System.currentTimeMillis()
+        val rx = TrafficStats.getTotalRxBytes()
+        val tx = TrafficStats.getTotalTxBytes()
+        if (rx >= 0 && tx >= 0 && lastSampleRx >= 0 && lastSampleTx >= 0 && now > lastSampleTimeMs) {
+            val dtSec = maxOf(0.2, (now - lastSampleTimeMs) / 1000.0)
+            val rxBps = maxOf(0L, rx - lastSampleRx) / dtSec
+            val txBps = maxOf(0L, tx - lastSampleTx) / dtSec
+            tvSpeedDown.text = formatRate(rxBps)
+            tvSpeedUp.text = formatRate(txBps)
+            speedSparkline.pushSample((rxBps / 1024.0).toFloat(), (txBps / 1024.0).toFloat())
+
+            if (wasVpnRunningForTraffic && sessionBaseRx >= 0 && sessionBaseTx >= 0) {
+                val sessRx = maxOf(0L, rx - sessionBaseRx)
+                val sessTx = maxOf(0L, tx - sessionBaseTx)
+                tvSessionBytes.text = "Трафик: ↓ ${formatBytes(sessRx)} · ↑ ${formatBytes(sessTx)}"
+            }
+        }
+        lastSampleRx = rx
+        lastSampleTx = tx
+        lastSampleTimeMs = now
+
+        val snap = VpnStateBus.snapshot()
+        if (snap.running && snap.sessionStartedAtMs > 0L) {
+            val sec = maxOf(0L, (now - snap.sessionStartedAtMs) / 1000L)
+            val h = sec / 3600L
+            val m = (sec % 3600L) / 60L
+            val s = sec % 60L
+            tvSessionUptime.text = String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
         } else {
-            tvDiagLogs.text = recent.takeLast(10).joinToString("\n")
+            tvSessionUptime.text = "00:00:00"
         }
     }
 
-    private fun exportReport(isFullDiagLog: Boolean) {
-        val btn = if (isFullDiagLog) btnDownloadLog else btnDownloadJournal
-        val origLabel = if (isFullDiagLog) "⬇ Скачать лог" else "⬇ Скачать журнал"
-        btn.isEnabled = false
-        btn.text = "Сохранение…"
-
-        val cfgSnap = settings
-        uiScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                val txt = if (isFullDiagLog) {
-                    DiagLogger.buildDiagLogTxt(this@MainActivity, cfgSnap)
-                } else {
-                    DiagLogger.buildJournalTxt(this@MainActivity, cfgSnap)
-                }
-                val prefix = if (isFullDiagLog) "smartdns_diag_log" else "smartdns_dns_journal"
-                LogExporter.saveTextReport(this@MainActivity, prefix, txt)
-            }
-            btn.isEnabled = true
-            btn.text = origLabel
-
-            if (res.ok) {
-                val kb = String.format(java.util.Locale.US, "%.1f КБ", res.sizeBytes / 1024.0)
-                val title = if (isFullDiagLog) "Диагностический лог сохранён" else "DNS-журнал сохранён"
-                tvTestResult.setTextColor(Color.parseColor("#34D399"))
-                tvTestResult.text = "✓ $title ($kb):\n${res.displayPath}"
-                Toast.makeText(this@MainActivity, "Сохранено: ${res.displayPath}", Toast.LENGTH_LONG).show()
-
-                // На смартфоне предлагаем сразу отправить TXT-файл в 1 клик (удобно скинуть на анализ)
-                if (!isTelevision() && res.shareFile != null) {
-                    AlertDialog.Builder(this@MainActivity, R.style.TvDarkDialog)
-                        .setTitle(title)
-                        .setMessage("Файл ($kb) сохранён:\n${res.displayPath}\n\nХотите сразу отправить его?")
-                        .setPositiveButton("Поделиться") { _, _ ->
-                            LogExporter.shareFile(this@MainActivity, res.shareFile, title)
-                        }
-                        .setNegativeButton("ОК", null)
-                        .show()
-                }
-            } else {
-                tvTestResult.setTextColor(Color.parseColor("#F87171"))
-                tvTestResult.text = "✖ Не удалось сохранить файл: ${res.error}"
-                Toast.makeText(this@MainActivity, "Ошибка сохранения: ${res.error}", Toast.LENGTH_LONG).show()
-            }
+    private fun formatRate(bytesPerSec: Double): String {
+        return when {
+            bytesPerSec >= 1024.0 * 1024.0 -> String.format(Locale.US, "%.2f МБ/с", bytesPerSec / (1024.0 * 1024.0))
+            bytesPerSec >= 1024.0 -> String.format(Locale.US, "%.1f КБ/с", bytesPerSec / 1024.0)
+            else -> String.format(Locale.US, "%.0f Б/с", bytesPerSec)
         }
     }
 
-    private fun runStrategyAutoSelect() {
-        btnTestGemini.isEnabled = false
-        btnTestGemini.text = "Подбор…"
-        tvTestResult.setTextColor(Color.parseColor("#38BDF8"))
-        tvTestResult.text = "Запуск перебора стратегий (DoH + 10 релеев GeoHide → TCP → TLS → HTTP)…"
+    private fun formatBytes(bytes: Long): String {
+        return when {
+            bytes >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f ГБ", bytes / (1024.0 * 1024.0 * 1024.0))
+            bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f МБ", bytes / (1024.0 * 1024.0))
+            bytes >= 1024L -> String.format(Locale.US, "%.0f КБ", bytes / 1024.0)
+            else -> "$bytes Б"
+        }
+    }
+
+    // ==================== АВТОПОДБОР DNS (НЕЙРОСЕТИ / ВЕСЬ ИНТЕРНЕТ) ====================
+    private fun toggleDnsScan(scope: StrategyScope) {
+        val isAi = scope == StrategyScope.AI
+        val isRunning = if (isAi) aiScanRunning else webScanRunning
+        if (isRunning) {
+            (if (isAi) aiCancelFlag else webCancelFlag).set(true)
+            (if (isAi) tvAiScanStatus else tvWebScanStatus).text = "Останавливаю подбор…"
+            return
+        }
+
+        if (isAi) {
+            aiScanRunning = true
+            aiCancelFlag.set(false)
+            btnAiStartScan.text = "■ Остановить"
+            pbAiScan.progress = 0
+            tvAiScanStatus.text = "Запуск полного перебора всех DNS (Нейросети)…"
+        } else {
+            webScanRunning = true
+            webCancelFlag.set(false)
+            btnWebStartScan.text = "■ Остановить"
+            pbWebScan.progress = 0
+            tvWebScanStatus.text = "Запуск полного перебора всех DNS (Весь интернет)…"
+        }
 
         val cfgSnap = settings
-        val prevPins = AppSettings.loadRankedRoutes(this)
+        val cancelFlag = if (isAi) aiCancelFlag else webCancelFlag
 
         uiScope.launch {
             val report = withContext(Dispatchers.IO) {
                 val r = SmartDnsResolver()
-                RouteRanker.discoverAndRank(
+                RouteRanker.runExhaustiveStrategyScan(
+                    scope = scope,
                     resolver = r,
                     settings = cfgSnap,
-                    previousPins = prevPins,
-                    onProgress = { msg ->
+                    cancelFlag = cancelFlag,
+                    onProgress = { done, total, msg ->
                         runOnUiThread {
-                            tvTestResult.setTextColor(Color.parseColor("#93A7C6"))
-                            tvTestResult.text = msg
+                            val pct = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
+                            if (isAi) {
+                                pbAiScan.progress = pct
+                                tvAiScanStatus.text = msg
+                            } else {
+                                pbWebScan.progress = pct
+                                tvWebScanStatus.text = msg
+                            }
                         }
                     }
                 )
             }
 
-            btnTestGemini.isEnabled = true
-            btnTestGemini.text = "Автоподбор"
-
-            if (report.ranked.isNotEmpty()) {
-                // Объединяем новые рабочие пины с уже сохранёнными, не затирая исправные хосты
-                val merged = LinkedHashMap<String, RankedHost>(prevPins)
-                for (rh in report.ranked) {
-                    merged[rh.host] = rh
-                }
-                AppSettings.saveRankedRoutes(this@MainActivity, merged.values.toList())
-                SmartDnsVpnService.reloadConfig(this@MainActivity)
+            if (isAi) {
+                aiScanRunning = false
+                btnAiStartScan.text = "▶ Подобрать все DNS"
+                pbAiScan.progress = 100
+                aiResults = RouteRanker.sortResults(report.results, aiSortMode)
+                AppSettings.saveScanResults(this@MainActivity, StrategyScope.AI, aiResults)
+            } else {
+                webScanRunning = false
+                btnWebStartScan.text = "▶ Подобрать для интернета"
+                pbWebScan.progress = 100
+                webResults = RouteRanker.sortResults(report.results, webSortMode)
+                AppSettings.saveScanResults(this@MainActivity, StrategyScope.WEB, webResults)
             }
 
-            val sb = StringBuilder()
-            if (report.ranked.isNotEmpty()) {
-                sb.append("✓ Автоподбор завершён за ${report.totalMs} мс (закреплено ${report.ranked.size}/${RouteRanker.CORE_TARGETS.size}):\n")
-                for (rh in report.ranked) {
-                    val best = rh.ips.first()
-                    sb.append("• ${rh.host}: ${best.ip} (${best.rttMs} мс, резерв: ${rh.ips.size})\n")
-                }
-            }
-            if (report.failures.isNotEmpty()) {
-                val firstFail = report.failures.first()
-                sb.append("⚠ Не прошли (${report.failures.size}): ")
-                sb.append(report.failures.joinToString(", ") { "${it.label} [${it.stage.label}]" })
-                sb.append("\nСовет: ${firstFail.stage.advice}")
-            }
+            val list = if (isAi) aiResults else webResults
+            val workingCnt = list.count { it.passedCount > 0 }
+            val sec = String.format(Locale.US, "%.1f", report.elapsedMs / 1000.0)
+            val statusTxt = "✓ Готово за ${sec}с · проверено ${report.totalStrategiesTested} стратегий (${report.uniqueIpsProbed} IP) · рабочих: $workingCnt"
+            if (isAi) tvAiScanStatus.text = statusTxt else tvWebScanStatus.text = statusTxt
 
-            tvTestResult.setTextColor(
-                Color.parseColor(
-                    when {
-                        report.ranked.isNotEmpty() && report.failures.isEmpty() -> "#34D399"
-                        report.ranked.isNotEmpty() -> "#FBBF24"
-                        else -> "#F87171"
-                    }
-                )
-            )
-            tvTestResult.text = sb.toString().trimEnd()
+            // Автоматически применяем лучшую рабочую стратегию #1
+            val best = list.firstOrNull { it.passedCount > 0 }
+            if (best != null) {
+                applyDnsStrategy(best, notifyUser = false)
+                Toast.makeText(this@MainActivity, "Применена лучшая DNS-стратегия: ${best.strategy.name}", Toast.LENGTH_SHORT).show()
+            }
+            renderDnsScanTab(scope, selectActive = true)
         }
     }
 
-    private fun maybeAutoCheckGithubUpdate() {
-        val repo = settings.githubRepo
-        if (repo.isBlank()) return
-        val now = System.currentTimeMillis()
-        val last = AppSettings.getLastUpdateCheckMs(this)
-        val sixHoursMs = 6L * 60L * 60L * 1000L
-        if (now - last < sixHoursMs) return
-        AppSettings.setLastUpdateCheckMs(this, now)
-        checkGithubUpdates(silent = true)
+    private fun renderDnsScanTab(scope: StrategyScope, selectActive: Boolean) {
+        val isAi = scope == StrategyScope.AI
+        val list = if (isAi) aiResults else webResults
+        val sortMode = if (isAi) aiSortMode else webSortMode
+        val spinner = if (isAi) spinnerAiStrategies else spinnerWebStrategies
+        val btnPing = if (isAi) btnAiSortPing else btnWebSortPing
+        val btnCov = if (isAi) btnAiSortCoverage else btnWebSortCoverage
+        val tvSummary = if (isAi) tvAiSelectedSummary else tvWebSelectedSummary
+        val tvDetail = if (isAi) tvAiTargetsDetail else tvWebTargetsDetail
+
+        btnPing.setBackgroundResource(if (sortMode == StrategySortMode.BY_PING) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnCov.setBackgroundResource(if (sortMode == StrategySortMode.BY_COVERAGE) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+
+        if (list.isEmpty()) {
+            val emptyAdapter = ArrayAdapter(this, R.layout.item_spinner_dark, listOf("— Запустите автоподбор выше —")).apply {
+                setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
+            }
+            if (isAi) suppressAiSpinner = true else suppressWebSpinner = true
+            spinner.adapter = emptyAdapter
+            if (isAi) suppressAiSpinner = false else suppressWebSpinner = false
+            tvSummary.text = "Список стратегий пока пуст."
+            tvDetail.text = "Нажмите кнопку подбора, чтобы проверить все DNS-серверы и релеи."
+            return
+        }
+
+        val labels = list.map { it.shortSpinnerLabel() }
+        val adapter = ArrayAdapter(this, R.layout.item_spinner_dark, labels).apply {
+            setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
+        }
+        val selIdx = if (selectActive && settings.activeStrategyId.isNotBlank()) {
+            list.indexOfFirst { it.strategy.id == settings.activeStrategyId }.let { if (it >= 0) it else 0 }
+        } else 0
+
+        if (isAi) suppressAiSpinner = true else suppressWebSpinner = true
+        spinner.adapter = adapter
+        spinner.setSelection(selIdx, false)
+        spinner.post {
+            if (isAi) suppressAiSpinner = false else suppressWebSpinner = false
+        }
+
+        renderDnsStrategyDetail(list[selIdx], tvSummary, tvDetail)
     }
 
-    private fun showUpdateMenuDialog() {
-        val repoLabel = settings.githubRepo.ifBlank { "не задан" }
-        AlertDialog.Builder(this, R.style.TvDarkDialog)
-            .setTitle("Обновления через GitHub")
-            .setMessage("Текущая версия: v${BuildConfig.VERSION_NAME}\nРепозиторий: $repoLabel")
-            .setPositiveButton("Проверить сейчас") { _, _ ->
-                if (settings.githubRepo.isBlank()) {
-                    showEditGithubRepoDialog(checkAfterSave = true)
-                } else {
-                    checkGithubUpdates(silent = false)
+    private fun applyDnsStrategy(ev: StrategyEvalResult, notifyUser: Boolean) {
+        val s = ev.strategy
+        val prevPins = LinkedHashMap<String, RankedHost>(AppSettings.loadRankedRoutes(this))
+        for (rh in ev.rankedHosts) {
+            prevPins[rh.host] = rh
+        }
+        AppSettings.saveRankedRoutes(this, prevPins.values.toList())
+
+        val nextCfg = settings.copy(
+            dnsEnabled = true,
+            activeStrategyId = s.id,
+            activeStrategyName = s.name,
+            activeStrategyTransport = s.transport.code,
+            activeStrategyEndpoint = s.endpoint,
+            activeStrategyHost = s.host,
+            activeStrategyBootstrap = s.bootstrapIps,
+            activeStrategyPingMs = if (ev.avgPingMs < 9000) ev.avgPingMs else 0
+        )
+        updateSettings(nextCfg, reloadVpn = true)
+
+        val isAi = ev.scope == StrategyScope.AI
+        renderDnsStrategyDetail(
+            ev,
+            if (isAi) tvAiSelectedSummary else tvWebSelectedSummary,
+            if (isAi) tvAiTargetsDetail else tvWebTargetsDetail
+        )
+        DiagLogger.i("APP", "Применена DNS-стратегия: ${s.name} [${s.transport.label} -> ${s.endpoint}] (${ev.passedCount}/${ev.totalCount}, ${ev.avgPingMs}мс)")
+        if (notifyUser) {
+            Toast.makeText(this, "✓ Применена: ${s.name}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun renderDnsStrategyDetail(ev: StrategyEvalResult, tvSummary: TextView, tvDetail: TextView) {
+        val pingStr = if (ev.passedCount > 0 && ev.avgPingMs < 9000) "${ev.avgPingMs} мс (мин. ${ev.bestPingMs} мс)" else "нет ответа"
+        val appliedTag = if (settings.activeStrategyId == ev.strategy.id) " [АКТИВНА ✓]" else ""
+        tvSummary.text = "${ev.strategy.name}$appliedTag\n${ev.strategy.transport.label}: ${ev.strategy.endpoint} · Прошло: ${ev.passedCount}/${ev.totalCount} · Пинг: $pingStr"
+        tvSummary.setTextColor(Color.parseColor(if (ev.passedCount > 0) "#34D399" else "#F87171"))
+
+        val sb = StringBuilder()
+        for (tr in ev.targetResults) {
+            val mark = if (tr.ok) "✓" else "✖"
+            val subTag = if (tr.substituted) "SDNS" else "DIR "
+            val ms = if (tr.ok) "${tr.tlsMs}мс" else (tr.stage?.label ?: "сбой")
+            sb.append("$mark ${tr.label} (${tr.host})\n")
+            sb.append("   [$subTag] ${tr.ip.ifEmpty { "—" }} · $ms · ${tr.detail}\n")
+        }
+        tvDetail.text = sb.toString().trimEnd()
+    }
+
+    // ==================== АВТОПОДБОР BYEDPI (60 СТРАТЕГИЙ) ====================
+    private fun toggleDpiScan() {
+        if (dpiScanRunning) {
+            dpiCancelFlag.set(true)
+            tvDpiScanStatus.text = "Останавливаю подбор DPI…"
+            return
+        }
+        dpiScanRunning = true
+        dpiCancelFlag.set(false)
+        btnDpiStartScan.text = "■ Остановить"
+        pbDpiScan.progress = 0
+        tvDpiScanStatus.text = "Запуск теста всех 60 стратегий ByeDPI…"
+
+        val packId = settings.dpiSitePackId
+        val sni = settings.dpiSni
+
+        uiScope.launch {
+            val report = withContext(Dispatchers.IO) {
+                DpiStrategyTester.runAllStrategiesScan(
+                    context = this@MainActivity,
+                    packId = packId,
+                    sni = sni,
+                    cancelFlag = dpiCancelFlag,
+                    onProgress = { done, total, msg, partial ->
+                        runOnUiThread {
+                            pbDpiScan.progress = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
+                            tvDpiScanStatus.text = msg
+                            if (partial.isNotEmpty() && (done % 4 == 0 || done == total)) {
+                                dpiResults = DpiStrategyTester.sortDpiResults(partial, dpiSortMode)
+                                renderDpiScanTab(selectActive = false)
+                            }
+                        }
+                    }
+                )
+            }
+
+            dpiScanRunning = false
+            btnDpiStartScan.text = "▶ Подбор DPI (60 стратегий)"
+            pbDpiScan.progress = 100
+            dpiResults = DpiStrategyTester.sortDpiResults(report.results, dpiSortMode)
+            AppSettings.saveDpiScanResults(this@MainActivity, dpiResults)
+
+            val workingCnt = dpiResults.count { it.passedCount > 0 }
+            val sec = String.format(Locale.US, "%.1f", report.elapsedMs / 1000.0)
+            tvDpiScanStatus.text = "✓ Готово за ${sec}с · проверено ${dpiResults.size} DPI-стратегий · рабочих: $workingCnt"
+
+            val best = dpiResults.firstOrNull { it.passedCount > 0 }
+            if (best != null) {
+                applyDpiStrategy(best, notifyUser = false)
+                Toast.makeText(this@MainActivity, "Применена лучшая DPI-стратегия (${best.passedCount}/${best.totalCount}, ${best.avgPingMs} мс)", Toast.LENGTH_SHORT).show()
+            }
+            renderDpiScanTab(selectActive = true)
+        }
+    }
+
+    private fun renderDpiScanTab(selectActive: Boolean) {
+        btnDpiSortPing.setBackgroundResource(if (dpiSortMode == StrategySortMode.BY_PING) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnDpiSortCoverage.setBackgroundResource(if (dpiSortMode == StrategySortMode.BY_COVERAGE) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+
+        if (dpiResults.isEmpty()) {
+            // Заполняем выпадающий список всеми 60 базовыми стратегиями даже до первого теста — можно выбрать сразу!
+            val presets = DpiCatalog.loadAllStrategies(this, settings.dpiSni)
+            dpiResults = presets.mapIndexed { idx, cmd ->
+                DpiStrategyResult(idx + 1, cmd, 0, 0, 9999, 9999, emptyList())
+            }
+        }
+
+        val labels = dpiResults.map { ev ->
+            if (ev.totalCount == 0) "#${ev.index} · ${ev.command}" else ev.shortSpinnerLabel()
+        }
+        val adapter = ArrayAdapter(this, R.layout.item_spinner_dark, labels).apply {
+            setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
+        }
+        val selIdx = if (selectActive) {
+            dpiResults.indexOfFirst { it.command == settings.dpiCommand }.let { if (it >= 0) it else 0 }
+        } else 0
+
+        suppressDpiSpinner = true
+        spinnerDpiStrategies.adapter = adapter
+        spinnerDpiStrategies.setSelection(selIdx, false)
+        spinnerDpiStrategies.post { suppressDpiSpinner = false }
+
+        renderDpiDetail(dpiResults[selIdx])
+    }
+
+    private fun applyDpiStrategy(ev: DpiStrategyResult, notifyUser: Boolean) {
+        updateSettings(
+            settings.copy(
+                dpiEnabled = true,
+                dpiCommand = ev.command,
+                dpiActivePingMs = if (ev.avgPingMs < 9000) ev.avgPingMs else 0
+            ),
+            reloadVpn = true
+        )
+        renderDpiDetail(ev)
+        DiagLogger.i("APP", "Применена DPI-стратегия: ${ev.command} (${ev.passedCount}/${ev.totalCount}, ${ev.avgPingMs}мс)")
+        if (notifyUser) {
+            Toast.makeText(this, "✓ Применена DPI-стратегия", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun renderDpiDetail(ev: DpiStrategyResult) {
+        tvDpiActiveCmd.text = "Активная команда (нажмите для правки): ${settings.dpiCommand}"
+        if (ev.siteResults.isEmpty()) {
+            tvDpiSitesDetail.text = "Запустите «Подбор DPI», чтобы увидеть пинг и статус по каждому сайту."
+            return
+        }
+        val sb = StringBuilder()
+        sb.append("Стратегия #${ev.index}: прошло ${ev.passedCount}/${ev.totalCount}, средний пинг ${if (ev.avgPingMs < 9000) "${ev.avgPingMs} мс" else "—"}\n")
+        for (sr in ev.siteResults) {
+            val mark = if (sr.ok) "✓" else "✖"
+            val p = if (sr.ok) "${sr.pingMs}мс" else "сбой"
+            sb.append("$mark ${sr.host} · $p · ${sr.detail}\n")
+        }
+        tvDpiSitesDetail.text = sb.toString().trimEnd()
+    }
+
+    // ==================== БЕЛЫЙ СПИСОК ПРИЛОЖЕНИЙ (ДИАЛОГ С ПОИСКОМ) ====================
+    private fun showAppWhitelistPickerDialog() {
+        val progress = AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Белый список приложений")
+            .setMessage("Загрузка списка установленных приложений…")
+            .setCancelable(false)
+            .show()
+
+        uiScope.launch {
+            data class AppRow(val name: String, val pkg: String)
+            val allApps = withContext(Dispatchers.IO) {
+                val pm = packageManager
+                val installed = try {
+                    pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                } catch (_: Exception) {
+                    pm.getInstalledApplications(0)
+                }
+                installed
+                    .filter { it.packageName != packageName }
+                    .map { ai ->
+                        val label = try { pm.getApplicationLabel(ai).toString().trim() } catch (_: Exception) { ai.packageName }
+                        AppRow(label.ifEmpty { ai.packageName }, ai.packageName)
+                    }
+                    .sortedWith(compareBy({ !settings.whitelistedApps.contains(it.pkg) }, { it.name.lowercase(Locale.ROOT) }))
+            }
+            progress.dismiss()
+
+            val selected = LinkedHashSet<String>(settings.whitelistedApps)
+            val filtered = mutableListOf<AppRow>().apply { addAll(allApps) }
+
+            val container = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(24, 16, 24, 8)
+            }
+            val searchEdit = EditText(this@MainActivity).apply {
+                hint = "Поиск приложения (Chrome, YouTube, Gemini, Discord…)"
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#667B9C"))
+                setSingleLine(true)
+            }
+            val listView = ListView(this@MainActivity).apply {
+                choiceMode = ListView.CHOICE_MODE_MULTIPLE
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    (resources.displayMetrics.heightPixels * 0.48).toInt().coerceAtLeast(360)
+                )
+            }
+
+            fun refreshAdapter() {
+                val labels = filtered.map { "${it.name}\n${it.pkg}" }
+                val ad = ArrayAdapter(this@MainActivity, android.R.layout.simple_list_item_multiple_choice, labels)
+                listView.adapter = ad
+                for (i in filtered.indices) {
+                    listView.setItemChecked(i, selected.contains(filtered[i].pkg))
                 }
             }
-            .setNeutralButton("Указать репозиторий") { _, _ ->
-                showEditGithubRepoDialog(checkAfterSave = false)
+            refreshAdapter()
+
+            listView.setOnItemClickListener { _, _, position, _ ->
+                val row = filtered.getOrNull(position) ?: return@setOnItemClickListener
+                if (listView.isItemChecked(position)) selected.add(row.pkg) else selected.remove(row.pkg)
             }
-            .setNegativeButton("Отмена", null)
-            .show()
+
+            searchEdit.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    val q = (s?.toString() ?: "").trim().lowercase(Locale.ROOT)
+                    filtered.clear()
+                    if (q.isEmpty()) {
+                        filtered.addAll(allApps)
+                    } else {
+                        for (a in allApps) {
+                            if (a.name.lowercase(Locale.ROOT).contains(q) || a.pkg.lowercase(Locale.ROOT).contains(q)) {
+                                filtered.add(a)
+                            }
+                        }
+                    }
+                    refreshAdapter()
+                }
+            })
+
+            container.addView(searchEdit)
+            container.addView(listView)
+
+            AlertDialog.Builder(this@MainActivity, R.style.TvDarkDialog)
+                .setTitle("Белый список (${selected.size} выбрано)")
+                .setView(container)
+                .setPositiveButton("Сохранить") { _, _ ->
+                    updateSettings(settings.copy(whitelistedApps = selected.toSet()))
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (settings.useAppWhitelist) "✓ Белый список обновлён (${selected.size} прил.)"
+                        else "✓ Сохранено (${selected.size} прил.). Включите переключатель «Белый список» для активации.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                .setNeutralButton("Очистить все") { _, _ ->
+                    updateSettings(settings.copy(whitelistedApps = emptySet()))
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+        }
     }
 
-    private fun showEditGithubRepoDialog(checkAfterSave: Boolean) {
+    // ==================== ДИАЛОГИ DPI / DOH / ДОМЕНЫ ====================
+    private fun showEditDpiSniDialog() {
         val input = EditText(this).apply {
-            setText(settings.githubRepo)
-            hint = "owner/SmartDNS_Android_TV или ссылка GitHub"
+            setText(settings.dpiSni)
+            hint = "google.com"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#667B9C"))
             setPadding(36, 28, 36, 28)
         }
         AlertDialog.Builder(this, R.style.TvDarkDialog)
-            .setTitle("GitHub-репозиторий для обновлений")
-            .setMessage("Введите логин/репозиторий (например: user/SmartDNS_Android_TV) или полную ссылку.")
+            .setTitle("Фейковый SNI для ByeDPI ({sni})")
+            .setMessage("Подставляется в DPI-стратегии вместо {sni} (по умолчанию google.com).")
             .setView(input)
             .setPositiveButton("Сохранить") { _, _ ->
-                val norm = GithubUpdater.normalizeRepo(input.text.toString())
-                updateSettings(settings.copy(githubRepo = norm))
-                if (norm.isNotEmpty() && checkAfterSave) {
-                    checkGithubUpdates(silent = false)
-                }
-            }
-            .setNeutralButton("Очистить") { _, _ ->
-                updateSettings(settings.copy(githubRepo = ""))
+                val v = input.text.toString().trim().ifEmpty { DpiCatalog.DEFAULT_DPI_SNI }
+                updateSettings(settings.copy(dpiSni = v))
             }
             .setNegativeButton("Отмена", null)
             .show()
     }
 
-    private fun checkGithubUpdates(silent: Boolean) {
-        if (updateBusy) return
-        val repo = settings.githubRepo
-        if (repo.isBlank()) {
-            if (!silent) showEditGithubRepoDialog(checkAfterSave = true)
-            return
+    private fun showEditDpiCommandDialog() {
+        val input = EditText(this).apply {
+            setText(settings.dpiCommand)
+            hint = "-d1 -d3:5:3+s -r1+s -a1"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#667B9C"))
+            setPadding(36, 28, 36, 28)
         }
-        updateBusy = true
-        tvUpdateState.text = "ПОИСК…"
-        tvUpdateState.setTextColor(Color.parseColor("#93A7C6"))
-        if (!silent) {
-            tvTestResult.setTextColor(Color.parseColor("#38BDF8"))
-            tvTestResult.text = "Проверяю обновления в GitHub ($repo)…"
-        }
-
-        uiScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                GithubUpdater.checkLatestRelease(repo, BuildConfig.VERSION_NAME)
-            }
-            updateBusy = false
-            AppSettings.setLastUpdateCheckMs(this@MainActivity, System.currentTimeMillis())
-
-            if (!res.ok) {
-                tvUpdateState.text = "ПРОВЕРИТЬ"
-                tvUpdateState.setTextColor(Color.parseColor("#38BDF8"))
-                if (!silent) {
-                    tvTestResult.setTextColor(Color.parseColor("#F87171"))
-                    tvTestResult.text = "✖ ${res.error}"
-                }
-                return@launch
-            }
-
-            val rel = res.release
-            if (res.hasUpdate && rel != null) {
-                tvUpdateState.text = "НОВАЯ ${rel.tagName}"
-                tvUpdateState.setTextColor(Color.parseColor("#34D399"))
-                tvTestResult.setTextColor(Color.parseColor("#34D399"))
-                tvTestResult.text = "✓ Доступно обновление ${rel.tagName} (у вас v${BuildConfig.VERSION_NAME})."
-                if (!isFinishing && !isDestroyed) {
-                    showUpdateAvailableDialog(rel)
-                }
-            } else {
-                tvUpdateState.text = "АКТУАЛЬНО"
-                tvUpdateState.setTextColor(Color.parseColor("#34D399"))
-                if (!silent) {
-                    val latestTag = rel?.tagName ?: "v${BuildConfig.VERSION_NAME}"
-                    tvTestResult.setTextColor(Color.parseColor("#34D399"))
-                    tvTestResult.text = "✓ Установлена актуальная версия v${BuildConfig.VERSION_NAME} (на GitHub: $latestTag)."
-                }
-            }
-        }
-    }
-
-    private fun showUpdateAvailableDialog(rel: ReleaseInfo) {
-        val sizeMb = if (rel.apkSizeBytes > 0) {
-            String.format(java.util.Locale.US, " (%.1f МБ)", rel.apkSizeBytes / (1024.0 * 1024.0))
-        } else {
-            ""
-        }
-        val notesPreview = rel.notes.take(400).ifBlank { "Улучшения стабильности и обхода SmartDNS." }
-        val msg = "Найдена новая версия ${rel.tagName}$sizeMb\nТекущая версия: v${BuildConfig.VERSION_NAME}\n\n$notesPreview"
-
-        val builder = AlertDialog.Builder(this, R.style.TvDarkDialog)
-            .setTitle("Доступно обновление ${rel.tagName}")
-            .setMessage(msg)
-            .setNegativeButton("Позже", null)
-
-        if (rel.apkUrl.isNotBlank()) {
-            builder.setPositiveButton("Обновить сейчас") { _, _ ->
-                downloadAndInstallUpdate(rel)
-            }
-        } else {
-            builder.setPositiveButton("Открыть GitHub") { _, _ ->
-                try {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rel.htmlUrl)))
-                } catch (_: Exception) {
-                }
-            }
-        }
-        builder.show()
-    }
-
-    private fun downloadAndInstallUpdate(rel: ReleaseInfo) {
-        if (updateBusy) return
-        updateBusy = true
-        tvUpdateState.text = "0%"
-        tvUpdateState.setTextColor(Color.parseColor("#38BDF8"))
-        tvTestResult.setTextColor(Color.parseColor("#38BDF8"))
-        tvTestResult.text = "Скачиваю обновление ${rel.tagName}…"
-
-        uiScope.launch {
-            val (apkFile, err) = withContext(Dispatchers.IO) {
-                GithubUpdater.downloadApk(this@MainActivity, rel) { pct ->
-                    runOnUiThread {
-                        tvUpdateState.text = "$pct%"
-                        tvTestResult.text = "Скачиваю обновление ${rel.tagName}: $pct%…"
-                    }
-                }
-            }
-            updateBusy = false
-
-            if (apkFile == null) {
-                tvUpdateState.text = "ОШИБКА"
-                tvUpdateState.setTextColor(Color.parseColor("#F87171"))
-                tvTestResult.setTextColor(Color.parseColor("#F87171"))
-                tvTestResult.text = "✖ $err"
-                return@launch
-            }
-
-            tvUpdateState.text = "УСТАНОВКА"
-            tvUpdateState.setTextColor(Color.parseColor("#34D399"))
-            tvTestResult.setTextColor(Color.parseColor("#34D399"))
-            tvTestResult.text = "✓ Обновление ${rel.tagName} скачано. Открываю установщик…"
-
-            val (status, launchErr) = GithubUpdater.launchApkInstall(this@MainActivity, apkFile)
-            when (status) {
-                InstallLaunchStatus.LAUNCHED -> {
-                    pendingInstallApk = null
-                }
-                InstallLaunchStatus.NEEDS_PERMISSION -> {
-                    pendingInstallApk = apkFile
-                    AlertDialog.Builder(this@MainActivity, R.style.TvDarkDialog)
-                        .setTitle("Разрешите установку обновлений")
-                        .setMessage("Android требует 1 раз включить переключатель «Установка неизвестных приложений» для SmartDNS Bypass. После включения установка продолжится автоматически.")
-                        .setPositiveButton("Открыть настройки") { _, _ ->
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                try {
-                                    val permIntent = Intent(
-                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                        Uri.parse("package:$packageName")
-                                    )
-                                    unknownSourcesLauncher.launch(permIntent)
-                                } catch (exc: Exception) {
-                                    Toast.makeText(this@MainActivity, "Откройте настройки вручную: ${exc.message}", Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        }
-                        .setNegativeButton("Отмена", null)
-                        .show()
-                }
-                InstallLaunchStatus.FAILED -> {
-                    tvTestResult.setTextColor(Color.parseColor("#F87171"))
-                    tvTestResult.text = "✖ Ошибка запуска установщика: $launchErr"
-                }
-            }
-        }
-    }
-
-    private fun onQuickTileRowClicked() {
-        val launchedNativePrompt = SmartDnsTileService.requestPinTileIfSupported(this) { code ->
-            runOnUiThread {
-                val msg = when (code) {
-                    1 -> "✓ Плитка «SmartDNS» добавлена в шторку быстрых настроек!"
-                    2 -> "✓ Плитка «SmartDNS» уже есть в шторке быстрых настроек."
-                    else -> "Можно добавить вручную: свайп шторки вниз → ✎ → перетащите «SmartDNS»."
-                }
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                tvTestResult.setTextColor(Color.parseColor("#34D399"))
-                tvTestResult.text = msg
-            }
-        }
-        if (launchedNativePrompt) return
-
-        // Android 7–12 (включая TECNO Android 12): плитка уже зарегистрирована в системе — показываем 3 коротких шага
         AlertDialog.Builder(this, R.style.TvDarkDialog)
-            .setTitle("Значок SmartDNS в шторке")
-            .setMessage(
-                "Кнопка «SmartDNS» уже добавлена в список быстрых настроек Android!\n\n" +
-                "Как вынести её рядом с Wi-Fi и Bluetooth:\n" +
-                "1. Свайпните верхнюю шторку вниз дважды (до полного раскрытия).\n" +
-                "2. Нажмите значок карандаша (✎) или «Изменить».\n" +
-                "3. Найдите внизу плитку «SmartDNS» и перетащите её наверх.\n\n" +
-                "Короткое нажатие — вкл/выкл SmartDNS. Удержание — открыть настройки."
-            )
-            .setPositiveButton("Понятно", null)
+            .setTitle("Команда ByeDPI (аргументы ciadpi)")
+            .setMessage("Можно указать любую команду из ByeByeDPI вручную:")
+            .setView(input)
+            .setPositiveButton("Применить") { _, _ ->
+                val cmd = input.text.toString().trim().ifEmpty { DpiCatalog.DEFAULT_DPI_COMMAND }
+                updateSettings(settings.copy(dpiEnabled = true, dpiCommand = cmd))
+            }
+            .setNegativeButton("Отмена", null)
             .show()
     }
 
@@ -831,16 +1353,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun showDomainsAndPacksDialog() {
         val items = arrayOf(
-            "Набор: Google Gemini / AI Studio / NotebookLM",
-            "Набор: ChatGPT / OpenAI / Sora",
-            "Набор: Claude / Anthropic",
-            "Набор: Copilot / Cursor / Perplexity / Grok / Spotify"
+            "Google Gemini / AI Studio / NotebookLM",
+            "ChatGPT / OpenAI / Sora",
+            "Claude / Anthropic",
+            "Copilot / Cursor / Perplexity / Grok / ElevenLabs",
+            "Сайты с рег. ограничениями РФ (Canva, Spotify, Discord, YouTube…)"
         )
         val checked = booleanArrayOf(
             settings.packGoogleAi,
             settings.packOpenAi,
             settings.packClaude,
-            settings.packDevAi
+            settings.packDevAi,
+            settings.packGeoWeb
         )
         AlertDialog.Builder(this, R.style.TvDarkDialog)
             .setTitle("Наборы доменов (для режима «По списку»)")
@@ -853,13 +1377,12 @@ class MainActivity : AppCompatActivity() {
                         packGoogleAi = checked[0],
                         packOpenAi = checked[1],
                         packClaude = checked[2],
-                        packDevAi = checked[3]
+                        packDevAi = checked[3],
+                        packGeoWeb = checked[4]
                     )
                 )
             }
-            .setNeutralButton("+ Свой домен") { _, _ ->
-                showAddCustomDomainDialog()
-            }
+            .setNeutralButton("+ Свой домен") { _, _ -> showAddCustomDomainDialog() }
             .setNegativeButton("Отмена", null)
             .show()
     }
@@ -882,14 +1405,245 @@ class MainActivity : AppCompatActivity() {
             .setView(input)
             .setPositiveButton("Добавить") { _, _ ->
                 val d = SettingsSnapshot.normalizeDomain(input.text.toString())
-                if (d.isNotEmpty()) {
-                    updateSettings(settings.copy(customDomains = settings.customDomains + d))
-                }
+                if (d.isNotEmpty()) updateSettings(settings.copy(customDomains = settings.customDomains + d))
             }
             .setNeutralButton("Очистить свои") { _, _ ->
                 updateSettings(settings.copy(customDomains = emptySet()))
             }
             .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    // ==================== ЭКСПОРТ ЛОГОВ ====================
+    private fun renderDiagLogs(recent: List<String>, total: Int) {
+        tvDiagLogsHeader.text = "ДИАГНОСТИЧЕСКИЙ ЛОГ (строк: $total)"
+        tvDiagLogs.text = if (recent.isEmpty()) "События появятся здесь…" else recent.takeLast(12).joinToString("\n")
+    }
+
+    private fun exportReport(isFullDiagLog: Boolean, triggerBtn: TextView, origLabel: String) {
+        triggerBtn.isEnabled = false
+        triggerBtn.text = "Сохранение…"
+
+        val cfgSnap = settings
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                val txt = if (isFullDiagLog) {
+                    DiagLogger.buildDiagLogTxt(this@MainActivity, cfgSnap)
+                } else {
+                    DiagLogger.buildJournalTxt(this@MainActivity, cfgSnap)
+                }
+                val prefix = if (isFullDiagLog) "smartdns_dpi_full_log" else "smartdns_dns_journal"
+                LogExporter.saveTextReport(this@MainActivity, prefix, txt)
+            }
+            triggerBtn.isEnabled = true
+            triggerBtn.text = origLabel
+
+            if (res.ok) {
+                val kb = String.format(Locale.US, "%.1f КБ", res.sizeBytes / 1024.0)
+                val title = if (isFullDiagLog) "Подробный лог сохранён" else "DNS-журнал сохранён"
+                showNotice("✓ $title ($kb):\n${res.displayPath}", "#34D399")
+                Toast.makeText(this@MainActivity, "Сохранено: ${res.displayPath}", Toast.LENGTH_LONG).show()
+
+                if (!isTelevision() && res.shareFile != null) {
+                    AlertDialog.Builder(this@MainActivity, R.style.TvDarkDialog)
+                        .setTitle(title)
+                        .setMessage("Файл ($kb) сохранён:\n${res.displayPath}\n\nХотите сразу отправить его?")
+                        .setPositiveButton("Поделиться") { _, _ ->
+                            LogExporter.shareFile(this@MainActivity, res.shareFile, title)
+                        }
+                        .setNegativeButton("ОК", null)
+                        .show()
+                }
+            } else {
+                showNotice("✖ Не удалось сохранить файл: ${res.error}", "#F87171")
+                Toast.makeText(this@MainActivity, "Ошибка сохранения: ${res.error}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    // ==================== ОБНОВЛЕНИЯ ЧЕРЕЗ GITHUB ====================
+    private fun maybeAutoCheckGithubUpdate() {
+        val repo = settings.githubRepo
+        if (repo.isBlank()) return
+        val now = System.currentTimeMillis()
+        val last = AppSettings.getLastUpdateCheckMs(this)
+        if (now - last < 6L * 60L * 60L * 1000L) return
+        AppSettings.setLastUpdateCheckMs(this, now)
+        checkGithubUpdates(silent = true)
+    }
+
+    private fun showUpdateMenuDialog() {
+        val repoLabel = settings.githubRepo.ifBlank { "не задан" }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Обновления через GitHub")
+            .setMessage("Текущая версия: v${BuildConfig.VERSION_NAME}\nРепозиторий: $repoLabel")
+            .setPositiveButton("Проверить сейчас") { _, _ ->
+                if (settings.githubRepo.isBlank()) showEditGithubRepoDialog(checkAfterSave = true)
+                else checkGithubUpdates(silent = false)
+            }
+            .setNeutralButton("Указать репозиторий") { _, _ -> showEditGithubRepoDialog(checkAfterSave = false) }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun showEditGithubRepoDialog(checkAfterSave: Boolean) {
+        val input = EditText(this).apply {
+            setText(settings.githubRepo)
+            hint = "owner/repo или ссылка GitHub"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#667B9C"))
+            setPadding(36, 28, 36, 28)
+        }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("GitHub-репозиторий для обновлений")
+            .setMessage("Введите логин/репозиторий или полную ссылку на GitHub.")
+            .setView(input)
+            .setPositiveButton("Сохранить") { _, _ ->
+                val norm = GithubUpdater.normalizeRepo(input.text.toString())
+                updateSettings(settings.copy(githubRepo = norm), reloadVpn = false)
+                if (norm.isNotEmpty() && checkAfterSave) checkGithubUpdates(silent = false)
+            }
+            .setNeutralButton("Очистить") { _, _ -> updateSettings(settings.copy(githubRepo = ""), reloadVpn = false) }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun checkGithubUpdates(silent: Boolean) {
+        if (updateBusy) return
+        val repo = settings.githubRepo
+        if (repo.isBlank()) {
+            if (!silent) showEditGithubRepoDialog(checkAfterSave = true)
+            return
+        }
+        updateBusy = true
+        tvUpdateState.text = "ПОИСК…"
+        tvUpdateState.setTextColor(Color.parseColor("#93A7C6"))
+        if (!silent) showNotice("Проверяю обновления на GitHub ($repo)…", "#38BDF8")
+
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                GithubUpdater.checkLatestRelease(repo, BuildConfig.VERSION_NAME)
+            }
+            updateBusy = false
+            AppSettings.setLastUpdateCheckMs(this@MainActivity, System.currentTimeMillis())
+
+            if (!res.ok) {
+                tvUpdateState.text = "ПРОВЕРИТЬ"
+                tvUpdateState.setTextColor(Color.parseColor("#38BDF8"))
+                if (!silent) showNotice("✖ ${res.error}", "#F87171")
+                return@launch
+            }
+
+            val rel = res.release
+            if (res.hasUpdate && rel != null) {
+                tvUpdateState.text = "НОВАЯ ${rel.tagName}"
+                tvUpdateState.setTextColor(Color.parseColor("#34D399"))
+                showNotice("✓ Доступно обновление ${rel.tagName} (у вас v${BuildConfig.VERSION_NAME}).", "#34D399")
+                if (!isFinishing && !isDestroyed) showUpdateAvailableDialog(rel)
+            } else {
+                tvUpdateState.text = "АКТУАЛЬНО"
+                tvUpdateState.setTextColor(Color.parseColor("#34D399"))
+                if (!silent) {
+                    val latestTag = rel?.tagName ?: "v${BuildConfig.VERSION_NAME}"
+                    showNotice("✓ Установлена актуальная версия v${BuildConfig.VERSION_NAME} (на GitHub: $latestTag).", "#34D399")
+                }
+            }
+        }
+    }
+
+    private fun showUpdateAvailableDialog(rel: ReleaseInfo) {
+        val sizeMb = if (rel.apkSizeBytes > 0) String.format(Locale.US, " (%.1f МБ)", rel.apkSizeBytes / (1024.0 * 1024.0)) else ""
+        val notesPreview = rel.notes.take(400).ifBlank { "Улучшения SmartDNS + ByeDPI." }
+        val msg = "Найдена новая версия ${rel.tagName}$sizeMb\nТекущая версия: v${BuildConfig.VERSION_NAME}\n\n$notesPreview"
+
+        val builder = AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Доступно обновление ${rel.tagName}")
+            .setMessage(msg)
+            .setNegativeButton("Позже", null)
+
+        if (rel.apkUrl.isNotBlank()) {
+            builder.setPositiveButton("Обновить сейчас") { _, _ -> downloadAndInstallUpdate(rel) }
+        } else {
+            builder.setPositiveButton("Открыть GitHub") { _, _ ->
+                try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rel.htmlUrl))) } catch (_: Exception) {}
+            }
+        }
+        builder.show()
+    }
+
+    private fun downloadAndInstallUpdate(rel: ReleaseInfo) {
+        if (updateBusy) return
+        updateBusy = true
+        tvUpdateState.text = "0%"
+        tvUpdateState.setTextColor(Color.parseColor("#38BDF8"))
+        showNotice("Скачиваю обновление ${rel.tagName}…", "#38BDF8")
+
+        uiScope.launch {
+            val (apkFile, err) = withContext(Dispatchers.IO) {
+                GithubUpdater.downloadApk(this@MainActivity, rel) { pct ->
+                    runOnUiThread {
+                        tvUpdateState.text = "$pct%"
+                        showNotice("Скачиваю обновление ${rel.tagName}: $pct%…", "#38BDF8")
+                    }
+                }
+            }
+            updateBusy = false
+
+            if (apkFile == null) {
+                tvUpdateState.text = "ОШИБКА"
+                tvUpdateState.setTextColor(Color.parseColor("#F87171"))
+                showNotice("✖ $err", "#F87171")
+                return@launch
+            }
+
+            tvUpdateState.text = "УСТАНОВКА"
+            tvUpdateState.setTextColor(Color.parseColor("#34D399"))
+            showNotice("✓ Обновление ${rel.tagName} скачано. Открываю установщик…", "#34D399")
+
+            val (status, launchErr) = GithubUpdater.launchApkInstall(this@MainActivity, apkFile)
+            when (status) {
+                InstallLaunchStatus.LAUNCHED -> pendingInstallApk = null
+                InstallLaunchStatus.NEEDS_PERMISSION -> {
+                    pendingInstallApk = apkFile
+                    AlertDialog.Builder(this@MainActivity, R.style.TvDarkDialog)
+                        .setTitle("Разрешите установку обновлений")
+                        .setMessage("Android требует 1 раз включить переключатель «Установка неизвестных приложений».")
+                        .setPositiveButton("Открыть настройки") { _, _ ->
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                try {
+                                    unknownSourcesLauncher.launch(
+                                        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+                                    )
+                                } catch (exc: Exception) {
+                                    Toast.makeText(this@MainActivity, "Откройте настройки вручную: ${exc.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                        .setNegativeButton("Отмена", null)
+                        .show()
+                }
+                InstallLaunchStatus.FAILED -> showNotice("✖ Ошибка запуска установщика: $launchErr", "#F87171")
+            }
+        }
+    }
+
+    private fun onQuickTileRowClicked() {
+        val launched = SmartDnsTileService.requestPinTileIfSupported(this) { code ->
+            runOnUiThread {
+                val msg = when (code) {
+                    1 -> "✓ Плитка «SmartDNS» добавлена в шторку быстрых настроек!"
+                    2 -> "✓ Плитка «SmartDNS» уже есть в шторке."
+                    else -> "Свайпните шторку вниз → ✎ → перетащите «SmartDNS»."
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                showNotice(msg, "#34D399")
+            }
+        }
+        if (launched) return
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Значок SmartDNS в шторке")
+            .setMessage("1. Свайпните верхнюю шторку вниз дважды.\n2. Нажмите ✎ («Изменить»).\n3. Перетащите плитку «SmartDNS» наверх.")
+            .setPositiveButton("Понятно", null)
             .show()
     }
 }

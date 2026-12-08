@@ -12,6 +12,8 @@ val signingStorePass = System.getenv("SIGNING_STORE_PASSWORD").takeIf { !it.isNu
 val signingKeyAlias = System.getenv("SIGNING_KEY_ALIAS").takeIf { !it.isNullOrBlank() } ?: "smartdns"
 val signingKeyPass = System.getenv("SIGNING_KEY_PASSWORD").takeIf { !it.isNullOrBlank() } ?: "smartdns2026"
 
+val abis = setOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+
 android {
     namespace = "ru.muratoptimizer.smartdns"
     compileSdk = 35
@@ -20,14 +22,25 @@ android {
         applicationId = "ru.muratoptimizer.smartdns"
         minSdk = 24
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.1.4"
+        versionCode = 20
+        versionName = "2.0.0"
 
         buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"$envGithubRepo\"")
+
+        ndk {
+            abiFilters.addAll(abis)
+        }
     }
 
     buildFeatures {
         buildConfig = true
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     signingConfigs {
@@ -48,7 +61,6 @@ android {
 
     buildTypes {
         debug {
-            // Единый постоянный ключ подписи: обновления между debug/release и CI-сборками не конфликтуют
             signingConfig = signingConfigs.getByName("stable")
         }
         release {
@@ -57,7 +69,6 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Постоянный ключ подписи проекта — каждый новый билд GitHub Actions ставится поверх старого без удаления
             signingConfig = signingConfigs.getByName("stable")
         }
     }
@@ -82,4 +93,28 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+}
+
+tasks.register<Exec>("runNdkBuild") {
+    group = "build"
+    description = "Builds libhev-socks5-tunnel.so for all ABIs via ndk-build"
+
+    val ndkDir = android.ndkDirectory
+    executable = if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
+        "$ndkDir\\ndk-build.cmd"
+    } else {
+        "$ndkDir/ndk-build"
+    }
+    setArgs(
+        listOf(
+            "NDK_PROJECT_PATH=build/intermediates/ndkBuild",
+            "NDK_LIBS_OUT=src/main/jniLibs",
+            "APP_BUILD_SCRIPT=src/main/jni/Android.mk",
+            "NDK_APPLICATION_MK=src/main/jni/Application.mk"
+        )
+    )
+}
+
+tasks.preBuild {
+    dependsOn("runNdkBuild")
 }

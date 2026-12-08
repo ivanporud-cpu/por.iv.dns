@@ -42,32 +42,22 @@ class SmartDnsTileService : TileService() {
     override fun onClick() {
         super.onClick()
         if (VpnStateBus.isRunning()) {
-            DiagLogger.i("TILE", "Выключение SmartDNS из шторки")
+            DiagLogger.i("TILE", "Выключение SmartDNS+DPI из шторки")
             syncTile(activeOverride = false, subtitleOverride = "Выключаю…")
             SmartDnsVpnService.stopService(this)
         } else {
-            val prep = try {
-                VpnService.prepare(this)
-            } catch (_: Exception) {
-                null
-            }
+            val prep = try { VpnService.prepare(this) } catch (_: Exception) { null }
             if (prep == null) {
-                DiagLogger.i("TILE", "Включение SmartDNS из шторки")
+                DiagLogger.i("TILE", "Включение SmartDNS+DPI из шторки")
                 syncTile(activeOverride = true, subtitleOverride = "Включаю…")
                 SmartDnsVpnService.startService(this)
             } else {
-                DiagLogger.i("TILE", "Нет разрешения VPN — открываю приложение из шторки")
                 val open = Intent(this, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     .putExtra("auto_start_vpn", true)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startActivityAndCollapse(
-                        PendingIntent.getActivity(
-                            this,
-                            2,
-                            open,
-                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                        )
+                        PendingIntent.getActivity(this, 2, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
                     )
                 } else {
                     @Suppress("DEPRECATION")
@@ -85,34 +75,21 @@ class SmartDnsTileService : TileService() {
         tile.icon = Icon.createWithResource(this, R.drawable.ic_tile_smartdns)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = subtitleOverride ?: if (active) {
-                val cfg = AppSettings.load(this)
-                when {
-                    cfg.mode == AppSettings.MODE_ALL_EXCEPT_RU && cfg.excludeGeminiInAllMode -> "Зарубеж. (без Gemini)"
-                    cfg.mode == AppSettings.MODE_ALL_EXCEPT_RU -> "Все зарубежные"
-                    else -> "По списку"
-                }
+                AppSettings.load(this).activeEngineSummary()
             } else {
                 "Выключен"
             }
         }
-        try {
-            tile.updateTile()
-        } catch (_: Exception) {
-        }
+        try { tile.updateTile() } catch (_: Exception) {}
     }
 
     companion object {
         fun requestTileRefresh(context: Context) {
             try {
                 requestListeningState(context, ComponentName(context, SmartDnsTileService::class.java))
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) {}
         }
 
-        /**
-         * Android 13+ (API 33+): вызывает системное окно «Добавить плитку SmartDNS в быстрые настройки».
-         * Возвращает true, если системный диалог поддержан и запущен; false на Android 7–12.
-         */
         fun requestPinTileIfSupported(context: Context, onResult: (Int) -> Unit): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 requestTileRefresh(context)

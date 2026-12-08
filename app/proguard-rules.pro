@@ -1,3 +1,2 @@
--dontwarn okhttp3.**
--dontwarn okio.**
--keep class ru.muratoptimizer.smartdns.** { *; }
+-keep class ru.muratoptimizer.smartdns.dpi.ByeDpiProxy { *; }
+-keep class ru.muratoptimizer.smartdns.dpi.TProxyService { *; }

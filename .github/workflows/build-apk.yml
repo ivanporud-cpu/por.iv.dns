@@ -1,4 +1,4 @@
-name: Build SmartDNS Android & TV APK
+name: Build SmartDNS + ByeDPI Android & TV APK
 
 on:
   push:
@@ -20,6 +20,26 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+
+      - name: Fetch native ByeDPI & hev-socks5-tunnel sources
+        run: |
+          if [ ! -f app/src/main/cpp/byedpi/main.c ]; then
+            rm -rf app/src/main/cpp/byedpi
+            git clone --depth 1 https://github.com/hufrea/byedpi.git app/src/main/cpp/byedpi
+          fi
+          if [ ! -f app/src/main/jni/hev-socks5-tunnel/Android.mk ]; then
+            rm -rf app/src/main/jni/hev-socks5-tunnel
+            git clone --recursive --depth 1 https://github.com/heiher/hev-socks5-tunnel.git app/src/main/jni/hev-socks5-tunnel
+          fi
+
+      - name: Ensure Android CMake 3.22.1 is installed
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" "cmake;3.22.1" >/dev/null 2>&1 || true
+          fi
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
@@ -45,13 +65,13 @@ jobs:
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: SmartDNS-Android-TV-debug-apk
+          name: SmartDNS-ByeDPI-debug-apk
           path: app/build/outputs/apk/debug/*.apk
 
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: SmartDNS-Android-TV-release-apk
+          name: SmartDNS-ByeDPI-release-apk
           path: app/build/outputs/apk/release/*.apk
 
       - name: Publish GitHub Release for In-App Auto-Updater
@@ -68,7 +88,7 @@ jobs:
             gh release upload "${TAG}" "${APK_NAMED}" --clobber
           else
             gh release create "${TAG}" "${APK_NAMED}" \
-              --title "SmartDNS Bypass ${TAG}" \
-              --notes "Автоматическая сборка SmartDNS Bypass ${TAG} для Android и Android TV (постоянная подпись APK для обновлений поверх)." \
+              --title "SmartDNS + ByeDPI Bypass ${TAG}" \
+              --notes "Автоматическая сборка SmartDNS + ByeDPI Bypass ${TAG} для Android и Android TV (одновременный SmartDNS + DPI-обход, автоподбор стратегий, белый список приложений)." \
               --latest
           fi
