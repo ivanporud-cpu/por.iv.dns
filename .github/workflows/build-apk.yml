@@ -31,13 +31,14 @@ jobs:
             rm -rf app/src/main/jni/hev-socks5-tunnel
             git clone --recursive --depth 1 https://github.com/heiher/hev-socks5-tunnel.git app/src/main/jni/hev-socks5-tunnel
           fi
+          ls -la app/src/main/cpp/byedpi
+          ls -la app/src/main/jni/hev-socks5-tunnel
 
       - name: Ensure Android NDK & CMake 3.22.1 are installed
         run: |
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
 
-          # Используем уже установленную NDK или доустанавливаем 26.1.10909125
           NDK_VER=""
           if [ -d "${SDK_ROOT}/ndk" ]; then
             NDK_VER=$(ls -1 "${SDK_ROOT}/ndk" | sort -V | tail -n 1 || true)
@@ -57,6 +58,16 @@ jobs:
           echo "ANDROID_NDK_VERSION=${NDK_VER}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
           echo "Detected NDK: ${NDK_VER} at ${SDK_ROOT}/ndk/${NDK_VER}"
+
+      - name: Build libhev-socks5-tunnel.so via ndk-build
+        run: |
+          cd app
+          "${ANDROID_NDK_HOME}/ndk-build" -j4 \
+            NDK_PROJECT_PATH=build/intermediates/ndkBuild \
+            NDK_LIBS_OUT=src/main/jniLibs \
+            APP_BUILD_SCRIPT=src/main/jni/Android.mk \
+            NDK_APPLICATION_MK=src/main/jni/Application.mk
+          ls -la src/main/jniLibs/*
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4

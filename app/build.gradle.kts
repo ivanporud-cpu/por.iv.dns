@@ -105,13 +105,13 @@ fun resolveNdkBuildExecutable(): File {
     val binName = if (isWin) "ndk-build.cmd" else "ndk-build"
 
     val candidates = mutableListOf<File>()
-    try {
-        candidates.add(File(android.ndkDirectory, binName))
-    } catch (_: Exception) {
-    }
     for (envKey in listOf("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK_LATEST_HOME")) {
         val dir = System.getenv(envKey)?.trim().orEmpty()
         if (dir.isNotEmpty()) candidates.add(File(dir, binName))
+    }
+    try {
+        candidates.add(File(android.ndkDirectory, binName))
+    } catch (_: Exception) {
     }
     for (sdkKey in listOf("ANDROID_SDK_ROOT", "ANDROID_HOME")) {
         val sdk = System.getenv(sdkKey)?.trim().orEmpty()
@@ -131,27 +131,31 @@ fun resolveNdkBuildExecutable(): File {
         )
 }
 
-tasks.register<Exec>("runNdkBuild") {
+tasks.register("runNdkBuild") {
     group = "build"
     description = "Builds libhev-socks5-tunnel.so for all ABIs via ndk-build"
-    workingDir = projectDir
-
-    doFirst {
+    doLast {
+        val required = abis.map { file("src/main/jniLibs/$it/libhev-socks5-tunnel.so") }
+        if (required.all { it.isFile }) {
+            println("libhev-socks5-tunnel.so already built for all ABIs, skipping ndk-build")
+            return@doLast
+        }
         val ndkBuild = resolveNdkBuildExecutable()
         println("Using ndk-build: ${ndkBuild.absolutePath}")
-        executable = ndkBuild.absolutePath
-        setArgs(
-            listOf(
+        exec {
+            workingDir = projectDir
+            executable = ndkBuild.absolutePath
+            args(
                 "-j4",
                 "NDK_PROJECT_PATH=build/intermediates/ndkBuild",
                 "NDK_LIBS_OUT=src/main/jniLibs",
                 "APP_BUILD_SCRIPT=src/main/jni/Android.mk",
                 "NDK_APPLICATION_MK=src/main/jni/Application.mk"
             )
-        )
+        }
     }
 }
 
-tasks.preBuild {
+tasks.matching { it.name == "preBuild" }.configureEach {
     dependsOn("runNdkBuild")
 }
