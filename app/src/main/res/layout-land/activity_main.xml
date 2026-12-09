@@ -1,24 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ru.muratoptimizer.smartdns.SwipeTabScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/swipeScrollView"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootContainer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/bg_root"
-    android:fillViewport="true">
+    android:orientation="vertical">
 
+    <!-- Фиксированная верхняя панель: шапка + значок Настроек + профиль + 5 вкладок -->
     <LinearLayout
-        android:id="@+id/rootContainer"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:paddingHorizontal="20dp"
-        android:paddingVertical="14dp">
+        android:paddingTop="10dp"
+        android:paddingBottom="6dp">
 
-        <!-- Верхняя шапка -->
+        <!-- Верхняя шапка + значок Настроек в правом верхнем углу -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="10dp"
+            android:layout_marginBottom="8dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
             <ImageView
@@ -43,13 +44,32 @@
                     android:id="@+id/tvHeaderStatus"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
                     android:text="Выключен · Android / Android TV"
                     android:textColor="@color/text_secondary"
                     android:textSize="11.5sp" />
             </LinearLayout>
+            <FrameLayout
+                android:id="@+id/btnSettingsHeader"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_seg_idle"
+                android:clickable="true"
+                android:contentDescription="Настройки"
+                android:focusable="true">
+                <ImageView
+                    android:id="@+id/ivSettingsIcon"
+                    android:layout_width="24dp"
+                    android:layout_height="24dp"
+                    android:layout_gravity="center"
+                    android:contentDescription="Настройки"
+                    android:src="@drawable/ic_settings" />
+            </FrameLayout>
         </LinearLayout>
 
-        <!-- Панель выбора профиля (Дом / Работа / Мобильная сеть + Wi-Fi привязка) -->
+        <!-- Панель выбора профиля -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -57,7 +77,7 @@
             android:background="@drawable/bg_panel"
             android:orientation="vertical"
             android:paddingHorizontal="10dp"
-            android:paddingVertical="8dp">
+            android:paddingVertical="7dp">
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -77,12 +97,12 @@
                     android:layout_marginHorizontal="8dp"
                     android:layout_weight="1"
                     android:background="@drawable/bg_spinner_dark"
-                    android:minHeight="44dp"
+                    android:minHeight="42dp"
                     android:popupBackground="#162238" />
                 <TextView
                     android:id="@+id/btnManageProfiles"
                     android:layout_width="wrap_content"
-                    android:layout_height="44dp"
+                    android:layout_height="42dp"
                     android:background="@drawable/bg_seg_idle"
                     android:clickable="true"
                     android:focusable="true"
@@ -97,7 +117,7 @@
                 android:id="@+id/tvWifiStatusLine"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="5dp"
+                android:layout_marginTop="4dp"
                 android:clickable="true"
                 android:ellipsize="end"
                 android:focusable="true"
@@ -108,115 +128,97 @@
                 android:textSize="11sp" />
         </LinearLayout>
 
-        <!-- Навигация по 6 вкладкам (одинаковый размер и увеличенная высота 48dp) -->
+        <!-- Навигация по 5 основным вкладкам (одинаковый размер и увеличенная высота) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="10dp"
             android:background="@drawable/bg_panel"
             android:orientation="horizontal"
             android:padding="4dp">
-            <TextView
-                android:id="@+id/tabBtnHome"
-                android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_weight="1"
-                android:background="@drawable/bg_seg_selected"
-                android:clickable="true"
-                android:ellipsize="end"
-                android:focusable="true"
-                android:gravity="center"
-                android:maxLines="1"
-                android:paddingHorizontal="2dp"
-                android:text="Главная"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-            <TextView
-                android:id="@+id/tabBtnAi"
-                android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_marginStart="4dp"
-                android:layout_weight="1"
-                android:background="@drawable/bg_seg_idle"
-                android:clickable="true"
-                android:ellipsize="end"
-                android:focusable="true"
-                android:gravity="center"
-                android:maxLines="1"
-                android:paddingHorizontal="2dp"
-                android:text="Нейросети"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-            <TextView
-                android:id="@+id/tabBtnWeb"
-                android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_marginStart="4dp"
-                android:layout_weight="1"
-                android:background="@drawable/bg_seg_idle"
-                android:clickable="true"
-                android:ellipsize="end"
-                android:focusable="true"
-                android:gravity="center"
-                android:maxLines="1"
-                android:paddingHorizontal="2dp"
-                android:text="Интернет"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-            <TextView
-                android:id="@+id/tabBtnDpi"
-                android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_marginStart="4dp"
-                android:layout_weight="1"
-                android:background="@drawable/bg_seg_idle"
-                android:clickable="true"
-                android:ellipsize="end"
-                android:focusable="true"
-                android:gravity="center"
-                android:maxLines="1"
-                android:paddingHorizontal="2dp"
-                android:text="DPI"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-            <TextView
-                android:id="@+id/tabBtnTelegram"
-                android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_marginStart="4dp"
-                android:layout_weight="1"
-                android:background="@drawable/bg_seg_idle"
-                android:clickable="true"
-                android:ellipsize="end"
-                android:focusable="true"
-                android:gravity="center"
-                android:maxLines="1"
-                android:paddingHorizontal="2dp"
-                android:text="Telegram"
-                android:textColor="#38BDF8"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-            <TextView
-                android:id="@+id/tabBtnSettings"
-                android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_marginStart="4dp"
-                android:layout_weight="1"
-                android:background="@drawable/bg_seg_idle"
-                android:clickable="true"
-                android:ellipsize="end"
-                android:focusable="true"
-                android:gravity="center"
-                android:maxLines="1"
-                android:paddingHorizontal="2dp"
-                android:text="Настройки"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
+                <TextView
+                    android:id="@+id/tabBtnHome"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_seg_selected"
+                    android:clickable="true"
+                    android:ellipsize="end"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingHorizontal="2dp"
+                    android:text="Главная"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+                <TextView
+                    android:id="@+id/tabBtnAi"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_marginStart="4dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_seg_idle"
+                    android:clickable="true"
+                    android:ellipsize="end"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingHorizontal="2dp"
+                    android:text="Нейросети"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+                <TextView
+                    android:id="@+id/tabBtnWeb"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_marginStart="4dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_seg_idle"
+                    android:clickable="true"
+                    android:ellipsize="end"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingHorizontal="2dp"
+                    android:text="Интернет"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+                <TextView
+                    android:id="@+id/tabBtnDpi"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_marginStart="4dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_seg_idle"
+                    android:clickable="true"
+                    android:ellipsize="end"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingHorizontal="2dp"
+                    android:text="DPI"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+                <TextView
+                    android:id="@+id/tabBtnTelegram"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_marginStart="4dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_seg_idle"
+                    android:clickable="true"
+                    android:ellipsize="end"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingHorizontal="2dp"
+                    android:text="Telegram"
+                    android:textColor="#38BDF8"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
         </LinearLayout>
 
         <!-- Баннер полной автонастройки всех вкладок -->
@@ -224,10 +226,10 @@
             android:id="@+id/cardAutoSetupBanner"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="10dp"
+            android:layout_marginTop="8dp"
             android:background="@drawable/bg_tile_warn"
             android:orientation="vertical"
-            android:padding="12dp"
+            android:padding="10dp"
             android:visibility="gone">
             <LinearLayout
                 android:layout_width="match_parent"
@@ -281,60 +283,61 @@
                 android:progress="0"
                 android:progressTint="#FBBF24" />
         </LinearLayout>
+    </LinearLayout>
 
-        <!-- ==================== ВКЛАДКА 1: ГЛАВНАЯ (2 КОЛОНКИ ДЛЯ ТВ) ==================== -->
-        <LinearLayout
-            android:id="@+id/panelHome"
+    <!-- Горизонтальный пейджер вкладок: при свайпе видны и текущий, и соседний экраны -->
+    <ru.muratoptimizer.smartdns.TabSwipePager
+        android:id="@+id/tabSwipePager"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <!-- СТРАНИЦА 0: ГЛАВНАЯ -->
+        <ScrollView
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal"
-            android:visibility="visible">
+            android:layout_height="match_parent"
+            android:clipToPadding="false"
+            android:fillViewport="true"
+            android:paddingHorizontal="20dp"
+            android:paddingBottom="16dp">
             <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:orientation="vertical">
-            <!-- Главная кнопка питания -->
-            <LinearLayout
-                android:id="@+id/btnPower"
+                android:id="@+id/panelHome"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:background="@drawable/bg_power_off"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:padding="15dp">
-                <ImageView
-                    android:id="@+id/ivPowerGlyph"
-                    android:layout_width="42dp"
-                    android:layout_height="42dp"
-                    android:contentDescription="@string/app_name"
-                    android:padding="4dp"
-                    android:src="@drawable/ic_power" />
+                android:orientation="horizontal">
                 <LinearLayout
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="12dp"
                     android:layout_weight="1"
                     android:orientation="vertical">
-                    <TextView
-                        android:id="@+id/tvPowerTitle"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="ВКЛЮЧИТЬ SMARTDNS + DPI"
-                        android:textColor="@color/text_primary"
-                        android:textSize="16sp"
-                        android:textStyle="bold" />
-                    <TextView
-                        android:id="@+id/tvPowerSub"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
-                        android:text="Нажмите для запуска"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="11.5sp" />
-                </LinearLayout>
+            <!-- Главная кнопка включения SMARTDNS -->
+            <LinearLayout
+                android:id="@+id/btnPower"
+                android:layout_width="match_parent"
+                android:layout_height="68dp"
+                android:background="@drawable/bg_power_off"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:orientation="horizontal"
+                android:paddingHorizontal="18dp">
+                <ImageView
+                    android:id="@+id/ivPowerGlyph"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
+                    android:contentDescription="SMARTDNS"
+                    android:padding="2dp"
+                    android:src="@drawable/ic_power" />
+                <TextView
+                    android:id="@+id/tvPowerTitle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
+                    android:letterSpacing="0.06"
+                    android:text="SMARTDNS"
+                    android:textColor="@color/text_primary"
+                    android:textSize="20sp"
+                    android:textStyle="bold" />
             </LinearLayout>
             <!-- Скорость обмена данными и плавный график -->
             <LinearLayout
@@ -418,7 +421,7 @@
                 <ru.muratoptimizer.smartdns.SpeedSparklineView
                     android:id="@+id/speedSparkline"
                     android:layout_width="match_parent"
-                    android:layout_height="72dp"
+                    android:layout_height="76dp"
                     android:layout_marginTop="8dp" />
 
                 <LinearLayout
@@ -476,98 +479,17 @@
                     <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Ошибок" android:textColor="@color/text_secondary" android:textSize="10.5sp" />
                 </LinearLayout>
             </LinearLayout>
-            </LinearLayout>
-            <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="14dp"
-                android:layout_weight="1"
-                android:orientation="vertical">
-            <!-- Активные модули -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:background="@drawable/bg_panel"
-                android:orientation="vertical"
-                android:padding="12dp">
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="АКТИВНЫЕ МОДУЛИ (РАБОТАЮТ ОДНОВРЕМЕННО)"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold" />
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:orientation="horizontal">
-                    <TextView
-                        android:id="@+id/btnToggleDns"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_seg_selected"
-                        android:clickable="true"
-                        android:focusable="true"
-                        android:gravity="center"
-                        android:padding="10dp"
-                        android:text="SmartDNS: ВКЛ"
-                        android:textColor="@color/text_primary"
-                        android:textSize="12.5sp"
-                        android:textStyle="bold" />
-                    <TextView
-                        android:id="@+id/btnToggleDpi"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="8dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_seg_selected"
-                        android:clickable="true"
-                        android:focusable="true"
-                        android:gravity="center"
-                        android:padding="10dp"
-                        android:text="ByeDPI: ВКЛ"
-                        android:textColor="@color/text_primary"
-                        android:textSize="12.5sp"
-                        android:textStyle="bold" />
                 </LinearLayout>
-                <TextView
-                    android:id="@+id/tvActiveDnsSummary"
-                    android:layout_width="match_parent"
+                <LinearLayout
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="DNS: авто (eu.geohide.ru + sync.bezmezhau.com)"
-                    android:textColor="#34D399"
-                    android:textSize="11.5sp" />
-                <TextView
-                    android:id="@+id/tvActiveDpiSummary"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="3dp"
-                    android:fontFamily="monospace"
-                    android:text="DPI: -d1 -d3:5:3+s -r1+s -a1"
-                    android:textColor="#38BDF8"
-                    android:textSize="11sp" />
-                <TextView
-                    android:id="@+id/tvWhitelistBadge"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:background="@drawable/bg_focus_item"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="7dp"
-                    android:text="Белый список: ВЫКЛ (весь трафик устройства) · Настроить →"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="11.5sp" />
-            </LinearLayout>
+                    android:layout_marginStart="14dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
             <!-- Плитки статуса подключений (YouTube, Telegram и каждая нейросеть отдельно) -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
                 android:background="@drawable/bg_panel"
                 android:orientation="vertical"
                 android:padding="12dp">
@@ -1088,22 +1010,30 @@
                 android:id="@+id/tvHomeNotice"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginTop="10dp"
                 android:background="@drawable/bg_panel"
                 android:padding="10dp"
-                android:text="Свайпайте влево/вправо для переключения вкладок. Кнопки сброса и логов перенесены в «Настройки»."
+                android:text="Свайпайте влево/вправо для перелистывания вкладок. Настройки и модули — значок ⚙ сверху справа."
                 android:textColor="@color/text_secondary"
                 android:textSize="11.5sp" />
+                </LinearLayout>
             </LinearLayout>
-        </LinearLayout>
+        </ScrollView>
 
-        <!-- ==================== ВКЛАДКА 2: НЕЙРОСЕТИ (GOOGLE AI + CHATGPT + CLAUDE) ==================== -->
-        <LinearLayout
-            android:id="@+id/panelAi"
+        <!-- СТРАНИЦА 1: НЕЙРОСЕТИ -->
+        <ScrollView
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:visibility="gone">
+            android:layout_height="match_parent"
+            android:clipToPadding="false"
+            android:fillViewport="true"
+            android:paddingHorizontal="20dp"
+            android:paddingBottom="16dp">
+            <LinearLayout
+                android:id="@+id/panelAi"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
             <!-- Настройки нейросетей и маршрутизации SmartDNS (перенесены с Главной) -->
             <LinearLayout
                 android:layout_width="match_parent"
@@ -1386,15 +1316,23 @@
                     android:textColor="@color/text_secondary"
                     android:textSize="11sp" />
             </LinearLayout>
-        </LinearLayout>
+            </LinearLayout>
+        </ScrollView>
 
-        <!-- ==================== ВКЛАДКА 3: ВЕСЬ ИНТЕРНЕТ (РЕГ. ОГРАНИЧЕНИЯ РФ) ==================== -->
-        <LinearLayout
-            android:id="@+id/panelWeb"
+        <!-- СТРАНИЦА 2: ВЕСЬ ИНТЕРНЕТ -->
+        <ScrollView
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:visibility="gone">
+            android:layout_height="match_parent"
+            android:clipToPadding="false"
+            android:fillViewport="true"
+            android:paddingHorizontal="20dp"
+            android:paddingBottom="16dp">
+            <LinearLayout
+                android:id="@+id/panelWeb"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -1544,16 +1482,23 @@
                     android:textColor="@color/text_secondary"
                     android:textSize="11sp" />
             </LinearLayout>
-        </LinearLayout>
+            </LinearLayout>
+        </ScrollView>
 
-        
-        <!-- ==================== ВКЛАДКА 4: BYEDPI (60 СТРАТЕГИЙ ОБХОДА DPI) ==================== -->
-        <LinearLayout
-            android:id="@+id/panelDpi"
+        <!-- СТРАНИЦА 3: BYEDPI -->
+        <ScrollView
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:visibility="gone">
+            android:layout_height="match_parent"
+            android:clipToPadding="false"
+            android:fillViewport="true"
+            android:paddingHorizontal="20dp"
+            android:paddingBottom="16dp">
+            <LinearLayout
+                android:id="@+id/panelDpi"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -1748,16 +1693,23 @@
                     android:textColor="@color/text_secondary"
                     android:textSize="11sp" />
             </LinearLayout>
-        </LinearLayout>
+            </LinearLayout>
+        </ScrollView>
 
-        
-        <!-- ==================== ВКЛАДКА 5: TELEGRAM АВТО-ПРОКСИ ==================== -->
-        <LinearLayout
-            android:id="@+id/panelTelegram"
+        <!-- СТРАНИЦА 4: TELEGRAM -->
+        <ScrollView
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:visibility="gone">
+            android:layout_height="match_parent"
+            android:clipToPadding="false"
+            android:fillViewport="true"
+            android:paddingHorizontal="20dp"
+            android:paddingBottom="16dp">
+            <LinearLayout
+                android:id="@+id/panelTelegram"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
 
             <!-- Статус и режим работы Telegram-прокси -->
             <LinearLayout
@@ -2065,21 +2017,138 @@
                         android:textStyle="bold" />
                 </LinearLayout>
             </LinearLayout>
-        </LinearLayout>
+            </LinearLayout>
+        </ScrollView>
 
-
-        <!-- ==================== ВКЛАДКА 6: НАСТРОЙКИ (СГРУППИРОВАННЫЕ) ==================== -->
-        <LinearLayout
-            android:id="@+id/panelSettings"
+        <!-- СТРАНИЦА 5: НАСТРОЙКИ -->
+        <ScrollView
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:visibility="gone">
+            android:layout_height="match_parent"
+            android:clipToPadding="false"
+            android:fillViewport="true"
+            android:paddingHorizontal="20dp"
+            android:paddingBottom="16dp">
+            <LinearLayout
+                android:id="@+id/panelSettings"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+            <!-- Заголовок экрана Настройки -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="10dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="⚙ НАСТРОЙКИ"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+                <TextView
+                    android:id="@+id/btnSettingsBack"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_seg_idle"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:paddingHorizontal="12dp"
+                    android:paddingVertical="7dp"
+                    android:text="← Назад"
+                    android:textColor="#38BDF8"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+            <!-- Активные модули -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_panel"
+                android:orientation="vertical"
+                android:padding="12dp">
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="⚙ АКТИВНЫЕ МОДУЛИ (РАБОТАЮТ ОДНОВРЕМЕННО)"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+                    <TextView
+                        android:id="@+id/btnToggleDns"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_seg_selected"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:padding="10dp"
+                        android:text="SmartDNS: ВКЛ"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12.5sp"
+                        android:textStyle="bold" />
+                    <TextView
+                        android:id="@+id/btnToggleDpi"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_seg_selected"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:padding="10dp"
+                        android:text="ByeDPI: ВКЛ"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+                <TextView
+                    android:id="@+id/tvActiveDnsSummary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="DNS: авто (eu.geohide.ru + sync.bezmezhau.com)"
+                    android:textColor="#34D399"
+                    android:textSize="11.5sp" />
+                <TextView
+                    android:id="@+id/tvActiveDpiSummary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:fontFamily="monospace"
+                    android:text="DPI: -d1 -d3:5:3+s -r1+s -a1"
+                    android:textColor="#38BDF8"
+                    android:textSize="11sp" />
+                <TextView
+                    android:id="@+id/tvWhitelistBadge"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_focus_item"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:paddingHorizontal="10dp"
+                    android:paddingVertical="7dp"
+                    android:text="Белый список: ВЫКЛ (весь трафик устройства) · Настроить →"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11.5sp" />
+            </LinearLayout>
+
 
             <!-- ГРУППА 1: НЕЙРОСЕТИ И SMARTDNS -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
                 android:background="@drawable/bg_panel"
                 android:orientation="vertical"
                 android:padding="12dp">
@@ -2308,7 +2377,7 @@
                 <LinearLayout android:id="@+id/rowUpdates" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center_vertical" android:orientation="horizontal" android:padding="11dp">
                     <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
                         <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Обновления через GitHub" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
-                        <TextView android:id="@+id/tvUpdateSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="v2.3.0" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                        <TextView android:id="@+id/tvUpdateSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="v2.3.1" android:textColor="@color/text_secondary" android:textSize="11sp" />
                     </LinearLayout>
                     <TextView android:id="@+id/tvUpdateState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ПРОВЕРИТЬ" android:textColor="#38BDF8" android:textSize="12sp" android:textStyle="bold" />
                 </LinearLayout>
@@ -2338,7 +2407,8 @@
                 <TextView android:id="@+id/tvDiagLogsHeader" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="ДИАГНОСТИЧЕСКИЙ ЛОГ" android:textColor="@color/text_secondary" android:textSize="10.5sp" android:textStyle="bold" />
                 <TextView android:id="@+id/tvDiagLogs" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:fontFamily="monospace" android:text="События появятся здесь…" android:textColor="@color/text_secondary" android:textSize="10.5sp" />
             </LinearLayout>
-        </LinearLayout>
+            </LinearLayout>
+        </ScrollView>
 
-    </LinearLayout>
-</ru.muratoptimizer.smartdns.SwipeTabScrollView>
+    </ru.muratoptimizer.smartdns.TabSwipePager>
+</LinearLayout>

@@ -19,17 +19,18 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.KeyEvent
 import android.view.View
-import android.view.animation.DecelerateInterpolator
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -70,11 +71,14 @@ class MainActivity : AppCompatActivity() {
     private val speedHandler = Handler(Looper.getMainLooper())
     private lateinit var settings: SettingsSnapshot
 
-    private var activeTabIndex: Int = 0 // 0=Home, 1=AI, 2=Web, 3=DPI, 4=Settings
+    private var activeTabIndex: Int = 0 // 0=Home, 1=AI, 2=Web, 3=DPI, 4=Telegram, 5=Settings
+    private var lastNonSettingsTab: Int = 0
 
     // --- Header & Tabs ---
-    private lateinit var swipeScrollView: SwipeTabScrollView
+    private lateinit var tabSwipePager: TabSwipePager
     private lateinit var tvHeaderStatus: TextView
+    private lateinit var btnSettingsHeader: FrameLayout
+    private lateinit var btnSettingsBack: TextView
     private lateinit var spinnerProviderProfile: Spinner
     private lateinit var btnManageProfiles: TextView
     private lateinit var tvWifiStatusLine: TextView
@@ -88,7 +92,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabBtnWeb: TextView
     private lateinit var tabBtnDpi: TextView
     private lateinit var tabBtnTelegram: TextView
-    private lateinit var tabBtnSettings: TextView
 
     private lateinit var panelHome: LinearLayout
     private lateinit var panelAi: LinearLayout
@@ -100,7 +103,6 @@ class MainActivity : AppCompatActivity() {
     // --- Tab 1: Home ---
     private lateinit var btnPower: LinearLayout
     private lateinit var tvPowerTitle: TextView
-    private lateinit var tvPowerSub: TextView
     private lateinit var tvSpeedDown: TextView
     private lateinit var tvSpeedUp: TextView
     private lateinit var tvDnsPing: TextView
@@ -377,6 +379,18 @@ class MainActivity : AppCompatActivity() {
         setupTvRemoteFocusAnimations()
         setupSpinners()
         setupClicks()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    activeTabIndex == 5 -> selectTab(lastNonSettingsTab, animated = true)
+                    activeTabIndex > 0 -> selectTab(0, animated = true)
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            }
+        })
         selectTab(0, animated = false)
         renderSettings()
         renderDnsScanTab(StrategyScope.AI, selectActive = true)
@@ -462,7 +476,7 @@ class MainActivity : AppCompatActivity() {
         lastSampleTx = TrafficStats.getTotalTxBytes()
         lastSampleTimeMs = System.currentTimeMillis()
         speedHandler.removeCallbacks(speedTickRunnable)
-        speedHandler.postDelayed(speedTickRunnable, 800L)
+        speedHandler.postDelayed(speedTickRunnable, 1000L)
     }
 
     override fun onStop() {
@@ -491,8 +505,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindViews() {
-        swipeScrollView = findViewById(R.id.swipeScrollView)
+        tabSwipePager = findViewById(R.id.tabSwipePager)
         tvHeaderStatus = findViewById(R.id.tvHeaderStatus)
+        btnSettingsHeader = findViewById(R.id.btnSettingsHeader)
+        btnSettingsBack = findViewById(R.id.btnSettingsBack)
         spinnerProviderProfile = findViewById(R.id.spinnerProviderProfile)
         btnManageProfiles = findViewById(R.id.btnManageProfiles)
         tvWifiStatusLine = findViewById(R.id.tvWifiStatusLine)
@@ -506,7 +522,6 @@ class MainActivity : AppCompatActivity() {
         tabBtnWeb = findViewById(R.id.tabBtnWeb)
         tabBtnDpi = findViewById(R.id.tabBtnDpi)
         tabBtnTelegram = findViewById(R.id.tabBtnTelegram)
-        tabBtnSettings = findViewById(R.id.tabBtnSettings)
 
         panelHome = findViewById(R.id.panelHome)
         panelAi = findViewById(R.id.panelAi)
@@ -518,7 +533,6 @@ class MainActivity : AppCompatActivity() {
         // Home
         btnPower = findViewById(R.id.btnPower)
         tvPowerTitle = findViewById(R.id.tvPowerTitle)
-        tvPowerSub = findViewById(R.id.tvPowerSub)
         tvSpeedDown = findViewById(R.id.tvSpeedDown)
         tvSpeedUp = findViewById(R.id.tvSpeedUp)
         tvDnsPing = findViewById(R.id.tvDnsPing)
@@ -652,7 +666,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupTvRemoteFocusAnimations() {
         val focusables: List<View> = buildList {
             addAll(listOf(
-                tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnSettings,
+                tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, btnSettingsHeader, btnSettingsBack,
                 btnManageProfiles, tvWifiStatusLine, btnAutoSetupCancel,
                 btnPower, btnToggleDns, btnToggleDpi, tvWhitelistBadge,
                 btnModeAll, btnModeList, rowExcludeGemini, rowAiDomainsQuick,
@@ -870,11 +884,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupClicks() {
-        swipeScrollView.onSwipeLeft = {
-            if (activeTabIndex < 5) selectTab(activeTabIndex + 1, animated = true)
+        tabSwipePager.onPageSelected = { idx ->
+            onPagerPageChanged(idx)
         }
-        swipeScrollView.onSwipeRight = {
-            if (activeTabIndex > 0) selectTab(activeTabIndex - 1, animated = true)
+        btnSettingsHeader.setOnClickListener {
+            if (activeTabIndex == 5) {
+                selectTab(lastNonSettingsTab, animated = true)
+            } else {
+                lastNonSettingsTab = activeTabIndex.coerceIn(0, 4)
+                selectTab(5, animated = true)
+            }
+        }
+        btnSettingsBack.setOnClickListener {
+            selectTab(lastNonSettingsTab, animated = true)
         }
 
         btnManageProfiles.setOnClickListener { showManageProfilesDialog() }
@@ -907,7 +929,6 @@ class MainActivity : AppCompatActivity() {
         tabBtnWeb.setOnClickListener { selectTab(2, animated = true) }
         tabBtnDpi.setOnClickListener { selectTab(3, animated = true) }
         tabBtnTelegram.setOnClickListener { selectTab(4, animated = true) }
-        tabBtnSettings.setOnClickListener { selectTab(5, animated = true) }
 
         for ((_, tile) in serviceTiles) {
             tile.box.setOnClickListener { selectTab(tile.targetTab, animated = true) }
@@ -978,7 +999,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         tvWhitelistBadge.setOnClickListener {
-            selectTab(5)
             showAppWhitelistPickerDialog()
         }
 
@@ -1106,37 +1126,29 @@ class MainActivity : AppCompatActivity() {
 
     private fun selectTab(idx: Int, animated: Boolean = true) {
         val target = idx.coerceIn(0, 5)
-        val prev = activeTabIndex
+        if (target in 0..4) {
+            lastNonSettingsTab = target
+        }
         activeTabIndex = target
-        val tabs = listOf(tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnSettings)
-        val panels = listOf(panelHome, panelAi, panelWeb, panelDpi, panelTelegram, panelSettings)
+        updateTabIndicators(target)
+        tabSwipePager.setCurrentPage(target, smooth = animated, notify = false)
+    }
+
+    private fun onPagerPageChanged(idx: Int) {
+        val target = idx.coerceIn(0, 5)
+        if (target in 0..4) {
+            lastNonSettingsTab = target
+        }
+        activeTabIndex = target
+        updateTabIndicators(target)
+    }
+
+    private fun updateTabIndicators(target: Int) {
+        val tabs = listOf(tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram)
         for (i in tabs.indices) {
             tabs[i].setBackgroundResource(if (i == target) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
-            if (i != target) {
-                panels[i].animate().cancel()
-                panels[i].alpha = 1f
-                panels[i].translationX = 0f
-                panels[i].visibility = View.GONE
-            }
         }
-        val incoming = panels[target]
-        incoming.animate().cancel()
-        incoming.visibility = View.VISIBLE
-        if (animated && prev != target) {
-            val slideDist = (44f * resources.displayMetrics.density) * if (target > prev) 1f else -1f
-            incoming.alpha = 0f
-            incoming.translationX = slideDist
-            incoming.animate()
-                .alpha(1f)
-                .translationX(0f)
-                .setDuration(220L)
-                .setInterpolator(DecelerateInterpolator())
-                .start()
-            swipeScrollView.smoothScrollTo(0, 0)
-        } else {
-            incoming.alpha = 1f
-            incoming.translationX = 0f
-        }
+        btnSettingsHeader.setBackgroundResource(if (target == 5) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
     }
 
     private fun showNotice(text: String, hexColor: String) {
@@ -1804,15 +1816,13 @@ class MainActivity : AppCompatActivity() {
                 }, 600L)
             }
             btnPower.setBackgroundResource(R.drawable.bg_power_on)
-            tvPowerTitle.text = "${snap.activeModeBanner.uppercase(Locale.ROOT)} АКТИВЕН"
-            tvPowerSub.text = "Нажмите, чтобы выключить$wlShort"
+            tvPowerTitle.text = "SMARTDNS"
             tvHeaderStatus.text = "● Активен · ${snap.activeModeBanner}$wlShort"
             tvHeaderStatus.setTextColor(Color.parseColor("#34D399"))
         } else {
             wasVpnRunningForTraffic = false
             btnPower.setBackgroundResource(R.drawable.bg_power_off)
-            tvPowerTitle.text = "ВКЛЮЧИТЬ ${engines.uppercase(Locale.ROOT)}"
-            tvPowerSub.text = "Нажмите для запуска ($engines$wlShort)"
+            tvPowerTitle.text = "SMARTDNS"
             tvHeaderStatus.text = "Выключен · $engines"
             tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
         }
