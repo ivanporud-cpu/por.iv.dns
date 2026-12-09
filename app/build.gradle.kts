@@ -15,10 +15,10 @@ val signingKeyAlias = System.getenv("SIGNING_KEY_ALIAS").takeIf { !it.isNullOrBl
 val signingKeyPass = System.getenv("SIGNING_KEY_PASSWORD").takeIf { !it.isNullOrBlank() } ?: "smartdns2026"
 
 // --- Автоматический инкремент версии при каждой автосборке (CI и локально) ---
-val baseVersionCode = 31
+val baseCode = 32
 val baseMajor = 2
 val baseMinor = 3
-val basePatch = 4
+val basePatch = 5
 
 val isCiBuild = (System.getenv("CI") ?: "").equals("true", ignoreCase = true) ||
     !System.getenv("GITHUB_RUN_NUMBER").isNullOrBlank()
@@ -43,9 +43,9 @@ val buildOffset: Int = if (isCiBuild) {
     next
 }
 
-val computedVersionCode = baseVersionCode + buildOffset
-val computedVersionName = "$baseMajor.$baseMinor.${basePatch + buildOffset}"
-println(">>> SmartDNS Auto-Version: v$computedVersionName (versionCode=$computedVersionCode, CI=$isCiBuild)")
+val computedCode = baseCode + buildOffset
+val computedName = "$baseMajor.$baseMinor.${basePatch + buildOffset}"
+println(">>> SmartDNS Auto-Version: v$computedName (code=$computedCode, CI=$isCiBuild)")
 
 val abis = setOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
 
@@ -60,8 +60,8 @@ android {
         applicationId = "ru.muratoptimizer.smartdns"
         minSdk = 24
         targetSdk = 35
-        versionCode = computedVersionCode
-        versionName = computedVersionName
+        versionCode = computedCode
+        versionName = if (isCiBuild) computedName else "2.3.6"
 
         buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"$envGithubRepo\"")
 
@@ -135,12 +135,12 @@ dependencies {
 
 tasks.register("exportVersionInfo") {
     group = "versioning"
-    description = "Exports computed versionName and versionCode for CI/CD release workflows"
+    description = "Exports computed version info for CI/CD release workflows"
     doLast {
         val outFile = layout.buildDirectory.file("version_info.env").get().asFile
         outFile.parentFile.mkdirs()
         outFile.writeText(
-            "VERSION_NAME=$computedVersionName\nVERSION_CODE=$computedVersionCode\n"
+            "VERSION_NAME=$computedName\nVERSION_CODE=$computedCode\n"
         )
         println("Exported version info to ${outFile.absolutePath}")
     }
