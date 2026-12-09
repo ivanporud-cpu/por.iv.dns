@@ -2026,7 +2026,7 @@ class MainActivity : AppCompatActivity() {
                 TelegramProxyTester.scanSocks5FromBots(
                     bots = botsSnap,
                     cancelFlag = tgCancelFlag,
-                    maxCandidates = 220,
+                    maxCandidates = 500,
                     targetWorkingCount = 15,
                     onProgress = { done, total, msg ->
                         runOnUiThread {

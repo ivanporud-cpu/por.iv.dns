@@ -27,8 +27,8 @@ android {
         applicationId = "ru.muratoptimizer.smartdns"
         minSdk = 24
         targetSdk = 35
-        versionCode = 22
-        versionName = "2.2.0"
+        versionCode = 23
+        versionName = "2.2.1"
 
         buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"$envGithubRepo\"")
 

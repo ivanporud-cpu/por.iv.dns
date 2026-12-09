@@ -84,12 +84,16 @@ object TelegramProxyTester {
 
     /**
      * Проверяет конкретный SOCKS5-прокси на реальный коннект до дата-центра Telegram (149.154.167.50:443).
-     * Возвращает пинг в мс (или -1 если прокси мёртв или не пускает к Telegram).
+     * Возвращает:
+     *   > 0  : пинг в мс (полный успех SOCKS5 -> Telegram DC)
+     *   -1   : TCP до прокси не открылся (прокси мёртв / недоступен)
+     *   -2   : TCP открылся, но SOCKS5 handshake не прошёл (не SOCKS5 / нужна авторизация)
+     *   -3   : SOCKS5 ответил, но не пустил до Telegram DC (149.154.167.50:443)
      */
     fun probeSocks5ToTelegram(
         proxy: TelegramSocksProxy,
         protectSocket: ((Socket) -> Boolean)? = null,
-        timeoutMs: Int = 2600
+        timeoutMs: Int = 2400
     ): Int {
         val (dcIp, dcPort) = TelegramProxyCatalog.TELEGRAM_TEST_DCS.first()
         val dcBytes = try {
@@ -101,12 +105,14 @@ object TelegramProxyTester {
 
         val t0 = System.nanoTime()
         var sock: Socket? = null
+        var stage = -1
         return try {
             sock = Socket()
             protectSocket?.invoke(sock)
             sock.tcpNoDelay = true
             sock.connect(InetSocketAddress(proxy.host, proxy.port), timeoutMs)
             sock.soTimeout = timeoutMs
+            stage = -2
 
             val out = sock.getOutputStream()
             val inp = DataInputStream(sock.getInputStream())
@@ -116,7 +122,8 @@ object TelegramProxyTester {
             out.flush()
             val ver = inp.readUnsignedByte()
             val method = inp.readUnsignedByte()
-            if (ver != 0x05 || method != 0x00) return -1
+            if (ver != 0x05 || method != 0x00) return -2
+            stage = -3
 
             // 2. SOCKS5 CONNECT to Telegram DC IPv4:443
             val req = byteArrayOf(
@@ -132,7 +139,7 @@ object TelegramProxyTester {
             val rRep = inp.readUnsignedByte()
             inp.readUnsignedByte() // RSV
             val rAtyp = inp.readUnsignedByte()
-            if (rVer != 0x05 || rRep != 0x00) return -1
+            if (rVer != 0x05 || rRep != 0x00) return -3
 
             // Дочитываем BND.ADDR + BND.PORT
             when (rAtyp) {
@@ -146,94 +153,136 @@ object TelegramProxyTester {
 
             maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
         } catch (_: Exception) {
-            -1
+            stage
         } finally {
             try { sock?.close() } catch (_: Exception) {}
         }
     }
 
     /**
-     * Скачивает свежие списки SOCKS5 со всех включённых ботов и проверяет их на реальный коннект к Telegram DC.
-     * Возвращает отсортированный по пингу список рабочих прокси (Топ-20).
+     * Скачивает свежие списки SOCKS5 со всех включённых ботов параллельно,
+     * приоритизирует компактные проверенные списки (vakhov, monosans, ProxyScrape и т.д.),
+     * чтобы огромные 6000-строчные дампы не вытесняли свежие прокси, и проверяет коннект к Telegram DC.
      */
     fun scanSocks5FromBots(
         bots: List<TelegramBotSource>,
         cancelFlag: AtomicBoolean = AtomicBoolean(false),
         protectSocket: ((Socket) -> Boolean)? = null,
-        maxCandidates: Int = 220,
+        maxCandidates: Int = 500,
         targetWorkingCount: Int = 15,
         onProgress: ((done: Int, total: Int, status: String) -> Unit)? = null
     ): List<TelegramSocksProxy> {
         val enabledBots = bots.filter { it.enabled && it.kind == TelegramBotKind.SOCKS5 }
         if (enabledBots.isEmpty()) return emptyList()
 
-        onProgress?.invoke(0, 100, "Загрузка SOCKS5-списков с ${enabledBots.size} ботов…")
+        onProgress?.invoke(0, 100, "Параллельная загрузка SOCKS5 с ${enabledBots.size} ботов…")
         val client = buildHttpClient(protectSocket)
-        val allCandidates = LinkedHashMap<String, TelegramSocksProxy>()
+        val perBotLists = java.util.Collections.synchronizedList(mutableListOf<Pair<String, List<TelegramSocksProxy>>>())
 
-        for (bot in enabledBots) {
-            if (cancelFlag.get()) break
-            try {
-                val req = Request.Builder()
-                    .url(bot.url)
-                    .header("User-Agent", "SmartDNS-ByeDPI/2.1")
-                    .get()
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val txt = resp.body?.string().orEmpty()
-                        val parsed = parseSocks5Lines(txt, bot.name)
-                        for (p in parsed) {
-                            allCandidates.putIfAbsent(p.key(), p)
+        val fetchPool = Executors.newFixedThreadPool(minOf(8, enabledBots.size))
+        try {
+            val fetchTasks = enabledBots.map { bot ->
+                Callable {
+                    if (cancelFlag.get()) return@Callable
+                    try {
+                        val req = Request.Builder()
+                            .url(bot.url)
+                            .header("User-Agent", "SmartDNS-ByeDPI/2.2")
+                            .get()
+                            .build()
+                        client.newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) {
+                                val txt = resp.body?.string().orEmpty()
+                                val parsed = parseSocks5Lines(txt, bot.name)
+                                if (parsed.isNotEmpty()) {
+                                    perBotLists.add(bot.name to parsed)
+                                }
+                                DiagLogger.i("TG_SCAN", "Бот ${bot.name}: получено ${parsed.size} SOCKS5")
+                            }
                         }
-                        DiagLogger.i("TG_SCAN", "Бот ${bot.name}: получено ${parsed.size} SOCKS5")
+                    } catch (e: Exception) {
+                        DiagLogger.w("TG_SCAN", "Бот ${bot.name} недоступен: ${e.message}")
                     }
                 }
-            } catch (e: Exception) {
-                DiagLogger.w("TG_SCAN", "Бот ${bot.name} недоступен: ${e.message}")
             }
+            fetchPool.invokeAll(fetchTasks, 12, TimeUnit.SECONDS)
+        } finally {
+            fetchPool.shutdownNow()
         }
 
-        if (allCandidates.isEmpty()) {
+        if (perBotLists.isEmpty()) {
             onProgress?.invoke(100, 100, "Не удалось загрузить списки SOCKS5")
             return emptyList()
         }
 
-        val sample = allCandidates.values.toList().shuffled().take(maxCandidates)
+        // Стратифицированная выборка: сначала берём все прокси из компактных свежих списков (<= 400),
+        // затем добираем поровну из крупных дампов, чтобы мусорные 6000-строчники не топили живые списки.
+        val sortedBySize = perBotLists.sortedBy { it.second.size }
+        val selected = LinkedHashMap<String, TelegramSocksProxy>()
+        for ((_, list) in sortedBySize) {
+            val quota = when {
+                list.size <= 150 -> list.size
+                list.size <= 450 -> 90
+                else -> 45
+            }
+            for (p in list.shuffled().take(quota)) {
+                selected.putIfAbsent(p.key(), p)
+                if (selected.size >= maxCandidates) break
+            }
+            if (selected.size >= maxCandidates) break
+        }
+
+        val sample = selected.values.toList()
         val total = sample.size
         val doneCnt = AtomicInteger(0)
         val foundCnt = AtomicInteger(0)
+        val tcpOkCnt = AtomicInteger(0)
+        val socksOkCnt = AtomicInteger(0)
         val working = java.util.Collections.synchronizedList(mutableListOf<TelegramSocksProxy>())
 
         onProgress?.invoke(0, total, "Проверка $total SOCKS5 к серверам Telegram…")
-        val pool = Executors.newFixedThreadPool(24)
+        val pool = Executors.newFixedThreadPool(48)
         try {
             val tasks = sample.map { candidate ->
                 Callable {
                     if (cancelFlag.get() || foundCnt.get() >= targetWorkingCount) return@Callable
-                    val ping = probeSocks5ToTelegram(candidate, protectSocket, timeoutMs = 2400)
+                    val res = probeSocks5ToTelegram(candidate, protectSocket, timeoutMs = 2200)
                     val d = doneCnt.incrementAndGet()
-                    if (ping > 0) {
-                        val okProxy = candidate.copy(pingMs = ping, lastCheckedMs = System.currentTimeMillis(), ok = true)
-                        working.add(okProxy)
-                        foundCnt.incrementAndGet()
+                    when {
+                        res > 0 -> {
+                            tcpOkCnt.incrementAndGet()
+                            socksOkCnt.incrementAndGet()
+                            val okProxy = candidate.copy(pingMs = res, lastCheckedMs = System.currentTimeMillis(), ok = true)
+                            working.add(okProxy)
+                            foundCnt.incrementAndGet()
+                        }
+                        res == -3 -> {
+                            tcpOkCnt.incrementAndGet()
+                            socksOkCnt.incrementAndGet()
+                        }
+                        res == -2 -> {
+                            tcpOkCnt.incrementAndGet()
+                        }
                     }
-                    if (d % 8 == 0 || d == total || ping > 0) {
+                    if (d % 10 == 0 || d == total || res > 0) {
                         onProgress?.invoke(
                             d,
                             total,
-                            "SOCKS5: проверено $d/$total · рабочих к Telegram: ${foundCnt.get()}"
+                            "SOCKS5: $d/$total · живых TCP: ${tcpOkCnt.get()} · к Telegram: ${foundCnt.get()}"
                         )
                     }
                 }
             }
-            pool.invokeAll(tasks, 28, TimeUnit.SECONDS)
+            pool.invokeAll(tasks, 32, TimeUnit.SECONDS)
         } finally {
             pool.shutdownNow()
         }
 
         val sorted = working.sortedBy { it.pingMs }.take(20)
-        DiagLogger.i("TG_SCAN", "Подбор SOCKS5 завершён: найдено ${sorted.size} рабочих к Telegram (лучший=${sorted.firstOrNull()?.pingMs ?: -1}мс)")
+        DiagLogger.i(
+            "TG_SCAN",
+            "Подбор SOCKS5 завершён: проверено=${doneCnt.get()}/$total, tcpOk=${tcpOkCnt.get()}, socksOk=${socksOkCnt.get()}, к Telegram=${sorted.size} (лучший=${sorted.firstOrNull()?.pingMs ?: -1}мс)"
+        )
         return sorted
     }
 
@@ -312,11 +361,13 @@ object TelegramProxyTester {
             pool.shutdownNow()
         }
 
-        return working.sortedWith(
+        val res = working.sortedWith(
             compareBy<TelegramMtprotoProxy>(
                 { if (it.secret.startsWith("ee", ignoreCase = true)) 0 else 1 },
                 { it.pingMs }
             )
         ).take(25)
+        DiagLogger.i("TG_SCAN", "Подбор MTProto завершён: живых=${res.size} (лучший=${res.firstOrNull()?.pingMs ?: -1}мс)")
+        return res
     }
 }
