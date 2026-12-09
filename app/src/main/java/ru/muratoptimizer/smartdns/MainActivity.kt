@@ -230,6 +230,7 @@ class MainActivity : AppCompatActivity() {
     private var tgMtprotoPool: List<TelegramMtprotoProxy> = emptyList()
     private var tgScanRunning: Boolean = false
     private val tgCancelFlag = AtomicBoolean(false)
+    private var lastRenderedTgCheckMs: Long = -1L
 
     private val tgStateListener: (TelegramRuntimeSnapshot) -> Unit = { snap ->
         runOnUiThread { renderTelegramRuntime(snap) }
@@ -508,7 +509,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupTvRemoteFocusAnimations() {
         val focusables: List<View> = listOf(
-            tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnSettings,
+            tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnSettings,
             btnPower, btnToggleDns, btnToggleDpi, tvWhitelistBadge,
             btnModeAll, btnModeList, rowExcludeGemini,
             btnClearCache, btnHomeDownloadLog, btnHomeDownloadJournal,
@@ -1038,20 +1039,35 @@ class MainActivity : AppCompatActivity() {
             webResults.firstOrNull { it.strategy.id == settings.activeStrategyId && it.targetResults.isNotEmpty() }
         } else null
 
+        val vpnRunning = VpnStateBus.isRunning()
         val tgSnap = TelegramStateBus.snapshot()
-        val tgViaAutoProxy = settings.tgProxyModeEnum() != TelegramProxyMode.OFF &&
-            (tgSnap.activeSocks != null || tgSocksPool.isNotEmpty())
+        val tgMode = settings.tgProxyModeEnum()
+        val tgTransparentReady = tgMode != TelegramProxyMode.AUTO_VPN_TRANSPARENT || settings.dpiEnabled
 
-        val hasAnyTest = activeDpi != null || activeWeb != null || tgViaAutoProxy
+        // Реальный подтверждённый авто-прокси: работает релей + активный прокси прошёл TLS или пропустил реальные байты
+        val tgAutoConfirmed = vpnRunning &&
+            tgMode != TelegramProxyMode.OFF &&
+            tgTransparentReady &&
+            tgSnap.relayRunning &&
+            tgSnap.activeSocks != null &&
+            tgSnap.isConfirmed
+        val tgAutoChecking = vpnRunning &&
+            tgMode != TelegramProxyMode.OFF &&
+            tgTransparentReady &&
+            tgSnap.relayRunning &&
+            (tgSnap.isChecking || (tgSnap.activeSocks != null && !tgSnap.isConfirmed))
+        val tgAutoStandby = !vpnRunning && tgMode != TelegramProxyMode.OFF && tgSocksPool.isNotEmpty()
+
+        val hasAnyTest = activeDpi != null || activeWeb != null || tgAutoConfirmed || tgAutoChecking || tgAutoStandby
         if (!hasAnyTest) {
             tvTgYtAccessBadge.text = "Telegram: — · YouTube: — (запустите подбор)"
             tvTgYtAccessBadge.setTextColor(Color.parseColor("#93A7C6"))
             return
         }
 
-        val tgOk = tgViaAutoProxy ||
-            (activeDpi?.hasTelegramAccess() == true) ||
+        val tgDirectOk = (activeDpi?.hasTelegramAccess() == true) ||
             (activeWeb?.targetResults?.any { it.ok && (it.host.contains("telegram.org") || it.host.contains("t.me")) } == true)
+        val tgOk = tgAutoConfirmed || tgDirectOk
         val ytOk = (activeDpi?.hasYoutubeAccess() == true) ||
             (activeWeb?.targetResults?.any { it.ok && (it.host.contains("youtube.com") || it.host.contains("youtu.be")) } == true)
 
@@ -1061,11 +1077,21 @@ class MainActivity : AppCompatActivity() {
                 tvTgYtAccessBadge.setTextColor(Color.parseColor("#34D399"))
             }
             tgOk -> {
-                tvTgYtAccessBadge.text = "Telegram: ✓ доступ есть · YouTube: ✖ нет доступа"
+                tvTgYtAccessBadge.text = "Telegram: ✓ связь подтверждена · YouTube: ✖ нет доступа"
                 tvTgYtAccessBadge.setTextColor(Color.parseColor("#FBBF24"))
             }
+            tgAutoChecking -> {
+                val ytTag = if (ytOk) "✓ есть" else "✖ нет"
+                tvTgYtAccessBadge.text = "Telegram: ⟳ проверка/переключение прокси… · YouTube: $ytTag"
+                tvTgYtAccessBadge.setTextColor(Color.parseColor("#FBBF24"))
+            }
+            tgAutoStandby -> {
+                val ytTag = if (ytOk) "✓ есть" else "✖ нет"
+                tvTgYtAccessBadge.text = "Telegram: резерв ${tgSocksPool.size} прокси (вкл. VPN) · YouTube: $ytTag"
+                tvTgYtAccessBadge.setTextColor(Color.parseColor("#38BDF8"))
+            }
             ytOk -> {
-                tvTgYtAccessBadge.text = "Telegram: ✖ нет доступа · YouTube: ✓ доступ есть"
+                tvTgYtAccessBadge.text = "Telegram: ✖ нет связи · YouTube: ✓ доступ есть"
                 tvTgYtAccessBadge.setTextColor(Color.parseColor("#FBBF24"))
             }
             else -> {
@@ -1106,6 +1132,7 @@ class MainActivity : AppCompatActivity() {
         if (snap.lastError.isNotBlank() && !snap.running) {
             showNotice("✖ ${snap.lastError}", "#F87171")
         }
+        updateTgYtAccessBadge()
 
         tvStatSmart.text = snap.smartDnsHits.toString()
         tvStatDirect.text = snap.directHits.toString()
@@ -1958,16 +1985,7 @@ class MainActivity : AppCompatActivity() {
         val mtBots = tgBots.count { it.enabled && it.kind == TelegramBotKind.MTPROTO }
         tvTgBotsSummary.text = "Активных ботов: $socksBots SOCKS5 · $mtBots MTProto (всего ${tgBots.size})"
 
-        if (tgSocksPool.isEmpty()) {
-            tvTgSocksPoolList.text = "Горячий резерв пуст. Нажмите «Подобрать SOCKS5»."
-        } else {
-            val sb = StringBuilder()
-            sb.append("Горячий резерв (${tgSocksPool.size} рабочих к Telegram):\n")
-            for ((idx, p) in tgSocksPool.take(10).withIndex()) {
-                sb.append(" ${idx + 1}. ${p.displayLabel()}\n")
-            }
-            tvTgSocksPoolList.text = sb.toString().trimEnd()
-        }
+        renderTgSocksPoolList()
 
         val mtLabels = if (tgMtprotoPool.isEmpty()) {
             listOf("— Нажмите «Подобрать MTProto» выше —")
@@ -1983,15 +2001,37 @@ class MainActivity : AppCompatActivity() {
         updateTgYtAccessBadge()
     }
 
+    private fun renderTgSocksPoolList() {
+        if (tgSocksPool.isEmpty()) {
+            tvTgSocksPoolList.text = "Горячий резерв пуст. Нажмите «Подобрать SOCKS5»."
+        } else {
+            val sb = StringBuilder()
+            sb.append("Горячий резерв (${tgSocksPool.size} рабочих к Telegram):\n")
+            for ((idx, p) in tgSocksPool.take(10).withIndex()) {
+                sb.append(" ${idx + 1}. ${p.displayLabel()}\n")
+            }
+            tvTgSocksPoolList.text = sb.toString().trimEnd()
+        }
+    }
+
     private fun renderTelegramRuntime(snap: TelegramRuntimeSnapshot) {
+        if (snap.relayRunning && (snap.poolSize != tgSocksPool.size || snap.lastCheckMs != lastRenderedTgCheckMs)) {
+            lastRenderedTgCheckMs = snap.lastCheckMs
+            tgSocksPool = AppSettings.loadTelegramSocksPool(this)
+            renderTgSocksPoolList()
+        }
+
         val active = snap.activeSocks
         val mode = settings.tgProxyModeEnum()
+        val effectiveModeLabel = snap.mode.label
         val text = when {
             mode == TelegramProxyMode.OFF -> "Режим: Выключен"
+            snap.relayRunning && active != null && snap.isConfirmed ->
+                "✓ Связь подтверждена [$effectiveModeLabel]\nПрокси: ${active.displayLabel()} · Резерв: ${snap.poolSize} · Переключений: ${snap.totalSwitches}"
             snap.relayRunning && active != null ->
-                "✓ Активен [${mode.label}]\nПрокси: ${active.displayLabel()} · Резерв: ${snap.poolSize} · Переключений: ${snap.totalSwitches}"
+                "⟳ ${snap.statusText}\nКандидат: ${active.displayLabel()} · Резерв: ${snap.poolSize} · Переключений: ${snap.totalSwitches}"
             snap.relayRunning ->
-                "⟳ ${snap.statusText} (резерв: ${snap.poolSize})"
+                "✖ ${snap.statusText} (резерв: ${snap.poolSize} · переключений: ${snap.totalSwitches})"
             tgSocksPool.isNotEmpty() ->
                 "Готов к работе (${tgSocksPool.size} прокси в резерве). Включите VPN на Главной."
             else ->
@@ -2000,8 +2040,9 @@ class MainActivity : AppCompatActivity() {
         tvTgLiveStatus.text = text
         val color = when {
             mode == TelegramProxyMode.OFF -> "#93A7C6"
-            snap.relayRunning && active != null -> "#34D399"
-            snap.isChecking -> "#FBBF24"
+            snap.relayRunning && active != null && snap.isConfirmed -> "#34D399"
+            snap.relayRunning && (snap.isChecking || active != null) -> "#FBBF24"
+            snap.relayRunning -> "#F87171"
             else -> "#38BDF8"
         }
         tvTgLiveStatus.setTextColor(Color.parseColor(color))

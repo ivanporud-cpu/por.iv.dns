@@ -74,5 +74,6 @@ data class TelegramRuntimeSnapshot(
     val totalSwitches: Int = 0,
     val lastCheckMs: Long = 0L,
     val statusText: String = "Ожидание запуска",
-    val isChecking: Boolean = false
+    val isChecking: Boolean = false,
+    val isConfirmed: Boolean = false
 )

@@ -1,6 +1,7 @@
 package ru.muratoptimizer.smartdns.telegram
 
 import android.net.Uri
+import android.os.Build
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import ru.muratoptimizer.smartdns.DiagLogger
@@ -14,11 +15,19 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 object TelegramProxyTester {
 
     private val ipPortRegex = Regex("""(?:socks5://)?(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})""")
     private val tgProxyUrlRegex = Regex("""(?:tg://|https?://t\.me/)proxy\?[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+
+    // IP telegram.org в подсети Telegram 149.154.167.0/24 для реальной сквозной проверки TLS-потока
+    private const val TG_TLS_TEST_IP = "149.154.167.99"
+    private const val TG_TLS_TEST_HOST = "telegram.org"
+    private const val TG_TLS_TEST_PORT = 443
 
     fun parseSocks5Lines(raw: String, sourceName: String): List<TelegramSocksProxy> {
         val seen = LinkedHashSet<String>()
@@ -83,21 +92,25 @@ object TelegramProxyTester {
     }
 
     /**
-     * Проверяет конкретный SOCKS5-прокси на реальный коннект до дата-центра Telegram (149.154.167.50:443).
+     * Проверяет конкретный SOCKS5-прокси на реальный сквозной обмен с сервером Telegram:
+     *   1) TCP + SOCKS5 greeting (no auth)
+     *   2) SOCKS5 CONNECT -> 149.154.167.99:443 (подсеть Telegram)
+     *   3) Настоящий TLS-хендшейк с проверкой сертификата telegram.org (отсеивает фейковые/пустые прокси)
+     *
      * Возвращает:
-     *   > 0  : пинг в мс (полный успех SOCKS5 -> Telegram DC)
+     *   > 0  : реальный сквозной пинг в мс (SOCKS5 + TLS к Telegram прошёл)
      *   -1   : TCP до прокси не открылся (прокси мёртв / недоступен)
      *   -2   : TCP открылся, но SOCKS5 handshake не прошёл (не SOCKS5 / нужна авторизация)
-     *   -3   : SOCKS5 ответил, но не пустил до Telegram DC (149.154.167.50:443)
+     *   -3   : SOCKS5 ответил, но не пустил до Telegram (CONNECT отклонён / таймаут)
+     *   -4   : SOCKS5 ответил 0x00, но реальный TLS-трафик не пошёл (фейк / blackhole)
      */
     fun probeSocks5ToTelegram(
         proxy: TelegramSocksProxy,
         protectSocket: ((Socket) -> Boolean)? = null,
-        timeoutMs: Int = 2400
+        timeoutMs: Int = 2600
     ): Int {
-        val (dcIp, dcPort) = TelegramProxyCatalog.TELEGRAM_TEST_DCS.first()
         val dcBytes = try {
-            InetAddress.getByName(dcIp).address
+            InetAddress.getByName(TG_TLS_TEST_IP).address
         } catch (_: Exception) {
             return -1
         }
@@ -105,6 +118,7 @@ object TelegramProxyTester {
 
         val t0 = System.nanoTime()
         var sock: Socket? = null
+        var sslSock: SSLSocket? = null
         var stage = -1
         return try {
             sock = Socket()
@@ -125,15 +139,15 @@ object TelegramProxyTester {
             if (ver != 0x05 || method != 0x00) return -2
             stage = -3
 
-            // 2. SOCKS5 CONNECT to Telegram DC IPv4:443 (разбиваем на 2 TCP-пакета против DPI-сигнатуры SOCKS5)
-            sock.soTimeout = maxOf(timeoutMs, 4000)
+            // 2. SOCKS5 CONNECT к Telegram IPv4:443 (разбиваем на 2 TCP-пакета против DPI-сигнатуры SOCKS5)
+            sock.soTimeout = maxOf(timeoutMs, 3500)
             out.write(byteArrayOf(0x05, 0x01))
             out.flush()
             val reqRest = byteArrayOf(
                 0x00, 0x01,
                 dcBytes[0], dcBytes[1], dcBytes[2], dcBytes[3],
-                ((dcPort shr 8) and 0xFF).toByte(),
-                (dcPort and 0xFF).toByte()
+                ((TG_TLS_TEST_PORT shr 8) and 0xFF).toByte(),
+                (TG_TLS_TEST_PORT and 0xFF).toByte()
             )
             out.write(reqRest)
             out.flush()
@@ -157,13 +171,32 @@ object TelegramProxyTester {
                 }
             }
 
+            // 3. Проверка реальной двусторонней передачи данных: TLS handshake с telegram.org поверх туннеля
+            stage = -4
+            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            sslSock = factory.createSocket(sock, TG_TLS_TEST_HOST, TG_TLS_TEST_PORT, true) as SSLSocket
+            sslSock.soTimeout = maxOf(timeoutMs, 3500)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val params = sslSock.sslParameters
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                sslSock.sslParameters = params
+            }
+            sslSock.startHandshake()
+            val session = sslSock.session
+            if (!session.isValid || !HttpsURLConnection.getDefaultHostnameVerifier().verify(TG_TLS_TEST_HOST, session)) {
+                logSampleReject(proxy, "TLS hostname/session invalid")
+                return -4
+            }
+
             maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
         } catch (e: Exception) {
-            if (stage == -3) {
-                logSampleReject(proxy, "${e.javaClass.simpleName}: ${e.message?.take(45)}")
+            if (stage == -3 || stage == -4) {
+                val tag = if (stage == -4) "TLS/Data" else "CONNECT"
+                logSampleReject(proxy, "$tag: ${e.javaClass.simpleName}: ${e.message?.take(45)}")
             }
             stage
         } finally {
+            try { sslSock?.close() } catch (_: Exception) {}
             try { sock?.close() } catch (_: Exception) {}
         }
     }
@@ -171,15 +204,14 @@ object TelegramProxyTester {
     private val rejectLogCount = AtomicInteger(0)
 
     private fun logSampleReject(proxy: TelegramSocksProxy, reason: String) {
-        if (rejectLogCount.incrementAndGet() <= 8) {
+        if (rejectLogCount.incrementAndGet() <= 10) {
             DiagLogger.d("TG_SCAN", "  SOCKS5 отказ ${proxy.host}:${proxy.port} (${proxy.source}) -> $reason")
         }
     }
 
     /**
      * Скачивает свежие списки SOCKS5 со всех включённых ботов параллельно,
-     * приоритизирует компактные проверенные списки (vakhov, monosans, ProxyScrape и т.д.),
-     * чтобы огромные 6000-строчные дампы не вытесняли свежие прокси, и проверяет коннект к Telegram DC.
+     * приоритизирует компактные проверенные списки и проверяет сквозной TLS-коннект к Telegram.
      */
     fun scanSocks5FromBots(
         bots: List<TelegramBotSource>,
@@ -232,8 +264,6 @@ object TelegramProxyTester {
             return emptyList()
         }
 
-        // Стратифицированная выборка: сначала берём все прокси из компактных свежих списков (<= 400),
-        // затем добираем поровну из крупных дампов, чтобы мусорные 6000-строчники не топили живые списки.
         val sortedBySize = perBotLists.sortedBy { it.second.size }
         val selected = LinkedHashMap<String, TelegramSocksProxy>()
         for ((_, list) in sortedBySize) {
@@ -256,15 +286,16 @@ object TelegramProxyTester {
         val foundCnt = AtomicInteger(0)
         val tcpOkCnt = AtomicInteger(0)
         val socksOkCnt = AtomicInteger(0)
+        val fakeDropCnt = AtomicInteger(0)
         val working = java.util.Collections.synchronizedList(mutableListOf<TelegramSocksProxy>())
 
-        onProgress?.invoke(0, total, "Проверка $total SOCKS5 к серверам Telegram…")
+        onProgress?.invoke(0, total, "Проверка $total SOCKS5 (CONNECT + TLS к Telegram)…")
         val pool = Executors.newFixedThreadPool(48)
         try {
             val tasks = sample.map { candidate ->
                 Callable {
                     if (cancelFlag.get() || foundCnt.get() >= targetWorkingCount) return@Callable
-                    val res = probeSocks5ToTelegram(candidate, protectSocket, timeoutMs = 2200)
+                    val res = probeSocks5ToTelegram(candidate, protectSocket, timeoutMs = 2600)
                     val d = doneCnt.incrementAndGet()
                     when {
                         res > 0 -> {
@@ -273,6 +304,11 @@ object TelegramProxyTester {
                             val okProxy = candidate.copy(pingMs = res, lastCheckedMs = System.currentTimeMillis(), ok = true)
                             working.add(okProxy)
                             foundCnt.incrementAndGet()
+                        }
+                        res == -4 -> {
+                            tcpOkCnt.incrementAndGet()
+                            socksOkCnt.incrementAndGet()
+                            fakeDropCnt.incrementAndGet()
                         }
                         res == -3 -> {
                             tcpOkCnt.incrementAndGet()
@@ -286,12 +322,12 @@ object TelegramProxyTester {
                         onProgress?.invoke(
                             d,
                             total,
-                            "SOCKS5: $d/$total · живых TCP: ${tcpOkCnt.get()} · к Telegram: ${foundCnt.get()}"
+                            "SOCKS5: $d/$total · TLS к Telegram: ${foundCnt.get()} (отсеяно пустых: ${fakeDropCnt.get()})"
                         )
                     }
                 }
             }
-            pool.invokeAll(tasks, 32, TimeUnit.SECONDS)
+            pool.invokeAll(tasks, 40, TimeUnit.SECONDS)
         } finally {
             pool.shutdownNow()
         }
@@ -299,7 +335,7 @@ object TelegramProxyTester {
         val sorted = working.sortedBy { it.pingMs }.take(20)
         DiagLogger.i(
             "TG_SCAN",
-            "Подбор SOCKS5 завершён: проверено=${doneCnt.get()}/$total, tcpOk=${tcpOkCnt.get()}, socksOk=${socksOkCnt.get()}, к Telegram=${sorted.size} (лучший=${sorted.firstOrNull()?.pingMs ?: -1}мс)"
+            "Подбор SOCKS5 завершён: проверено=${doneCnt.get()}/$total, tcpOk=${tcpOkCnt.get()}, socksOk=${socksOkCnt.get()}, пустых=${fakeDropCnt.get()}, TLS к Telegram=${sorted.size} (лучший=${sorted.firstOrNull()?.pingMs ?: -1}мс)"
         )
         return sorted
     }
