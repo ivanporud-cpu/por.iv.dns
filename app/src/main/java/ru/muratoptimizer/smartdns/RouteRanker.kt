@@ -214,7 +214,7 @@ object RouteRanker {
 
         buildComboStrategyResult(scope, fullTargets, finalResults)?.let { finalResults.add(it) }
 
-        val sorted = sortResults(finalResults, StrategySortMode.BY_PING)
+        val sorted = sortResults(finalResults, StrategySortMode.BY_COVERAGE)
         val elapsedMs = ((System.nanoTime() - tStart) / 1_000_000L).toInt()
         DiagLogger.i("SCAN", "=== Подбор [${scope.title}] завершён за ${elapsedMs} мс: всего=${sorted.size}, рабочих=${sorted.count { it.passedCount > 0 }} ===")
 
@@ -263,9 +263,16 @@ object RouteRanker {
         if (workingNonCombo.isEmpty()) return null
 
         val bestBase = workingNonCombo
-            .filter { it.strategy.transport == StrategyTransport.DOH || it.strategy.transport == StrategyTransport.UDP53 }
+            .filter {
+                (it.strategy.transport == StrategyTransport.DOH || it.strategy.transport == StrategyTransport.UDP53) &&
+                    isSmartDnsCategory(it.strategy.category)
+            }
             .sortedWith(compareBy<StrategyEvalResult>({ -it.passedCount }, { it.avgPingMs }))
             .firstOrNull()
+            ?: workingNonCombo
+                .filter { it.strategy.transport == StrategyTransport.DOH || it.strategy.transport == StrategyTransport.UDP53 }
+                .sortedWith(compareBy<StrategyEvalResult>({ -it.passedCount }, { it.avgPingMs }))
+                .firstOrNull()
             ?: workingNonCombo.minByOrNull { it.avgPingMs }
             ?: return null
 
@@ -273,18 +280,26 @@ object RouteRanker {
         val comboPins = mutableListOf<RankedHost>()
 
         for (t in targets) {
-            val candidatesForHost = mutableListOf<Pair<TargetProbeResult, String>>()
+            val candidatesForHost = mutableListOf<Triple<TargetProbeResult, String, String>>()
             for (ev in workingNonCombo) {
                 val tr = ev.targetResults.firstOrNull { it.host == t.host && it.ok && it.ip.isNotEmpty() } ?: continue
-                candidatesForHost.add(tr to ev.strategy.name)
+                candidatesForHost.add(Triple(tr, ev.strategy.name, ev.strategy.category))
             }
             if (candidatesForHost.isNotEmpty()) {
-                candidatesForHost.sortWith(compareBy<Pair<TargetProbeResult, String>>({ if (it.first.substituted) 0 else 1 }, { it.first.tlsMs }))
+                val preferSmartRelay = scope == StrategyScope.AI || t.requireSubstituted || isGeoBlockedAiOrMedia(t.host)
+                candidatesForHost.sortWith(
+                    compareBy<Triple<TargetProbeResult, String, String>>(
+                        { if (preferSmartRelay && isSmartDnsCategory(it.third)) 0 else if (preferSmartRelay) 1 else 0 },
+                        { if (it.first.substituted) 0 else 1 },
+                        { if (it.first.detail.contains("CF 403", ignoreCase = true)) 1 else 0 },
+                        { it.first.tlsMs }
+                    )
+                )
                 val best = candidatesForHost.first()
                 comboTargets.add(best.first.copy(detail = "${best.first.detail} [${best.second}]"))
 
                 val uniqueIps = LinkedHashMap<String, RankedIp>()
-                for ((tr, provName) in candidatesForHost) {
+                for ((tr, provName, _) in candidatesForHost) {
                     if (!uniqueIps.containsKey(tr.ip)) {
                         uniqueIps[tr.ip] = RankedIp(tr.ip, tr.tlsMs.coerceAtLeast(1), provName)
                     }
@@ -314,6 +329,19 @@ object RouteRanker {
             note = "Для каждого сервиса закреплён самый быстрый IP из всех проверенных DNS"
         )
         return StrategyEvalResult(comboStrat, scope, okList.size, targets.size, okList.count { it.substituted }, avgPing, bestPing, true, comboTargets, comboPins)
+    }
+
+    private fun isSmartDnsCategory(category: String): Boolean {
+        val c = category.lowercase()
+        return c.startsWith("smartdns") || c == "directrelay" || c == "custom"
+    }
+
+    private fun isGeoBlockedAiOrMedia(host: String): Boolean {
+        val h = host.lowercase()
+        return h.contains("openai") || h.contains("chatgpt") || h.contains("claude") ||
+            h.contains("anthropic") || h.contains("gemini") || h.contains("googleapis") ||
+            h.contains("perplexity") || h.contains("grok") || h.contains("deepl") ||
+            h.contains("notion") || h.contains("miro") || h.contains("netflix")
     }
 
     private fun testStrategyOnTarget(

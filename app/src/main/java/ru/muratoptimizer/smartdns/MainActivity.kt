@@ -58,6 +58,8 @@ class MainActivity : AppCompatActivity() {
 
     // --- Header & Tabs ---
     private lateinit var tvHeaderStatus: TextView
+    private lateinit var spinnerProviderProfile: Spinner
+    private lateinit var btnManageProfiles: TextView
     private lateinit var tabBtnHome: TextView
     private lateinit var tabBtnAi: TextView
     private lateinit var tabBtnWeb: TextView
@@ -89,6 +91,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnToggleDpi: TextView
     private lateinit var tvActiveDnsSummary: TextView
     private lateinit var tvActiveDpiSummary: TextView
+    private lateinit var tvTgYtAccessBadge: TextView
     private lateinit var tvWhitelistBadge: TextView
     private lateinit var btnModeAll: TextView
     private lateinit var btnModeList: TextView
@@ -167,21 +170,25 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvDiagLogsHeader: TextView
     private lateinit var tvDiagLogs: TextView
 
+    // --- Profiles ---
+    private var profiles: List<ProviderProfile> = emptyList()
+    private var suppressProfileSpinner: Boolean = false
+
     // --- Scan States ---
     private var aiResults: List<StrategyEvalResult> = emptyList()
-    private var aiSortMode: StrategySortMode = StrategySortMode.BY_PING
+    private var aiSortMode: StrategySortMode = StrategySortMode.BY_COVERAGE
     private var aiScanRunning: Boolean = false
     private val aiCancelFlag = AtomicBoolean(false)
     private var suppressAiSpinner: Boolean = false
 
     private var webResults: List<StrategyEvalResult> = emptyList()
-    private var webSortMode: StrategySortMode = StrategySortMode.BY_PING
+    private var webSortMode: StrategySortMode = StrategySortMode.BY_COVERAGE
     private var webScanRunning: Boolean = false
     private val webCancelFlag = AtomicBoolean(false)
     private var suppressWebSpinner: Boolean = false
 
     private var dpiResults: List<DpiStrategyResult> = emptyList()
-    private var dpiSortMode: StrategySortMode = StrategySortMode.BY_PING
+    private var dpiSortMode: StrategySortMode = StrategySortMode.BY_COVERAGE
     private var dpiScanRunning: Boolean = false
     private val dpiCancelFlag = AtomicBoolean(false)
     private var suppressDpiSpinner: Boolean = false
@@ -247,6 +254,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         settings = AppSettings.load(this)
+        profiles = AppSettings.loadProfiles(this)
         aiResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.AI), aiSortMode)
         webResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.WEB), webSortMode)
         dpiResults = DpiStrategyTester.sortDpiResults(AppSettings.loadDpiScanResults(this), dpiSortMode)
@@ -316,6 +324,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindViews() {
         tvHeaderStatus = findViewById(R.id.tvHeaderStatus)
+        spinnerProviderProfile = findViewById(R.id.spinnerProviderProfile)
+        btnManageProfiles = findViewById(R.id.btnManageProfiles)
         tabBtnHome = findViewById(R.id.tabBtnHome)
         tabBtnAi = findViewById(R.id.tabBtnAi)
         tabBtnWeb = findViewById(R.id.tabBtnWeb)
@@ -347,6 +357,7 @@ class MainActivity : AppCompatActivity() {
         btnToggleDpi = findViewById(R.id.btnToggleDpi)
         tvActiveDnsSummary = findViewById(R.id.tvActiveDnsSummary)
         tvActiveDpiSummary = findViewById(R.id.tvActiveDpiSummary)
+        tvTgYtAccessBadge = findViewById(R.id.tvTgYtAccessBadge)
         tvWhitelistBadge = findViewById(R.id.tvWhitelistBadge)
         btnModeAll = findViewById(R.id.btnModeAll)
         btnModeList = findViewById(R.id.btnModeList)
@@ -457,10 +468,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupSpinners() {
+        renderProfileSpinner()
+        spinnerProviderProfile.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressProfileSpinner) return
+                val chosen = profiles.getOrNull(position) ?: return
+                if (chosen.id != settings.activeProfileId) {
+                    switchToProfile(chosen.id)
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
         // AI strategies spinner -> auto-apply on user selection
         spinnerAiStrategies.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressAiSpinner) return
+                if (suppressAiSpinner || aiScanRunning) return
                 val ev = aiResults.getOrNull(position) ?: return
                 applyDnsStrategy(ev, notifyUser = true)
             }
@@ -470,7 +493,7 @@ class MainActivity : AppCompatActivity() {
         // Web strategies spinner -> auto-apply on user selection
         spinnerWebStrategies.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressWebSpinner) return
+                if (suppressWebSpinner || webScanRunning) return
                 val ev = webResults.getOrNull(position) ?: return
                 applyDnsStrategy(ev, notifyUser = true)
             }
@@ -501,7 +524,7 @@ class MainActivity : AppCompatActivity() {
         // DPI strategies spinner -> auto-apply on user selection
         spinnerDpiStrategies.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressDpiSpinner) return
+                if (suppressDpiSpinner || dpiScanRunning) return
                 val ev = dpiResults.getOrNull(position) ?: return
                 applyDpiStrategy(ev, notifyUser = true)
             }
@@ -509,7 +532,108 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun renderProfileSpinner() {
+        profiles = AppSettings.loadProfiles(this)
+        val labels = profiles.map { it.name }
+        val adapter = ArrayAdapter(this, R.layout.item_spinner_dark, labels).apply {
+            setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
+        }
+        val selIdx = profiles.indexOfFirst { it.id == settings.activeProfileId }.coerceAtLeast(0)
+        suppressProfileSpinner = true
+        spinnerProviderProfile.adapter = adapter
+        spinnerProviderProfile.setSelection(selIdx, false)
+        spinnerProviderProfile.post { suppressProfileSpinner = false }
+    }
+
+    private fun switchToProfile(profileId: String) {
+        if (aiScanRunning || webScanRunning || dpiScanRunning) {
+            Toast.makeText(this, "Сначала остановите текущий подбор стратегий", Toast.LENGTH_SHORT).show()
+            renderProfileSpinner()
+            return
+        }
+        settings = AppSettings.switchProfile(this, profileId)
+        profiles = AppSettings.loadProfiles(this)
+        aiResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.AI), aiSortMode)
+        webResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.WEB), webSortMode)
+        dpiResults = DpiStrategyTester.sortDpiResults(AppSettings.loadDpiScanResults(this), dpiSortMode)
+
+        val curPackIdx = DpiCatalog.SITE_PACKS.indexOfFirst { it.id == settings.dpiSitePackId }.coerceAtLeast(0)
+        suppressDpiPackSpinner = true
+        spinnerDpiPack.setSelection(curPackIdx, false)
+        spinnerDpiPack.post { suppressDpiPackSpinner = false }
+
+        renderProfileSpinner()
+        renderSettings()
+        renderDnsScanTab(StrategyScope.AI, selectActive = true)
+        renderDnsScanTab(StrategyScope.WEB, selectActive = true)
+        renderDpiScanTab(selectActive = true)
+        SmartDnsVpnService.reloadConfig(this)
+
+        val profName = profiles.firstOrNull { it.id == settings.activeProfileId }?.name ?: profileId
+        DiagLogger.i("APP", "Переключена группа провайдера: $profName (dns=${settings.activeStrategyName.ifBlank { "auto" }}, dpi=${settings.dpiCommand})")
+        Toast.makeText(this, "Группа: $profName", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showManageProfilesDialog() {
+        val curProfile = profiles.firstOrNull { it.id == settings.activeProfileId } ?: profiles.firstOrNull()
+        val curName = curProfile?.name ?: "Дом"
+        val items = mutableListOf(
+            "➕ Добавить новую группу (провайдера)",
+            "✎ Переименовать «$curName»"
+        )
+        if (profiles.size > 1) {
+            items.add("🗑 Удалить «$curName»")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Группы сетей / провайдеров")
+            .setItems(items.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> showAddOrRenameProfileDialog(editProfile = null)
+                    1 -> if (curProfile != null) showAddOrRenameProfileDialog(editProfile = curProfile)
+                    2 -> if (curProfile != null && profiles.size > 1) {
+                        AlertDialog.Builder(this)
+                            .setTitle("Удалить группу «${curProfile.name}»?")
+                            .setMessage("Сохранённые стратегии и пины этой группы будут удалены.")
+                            .setPositiveButton("Удалить") { _, _ ->
+                                settings = AppSettings.deleteProfile(this, curProfile.id)
+                                switchToProfile(settings.activeProfileId)
+                            }
+                            .setNegativeButton("Отмена", null)
+                            .show()
+                    }
+                }
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    private fun showAddOrRenameProfileDialog(editProfile: ProviderProfile?) {
+        val input = EditText(this).apply {
+            hint = "Например: Дом (Ростелеком), Работа, МТС"
+            setText(editProfile?.name ?: "")
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (editProfile == null) "Новая группа провайдера" else "Переименовать группу")
+            .setView(input)
+            .setPositiveButton("Сохранить") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isEmpty()) return@setPositiveButton
+                if (editProfile == null) {
+                    val created = AppSettings.addProfile(this, name)
+                    switchToProfile(created.id)
+                } else {
+                    AppSettings.renameProfile(this, editProfile.id, name)
+                    renderProfileSpinner()
+                    Toast.makeText(this, "Переименовано: $name", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
     private fun setupClicks() {
+        btnManageProfiles.setOnClickListener { showManageProfilesDialog() }
         tabBtnHome.setOnClickListener { selectTab(0) }
         tabBtnAi.setOnClickListener { selectTab(1) }
         tabBtnWeb.setOnClickListener { selectTab(2) }
@@ -729,6 +853,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             "DPI: выключен (только перехват DNS)"
         }
+        updateTgYtAccessBadge()
         tvActiveDpiSummary.setTextColor(Color.parseColor(if (settings.dpiEnabled) "#38BDF8" else "#667B9C"))
 
         tvWhitelistBadge.text = if (settings.useAppWhitelist) {
@@ -790,6 +915,46 @@ class MainActivity : AppCompatActivity() {
             "v${BuildConfig.VERSION_NAME} · укажите GitHub owner/repo"
         } else {
             "v${BuildConfig.VERSION_NAME} · ${settings.githubRepo}"
+        }
+    }
+
+    private fun updateTgYtAccessBadge() {
+        val activeDpi = if (settings.dpiEnabled) {
+            dpiResults.firstOrNull { it.command == settings.dpiCommand && it.siteResults.isNotEmpty() }
+        } else null
+        val activeWeb = if (settings.dnsEnabled) {
+            webResults.firstOrNull { it.strategy.id == settings.activeStrategyId && it.targetResults.isNotEmpty() }
+        } else null
+
+        val hasAnyTest = activeDpi != null || activeWeb != null
+        if (!hasAnyTest) {
+            tvTgYtAccessBadge.text = "Telegram: — · YouTube: — (запустите подбор DPI)"
+            tvTgYtAccessBadge.setTextColor(Color.parseColor("#93A7C6"))
+            return
+        }
+
+        val tgOk = (activeDpi?.hasTelegramAccess() == true) ||
+            (activeWeb?.targetResults?.any { it.ok && (it.host.contains("telegram.org") || it.host.contains("t.me")) } == true)
+        val ytOk = (activeDpi?.hasYoutubeAccess() == true) ||
+            (activeWeb?.targetResults?.any { it.ok && (it.host.contains("youtube.com") || it.host.contains("youtu.be")) } == true)
+
+        when {
+            tgOk && ytOk -> {
+                tvTgYtAccessBadge.text = "✓ Доступ к Telegram и YouTube есть"
+                tvTgYtAccessBadge.setTextColor(Color.parseColor("#34D399"))
+            }
+            tgOk -> {
+                tvTgYtAccessBadge.text = "Telegram: ✓ доступ есть · YouTube: ✖ нет доступа"
+                tvTgYtAccessBadge.setTextColor(Color.parseColor("#FBBF24"))
+            }
+            ytOk -> {
+                tvTgYtAccessBadge.text = "Telegram: ✖ нет доступа · YouTube: ✓ доступ есть"
+                tvTgYtAccessBadge.setTextColor(Color.parseColor("#FBBF24"))
+            }
+            else -> {
+                tvTgYtAccessBadge.text = "Telegram: ✖ нет · YouTube: ✖ нет (подберите другую стратегию)"
+                tvTgYtAccessBadge.setTextColor(Color.parseColor("#F87171"))
+            }
         }
     }
 
@@ -1022,6 +1187,13 @@ class MainActivity : AppCompatActivity() {
     private fun applyDnsStrategy(ev: StrategyEvalResult, notifyUser: Boolean) {
         val s = ev.strategy
         val prevPins = LinkedHashMap<String, RankedHost>(AppSettings.loadRankedRoutes(this))
+        // Удаляем устаревшие пины по доменам, которые не прошли текущий скан
+        val passedHosts = ev.rankedHosts.map { it.host.lowercase() }.toSet()
+        for (tr in ev.targetResults) {
+            if (!tr.ok && !passedHosts.contains(tr.host.lowercase())) {
+                prevPins.remove(tr.host.lowercase())
+            }
+        }
         for (rh in ev.rankedHosts) {
             prevPins[rh.host] = rh
         }
@@ -1176,6 +1348,15 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val sb = StringBuilder()
+        val tgOk = ev.hasTelegramAccess()
+        val ytOk = ev.hasYoutubeAccess()
+        val accessLine = when {
+            tgOk && ytOk -> "✓ Доступ к Telegram и YouTube есть"
+            tgOk -> "Telegram: ✓ есть · YouTube: ✖ нет"
+            ytOk -> "Telegram: ✖ нет · YouTube: ✓ есть"
+            else -> "Telegram: ✖ нет · YouTube: ✖ нет"
+        }
+        sb.append("$accessLine\n")
         sb.append("Стратегия #${ev.index}: прошло ${ev.passedCount}/${ev.totalCount}, средний пинг ${if (ev.avgPingMs < 9000) "${ev.avgPingMs} мс" else "—"}\n")
         for (sr in ev.siteResults) {
             val mark = if (sr.ok) "✓" else "✖"

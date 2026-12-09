@@ -2,19 +2,73 @@ package ru.muratoptimizer.smartdns.dpi
 
 import android.content.Context
 import okhttp3.ConnectionPool
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import ru.muratoptimizer.smartdns.DiagLogger
+import ru.muratoptimizer.smartdns.DnsCodec
 import ru.muratoptimizer.smartdns.StrategySortMode
 import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 object DpiStrategyTester {
+
+    private val cleanDnsCache = ConcurrentHashMap<String, List<InetAddress>>()
+
+    /**
+     * Чистый DNS для DPI-теста: резолвит IPv4 через 1.1.1.1 / 8.8.8.8 / 9.9.9.9,
+     * чтобы отравленный DNS провайдера (0.0.0.0 / NXDOMAIN для Telegram, Instagram и др.)
+     * не давал ложное "SOCKS: Host unreachable" при тесте ByeDPI.
+     */
+    private val cleanTestDns = object : Dns {
+        private val upstreams = listOf("1.1.1.1", "8.8.8.8", "9.9.9.9")
+
+        override fun lookup(hostname: String): List<InetAddress> {
+            val key = hostname.trim().lowercase()
+            cleanDnsCache[key]?.let { if (it.isNotEmpty()) return it }
+
+            val qWire = DnsCodec.buildQueryPacket(key, DnsCodec.TYPE_A)
+            for (dnsIp in upstreams) {
+                val ips = queryUdpIpv4(dnsIp, qWire)
+                val valid = ips.filter { !it.startsWith("0.") && !it.startsWith("127.") && !it.startsWith("10.") }
+                if (valid.isNotEmpty()) {
+                    val addrs = valid.mapNotNull { ip ->
+                        try { InetAddress.getByName(ip) } catch (_: Exception) { null }
+                    }
+                    if (addrs.isNotEmpty()) {
+                        cleanDnsCache[key] = addrs
+                        return addrs
+                    }
+                }
+            }
+            return Dns.SYSTEM.lookup(hostname)
+        }
+
+        private fun queryUdpIpv4(serverIp: String, queryWire: ByteArray): List<String> {
+            return try {
+                DatagramSocket().use { sock ->
+                    sock.soTimeout = 1500
+                    val addr = InetAddress.getByName(serverIp)
+                    sock.send(DatagramPacket(queryWire, queryWire.size, addr, 53))
+                    val buf = ByteArray(1024)
+                    val resp = DatagramPacket(buf, buf.size)
+                    sock.receive(resp)
+                    DnsCodec.parseAnswerIpv4s(buf.copyOf(resp.length))
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
 
     fun runAllStrategiesScan(
         context: Context,
@@ -37,6 +91,7 @@ object DpiStrategyTester {
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(DpiProtocol.TEST_PROXY_HOST, DpiProtocol.TEST_PROXY_PORT))
         val client = OkHttpClient.Builder()
             .proxy(proxy)
+            .dns(cleanTestDns)
             .connectTimeout(3200, TimeUnit.MILLISECONDS)
             .readTimeout(3200, TimeUnit.MILLISECONDS)
             .writeTimeout(3200, TimeUnit.MILLISECONDS)
@@ -55,7 +110,7 @@ object DpiStrategyTester {
                     idx,
                     strategies.size,
                     "DPI ${idx + 1}/${strategies.size}: запуск ByeDPI…",
-                    sortDpiResults(results, StrategySortMode.BY_PING)
+                    sortDpiResults(results, StrategySortMode.BY_COVERAGE)
                 )
 
                 val argv = DpiCatalog.buildByeDpiArgv(
@@ -142,7 +197,7 @@ object DpiStrategyTester {
                     idx + 1,
                     strategies.size,
                     "DPI ${idx + 1}/${strategies.size}: ${okList.size}/${sites.size} (${if (avgPing < 9000) "${avgPing} мс" else "—"})",
-                    sortDpiResults(results, StrategySortMode.BY_PING)
+                    sortDpiResults(results, StrategySortMode.BY_COVERAGE)
                 )
             }
         } finally {
@@ -150,7 +205,7 @@ object DpiStrategyTester {
             DpiNativeClient.killOrphanProcess(context, ":native_test")
         }
 
-        val sorted = sortDpiResults(results, StrategySortMode.BY_PING)
+        val sorted = sortDpiResults(results, StrategySortMode.BY_COVERAGE)
         val elapsedMs = ((System.nanoTime() - tAll) / 1_000_000L).toInt()
         DiagLogger.i(
             "DPI_SCAN",
@@ -212,10 +267,12 @@ object DpiStrategyTester {
     }
 
     fun sortDpiResults(list: List<DpiStrategyResult>, mode: StrategySortMode): List<DpiStrategyResult> {
+        val maxPassed = list.maxOfOrNull { it.passedCount } ?: 0
+        val minReliablePassed = if (maxPassed >= 4) (maxPassed + 1) / 2 else 1
         return when (mode) {
             StrategySortMode.BY_PING -> list.sortedWith(
                 compareBy<DpiStrategyResult>(
-                    { if (it.passedCount > 0) 0 else 1 },
+                    { if (it.passedCount >= minReliablePassed) 0 else if (it.passedCount > 0) 1 else 2 },
                     { it.avgPingMs },
                     { -it.passedCount },
                     { it.index }
@@ -224,6 +281,7 @@ object DpiStrategyTester {
             StrategySortMode.BY_COVERAGE -> list.sortedWith(
                 compareBy<DpiStrategyResult>(
                     { -it.passedCount },
+                    { if (it.hasTelegramAccess() && it.hasYoutubeAccess()) 0 else if (it.hasTelegramAccess() || it.hasYoutubeAccess()) 1 else 2 },
                     { it.avgPingMs },
                     { it.index }
                 )

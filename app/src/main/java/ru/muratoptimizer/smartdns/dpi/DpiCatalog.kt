@@ -27,6 +27,19 @@ data class DpiStrategyResult(
     val siteResults: List<DpiSiteResult>,
     val evaluatedAtMs: Long = System.currentTimeMillis()
 ) {
+    fun hasTelegramAccess(): Boolean {
+        return siteResults.any {
+            it.ok && (it.host.contains("telegram.org") || it.host.contains("t.me") || it.host.contains("telegram.me"))
+        }
+    }
+
+    fun hasYoutubeAccess(): Boolean {
+        return siteResults.any {
+            it.ok && (it.host.contains("youtube.com") || it.host.contains("youtu.be") ||
+                it.host.contains("googlevideo.com") || it.host.contains("ytimg.com"))
+        }
+    }
+
     fun shortSpinnerLabel(): String {
         val pct = if (totalCount > 0) (passedCount * 100 / totalCount) else 0
         val icon = when {
@@ -35,8 +48,12 @@ data class DpiStrategyResult(
             else -> "●"
         }
         val pingStr = if (passedCount > 0 && avgPingMs < 9000) "${avgPingMs} мс" else "—"
-        val cmdShort = if (command.length > 36) command.take(35) + "…" else command
-        return "$icon $passedCount/$totalCount · $pingStr · $cmdShort"
+        val badges = buildString {
+            if (hasTelegramAccess()) append(" TG✓")
+            if (hasYoutubeAccess()) append(" YT✓")
+        }
+        val cmdShort = if (command.length > 32) command.take(31) + "…" else command
+        return "$icon $passedCount/$totalCount$badges · $pingStr · $cmdShort"
     }
 }
 
@@ -131,6 +148,7 @@ object DpiCatalog {
                 "soundcloud.com",
                 "telegram.org",
                 "web.telegram.org",
+                "api.telegram.org",
                 "cloudflare.com",
                 "cloudflare-ech.com",
                 "rutracker.org",
@@ -159,6 +177,14 @@ object DpiCatalog {
         for (d in pack.extraDomains) {
             if (set.size >= maxSites) break
             set.add(d)
+        }
+        // Гарантируем проверку Telegram и YouTube в любом наборе стратегий
+        if (set.none { it.contains("telegram.org") || it.contains("t.me") }) {
+            set.add("telegram.org")
+            set.add("web.telegram.org")
+        }
+        if (set.none { it.contains("youtube.com") || it.contains("youtu.be") }) {
+            set.add("youtube.com")
         }
         return set.toList()
     }

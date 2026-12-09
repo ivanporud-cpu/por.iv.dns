@@ -20,7 +20,26 @@ data class RankedHost(
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
+data class ProviderProfile(
+    val id: String,
+    val name: String,
+    val dnsEnabled: Boolean = true,
+    val dpiEnabled: Boolean = true,
+    val activeStrategyId: String = "",
+    val activeStrategyName: String = "",
+    val activeStrategyTransport: String = "",
+    val activeStrategyEndpoint: String = "",
+    val activeStrategyHost: String = "",
+    val activeStrategyBootstrap: List<String> = emptyList(),
+    val activeStrategyPingMs: Int = 0,
+    val dpiCommand: String = DpiCatalog.DEFAULT_DPI_COMMAND,
+    val dpiSni: String = DpiCatalog.DEFAULT_DPI_SNI,
+    val dpiSitePackId: String = "all_dpi",
+    val dpiActivePingMs: Int = 0
+)
+
 data class SettingsSnapshot(
+    val activeProfileId: String = AppSettings.DEFAULT_PROFILE_HOME,
     val dnsEnabled: Boolean = true,
     val dpiEnabled: Boolean = true,
     val mode: String = AppSettings.MODE_SMART_LIST,
@@ -245,6 +264,13 @@ object AppSettings {
     private const val KEY_SCAN_CACHE_WEB = "scan_cache_web_v2"
     private const val KEY_SCAN_CACHE_DPI = "scan_cache_dpi_v2"
 
+    const val DEFAULT_PROFILE_HOME = "home"
+    const val DEFAULT_PROFILE_WORK = "work"
+    const val DEFAULT_PROFILE_MOBILE = "mobile"
+
+    private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id_v1"
+    private const val KEY_PROFILES_JSON = "provider_profiles_v1"
+
     val ANDROID_TELEMETRY_DIRECT = listOf(
         "play.googleapis.com",
         "firebaselogging.googleapis.com",
@@ -362,7 +388,12 @@ object AppSettings {
             .filter { it.isNotEmpty() && it != context.packageName }
             .toSet()
 
+        val activeProfId = (p.getString(KEY_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_HOME) ?: DEFAULT_PROFILE_HOME)
+            .trim()
+            .ifEmpty { DEFAULT_PROFILE_HOME }
+
         return SettingsSnapshot(
+            activeProfileId = activeProfId,
             dnsEnabled = p.getBoolean(KEY_DNS_ENABLED, true),
             dpiEnabled = p.getBoolean(KEY_DPI_ENABLED, true),
             mode = p.getString(KEY_MODE, MODE_SMART_LIST) ?: MODE_SMART_LIST,
@@ -400,6 +431,7 @@ object AppSettings {
     fun save(context: Context, s: SettingsSnapshot) {
         val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         p.edit()
+            .putString(KEY_ACTIVE_PROFILE_ID, s.activeProfileId.trim().ifEmpty { DEFAULT_PROFILE_HOME })
             .putBoolean(KEY_DNS_ENABLED, s.dnsEnabled)
             .putBoolean(KEY_DPI_ENABLED, s.dpiEnabled)
             .putString(KEY_MODE, s.mode)
@@ -432,6 +464,211 @@ object AppSettings {
             .putBoolean(KEY_USE_APP_WHITELIST, s.useAppWhitelist)
             .putStringSet(KEY_WHITELISTED_APPS, s.whitelistedApps.filter { it != context.packageName }.toSet())
             .apply()
+        syncSettingsToActiveProfile(context, s)
+    }
+
+    fun getActiveProfileId(context: Context): String {
+        return (context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_HOME) ?: DEFAULT_PROFILE_HOME)
+            .trim()
+            .ifEmpty { DEFAULT_PROFILE_HOME }
+    }
+
+    fun loadProfiles(context: Context): List<ProviderProfile> {
+        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = p.getString(KEY_PROFILES_JSON, "") ?: ""
+        val parsed = mutableListOf<ProviderProfile>()
+        if (raw.isNotBlank()) {
+            try {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id", "").trim()
+                    val name = o.optString("name", "").trim()
+                    if (id.isEmpty() || name.isEmpty()) continue
+                    val bsRaw = o.optString("bootstrap", "")
+                    val bs = if (bsRaw.isBlank()) emptyList() else bsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                    parsed.add(
+                        ProviderProfile(
+                            id = id,
+                            name = name,
+                            dnsEnabled = o.optBoolean("dnsEnabled", true),
+                            dpiEnabled = o.optBoolean("dpiEnabled", true),
+                            activeStrategyId = o.optString("stratId", ""),
+                            activeStrategyName = o.optString("stratName", ""),
+                            activeStrategyTransport = o.optString("stratTransport", ""),
+                            activeStrategyEndpoint = o.optString("stratEndpoint", ""),
+                            activeStrategyHost = o.optString("stratHost", ""),
+                            activeStrategyBootstrap = bs,
+                            activeStrategyPingMs = o.optInt("stratPing", 0),
+                            dpiCommand = o.optString("dpiCmd", DpiCatalog.DEFAULT_DPI_COMMAND).ifBlank { DpiCatalog.DEFAULT_DPI_COMMAND },
+                            dpiSni = o.optString("dpiSni", DpiCatalog.DEFAULT_DPI_SNI).ifBlank { DpiCatalog.DEFAULT_DPI_SNI },
+                            dpiSitePackId = o.optString("dpiPack", "all_dpi").ifBlank { "all_dpi" },
+                            dpiActivePingMs = o.optInt("dpiPing", 0)
+                        )
+                    )
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (parsed.isNotEmpty()) return parsed
+
+        // Первый запуск с профилями: переносим текущие настройки в «Дом»
+        val cur = load(context)
+        val defaults = listOf(
+            ProviderProfile(
+                id = DEFAULT_PROFILE_HOME,
+                name = "🏠 Дом",
+                dnsEnabled = cur.dnsEnabled,
+                dpiEnabled = cur.dpiEnabled,
+                activeStrategyId = cur.activeStrategyId,
+                activeStrategyName = cur.activeStrategyName,
+                activeStrategyTransport = cur.activeStrategyTransport,
+                activeStrategyEndpoint = cur.activeStrategyEndpoint,
+                activeStrategyHost = cur.activeStrategyHost,
+                activeStrategyBootstrap = cur.activeStrategyBootstrap,
+                activeStrategyPingMs = cur.activeStrategyPingMs,
+                dpiCommand = cur.dpiCommand,
+                dpiSni = cur.dpiSni,
+                dpiSitePackId = cur.dpiSitePackId,
+                dpiActivePingMs = cur.dpiActivePingMs
+            ),
+            ProviderProfile(
+                id = DEFAULT_PROFILE_WORK,
+                name = "🏢 Работа"
+            ),
+            ProviderProfile(
+                id = DEFAULT_PROFILE_MOBILE,
+                name = "📱 Мобильная сеть"
+            )
+        )
+        saveProfiles(context, defaults)
+        return defaults
+    }
+
+    fun saveProfiles(context: Context, profiles: List<ProviderProfile>) {
+        val arr = JSONArray()
+        for (pr in profiles) {
+            val o = JSONObject()
+            o.put("id", pr.id)
+            o.put("name", pr.name)
+            o.put("dnsEnabled", pr.dnsEnabled)
+            o.put("dpiEnabled", pr.dpiEnabled)
+            o.put("stratId", pr.activeStrategyId)
+            o.put("stratName", pr.activeStrategyName)
+            o.put("stratTransport", pr.activeStrategyTransport)
+            o.put("stratEndpoint", pr.activeStrategyEndpoint)
+            o.put("stratHost", pr.activeStrategyHost)
+            o.put("bootstrap", pr.activeStrategyBootstrap.joinToString(","))
+            o.put("stratPing", pr.activeStrategyPingMs)
+            o.put("dpiCmd", pr.dpiCommand)
+            o.put("dpiSni", pr.dpiSni)
+            o.put("dpiPack", pr.dpiSitePackId)
+            o.put("dpiPing", pr.dpiActivePingMs)
+            arr.put(o)
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PROFILES_JSON, arr.toString())
+            .apply()
+    }
+
+    private fun syncSettingsToActiveProfile(context: Context, s: SettingsSnapshot) {
+        val profiles = loadProfiles(context).toMutableList()
+        val idx = profiles.indexOfFirst { it.id == s.activeProfileId }
+        if (idx >= 0) {
+            val cur = profiles[idx]
+            profiles[idx] = cur.copy(
+                dnsEnabled = s.dnsEnabled,
+                dpiEnabled = s.dpiEnabled,
+                activeStrategyId = s.activeStrategyId,
+                activeStrategyName = s.activeStrategyName,
+                activeStrategyTransport = s.activeStrategyTransport,
+                activeStrategyEndpoint = s.activeStrategyEndpoint,
+                activeStrategyHost = s.activeStrategyHost,
+                activeStrategyBootstrap = s.activeStrategyBootstrap,
+                activeStrategyPingMs = s.activeStrategyPingMs,
+                dpiCommand = s.dpiCommand,
+                dpiSni = s.dpiSni,
+                dpiSitePackId = s.dpiSitePackId,
+                dpiActivePingMs = s.dpiActivePingMs
+            )
+            saveProfiles(context, profiles)
+        }
+    }
+
+    fun switchProfile(context: Context, targetProfileId: String): SettingsSnapshot {
+        val current = load(context)
+        syncSettingsToActiveProfile(context, current)
+
+        val profiles = loadProfiles(context)
+        val target = profiles.firstOrNull { it.id == targetProfileId } ?: profiles.first()
+        val next = current.copy(
+            activeProfileId = target.id,
+            dnsEnabled = target.dnsEnabled,
+            dpiEnabled = target.dpiEnabled,
+            activeStrategyId = target.activeStrategyId,
+            activeStrategyName = target.activeStrategyName,
+            activeStrategyTransport = target.activeStrategyTransport,
+            activeStrategyEndpoint = target.activeStrategyEndpoint,
+            activeStrategyHost = target.activeStrategyHost,
+            activeStrategyBootstrap = target.activeStrategyBootstrap,
+            activeStrategyPingMs = target.activeStrategyPingMs,
+            dpiCommand = target.dpiCommand,
+            dpiSni = target.dpiSni,
+            dpiSitePackId = target.dpiSitePackId,
+            dpiActivePingMs = target.dpiActivePingMs
+        )
+        save(context, next)
+        return next
+    }
+
+    fun addProfile(context: Context, name: String): ProviderProfile {
+        val cleanName = name.trim().ifEmpty { "Провайдер" }
+        val profiles = loadProfiles(context).toMutableList()
+        val id = "prof_${System.currentTimeMillis()}"
+        val created = ProviderProfile(id = id, name = cleanName)
+        profiles.add(created)
+        saveProfiles(context, profiles)
+        return created
+    }
+
+    fun renameProfile(context: Context, profileId: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return
+        val profiles = loadProfiles(context).toMutableList()
+        val idx = profiles.indexOfFirst { it.id == profileId }
+        if (idx >= 0) {
+            profiles[idx] = profiles[idx].copy(name = clean)
+            saveProfiles(context, profiles)
+        }
+    }
+
+    fun deleteProfile(context: Context, profileId: String): SettingsSnapshot {
+        val profiles = loadProfiles(context).toMutableList()
+        if (profiles.size <= 1) return load(context)
+        profiles.removeAll { it.id == profileId }
+        saveProfiles(context, profiles)
+
+        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        p.edit()
+            .remove(profileKey(KEY_RANKED_ROUTES, profileId))
+            .remove(profileKey(KEY_SCAN_CACHE_AI, profileId))
+            .remove(profileKey(KEY_SCAN_CACHE_WEB, profileId))
+            .remove(profileKey(KEY_SCAN_CACHE_DPI, profileId))
+            .apply()
+
+        val cur = load(context)
+        return if (cur.activeProfileId == profileId) {
+            switchProfile(context, profiles.first().id)
+        } else {
+            cur
+        }
+    }
+
+    private fun profileKey(baseKey: String, profileId: String): String {
+        val pid = profileId.trim().ifEmpty { DEFAULT_PROFILE_HOME }
+        return "${baseKey}_$pid"
     }
 
     fun getLastUpdateCheckMs(context: Context): Long {
@@ -464,15 +701,20 @@ object AppSettings {
             obj.put("ips", ipArr)
             arr.put(obj)
         }
+        val pid = getActiveProfileId(context)
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_RANKED_ROUTES, arr.toString())
+            .putString(profileKey(KEY_RANKED_ROUTES, pid), arr.toString())
             .apply()
     }
 
     fun loadRankedRoutes(context: Context): Map<String, RankedHost> {
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_RANKED_ROUTES, "") ?: ""
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val pid = getActiveProfileId(context)
+        var raw = prefs.getString(profileKey(KEY_RANKED_ROUTES, pid), "") ?: ""
+        if (raw.isBlank() && pid == DEFAULT_PROFILE_HOME) {
+            raw = prefs.getString(KEY_RANKED_ROUTES, "") ?: ""
+        }
         if (raw.isBlank()) return emptyMap()
         val result = LinkedHashMap<String, RankedHost>()
         try {
@@ -506,14 +748,17 @@ object AppSettings {
     }
 
     fun clearRankedRoutes(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val pid = getActiveProfileId(context)
+        val ed = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .remove(KEY_RANKED_ROUTES)
-            .apply()
+            .remove(profileKey(KEY_RANKED_ROUTES, pid))
+        if (pid == DEFAULT_PROFILE_HOME) ed.remove(KEY_RANKED_ROUTES)
+        ed.apply()
     }
 
     fun saveScanResults(context: Context, scope: StrategyScope, results: List<StrategyEvalResult>) {
-        val key = if (scope == StrategyScope.AI) KEY_SCAN_CACHE_AI else KEY_SCAN_CACHE_WEB
+        val baseKey = if (scope == StrategyScope.AI) KEY_SCAN_CACHE_AI else KEY_SCAN_CACHE_WEB
+        val key = profileKey(baseKey, getActiveProfileId(context))
         val arr = JSONArray()
         for (ev in results.take(80)) {
             val o = JSONObject()
@@ -577,8 +822,13 @@ object AppSettings {
     }
 
     fun loadScanResults(context: Context, scope: StrategyScope): List<StrategyEvalResult> {
-        val key = if (scope == StrategyScope.AI) KEY_SCAN_CACHE_AI else KEY_SCAN_CACHE_WEB
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(key, "") ?: ""
+        val baseKey = if (scope == StrategyScope.AI) KEY_SCAN_CACHE_AI else KEY_SCAN_CACHE_WEB
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val pid = getActiveProfileId(context)
+        var raw = prefs.getString(profileKey(baseKey, pid), "") ?: ""
+        if (raw.isBlank() && pid == DEFAULT_PROFILE_HOME) {
+            raw = prefs.getString(baseKey, "") ?: ""
+        }
         if (raw.isBlank()) return emptyList()
         val out = mutableListOf<StrategyEvalResult>()
         try {
@@ -689,15 +939,20 @@ object AppSettings {
             o.put("sites", sArr)
             arr.put(o)
         }
+        val pid = getActiveProfileId(context)
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_SCAN_CACHE_DPI, arr.toString())
+            .putString(profileKey(KEY_SCAN_CACHE_DPI, pid), arr.toString())
             .apply()
     }
 
     fun loadDpiScanResults(context: Context): List<DpiStrategyResult> {
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_SCAN_CACHE_DPI, "") ?: ""
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val pid = getActiveProfileId(context)
+        var raw = prefs.getString(profileKey(KEY_SCAN_CACHE_DPI, pid), "") ?: ""
+        if (raw.isBlank() && pid == DEFAULT_PROFILE_HOME) {
+            raw = prefs.getString(KEY_SCAN_CACHE_DPI, "") ?: ""
+        }
         if (raw.isBlank()) return emptyList()
         val out = mutableListOf<DpiStrategyResult>()
         try {

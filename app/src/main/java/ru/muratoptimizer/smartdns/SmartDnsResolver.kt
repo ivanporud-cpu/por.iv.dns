@@ -230,6 +230,12 @@ class SmartDnsResolver(
         val useSmart = settings.shouldRouteViaSmartDns(host)
 
         if (!useSmart) {
+            if (settings.blockIpv6OnSmartDns && settings.dpiEnabled &&
+                (q.qType == DnsCodec.TYPE_AAAA || q.qType == DnsCodec.TYPE_HTTPS || q.qType == DnsCodec.TYPE_SVCB) &&
+                !host.endsWith(".ru") && !host.endsWith(".su") && !host.endsWith(".by") && !host.endsWith(".local")
+            ) {
+                return DnsCodec.buildEmptyNoErrorResponse(queryWire)
+            }
             val routeLabel = if (settings.isGeminiExcludedInAllMode(host)) "DIRECT-NO-GEM" else "DIRECT"
             val cacheKey = "dir:$host:${q.qType}"
             val cached = getFreshCache(cacheKey)
