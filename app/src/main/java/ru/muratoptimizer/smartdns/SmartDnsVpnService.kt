@@ -24,6 +24,7 @@ import ru.muratoptimizer.smartdns.dpi.DpiProtocol
 import ru.muratoptimizer.smartdns.telegram.TelegramLocalSocksRelay
 import ru.muratoptimizer.smartdns.telegram.TelegramProxyCatalog
 import ru.muratoptimizer.smartdns.telegram.TelegramProxyMode
+import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.ExecutorService
@@ -304,11 +305,13 @@ class SmartDnsVpnService : VpnService() {
             }
         }
 
+        val tgIpsetPath = if (activeTgRelayPort > 0) ensureTelegramBypassIpsetFile() else null
         val argv = DpiCatalog.buildByeDpiArgv(
             command = cfg.dpiCommand,
             host = DpiProtocol.VPN_PROXY_HOST,
             port = DpiProtocol.VPN_PROXY_PORT,
-            sni = cfg.dpiSni
+            sni = cfg.dpiSni,
+            skipDesyncIpsetPath = tgIpsetPath
         )
         DiagLogger.i("VPN", "Запуск одновременного режима [${cfg.activeEngineSummary()}]: cmd=${cfg.dpiCommand}, dnsPort=${DpiProtocol.LOCAL_SMARTDNS_PORT}, tgRelayPort=$activeTgRelayPort")
         DiagLogger.logNetworkSnapshot(this, "VPN_DPI_DNS_START")
@@ -489,6 +492,20 @@ class SmartDnsVpnService : VpnService() {
             SmartDnsTileService.requestTileRefresh(this)
             try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
             stopSelf()
+        }
+    }
+
+    private fun ensureTelegramBypassIpsetFile(): String? {
+        return try {
+            val f = File(filesDir, "tg_bypass_ipset.txt")
+            val content = DpiCatalog.TELEGRAM_BYPASS_CIDRS.joinToString("\n") + "\n"
+            if (!f.exists() || f.readText() != content) {
+                f.writeText(content)
+            }
+            f.absolutePath
+        } catch (e: Exception) {
+            DiagLogger.w("VPN", "Не удалось записать tg_bypass_ipset.txt: ${e.message}")
+            null
         }
     }
 

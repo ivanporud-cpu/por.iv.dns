@@ -458,9 +458,9 @@ object DnsCatalog {
         ProbeTarget("claude.ai", "Claude AI", "Anthropic", browserPath = "/", requireSubstituted = true),
         ProbeTarget("perplexity.ai", "Perplexity AI", "AI Search", browserPath = "/", requireSubstituted = true),
         ProbeTarget("grok.com", "Grok (xAI)", "xAI", browserPath = "/", requireSubstituted = true),
-        ProbeTarget("copilot.github.com", "GitHub Copilot", "Dev AI", browserPath = null, requireSubstituted = false),
-        ProbeTarget("cursor.com", "Cursor AI", "Dev AI", browserPath = "/", requireSubstituted = false),
-        ProbeTarget("elevenlabs.io", "ElevenLabs", "Audio AI", browserPath = "/", requireSubstituted = false)
+        ProbeTarget("copilot.github.com", "GitHub Copilot", "Dev AI", browserPath = null, requireSubstituted = true),
+        ProbeTarget("cursor.com", "Cursor AI", "Dev AI", browserPath = "/", requireSubstituted = true),
+        ProbeTarget("elevenlabs.io", "ElevenLabs", "Audio AI", browserPath = "/", requireSubstituted = true)
     )
 
     val AI_CANARY_HOSTS: List<ProbeTarget> = listOf(AI_TARGETS[0], AI_TARGETS[1], AI_TARGETS[8])

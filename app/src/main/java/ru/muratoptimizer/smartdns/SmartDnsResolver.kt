@@ -681,6 +681,24 @@ class SmartDnsResolver(
 
         fun looksCloudflare(ip: String): Boolean = matchesCidrs(ip, CLOUDFLARE_V4_CIDRS)
 
+        private val GITHUB_V4_CIDRS: List<Pair<Long, Long>> = listOf(
+            "140.82.112.0" to 20
+        ).map { (ip, prefix) ->
+            val mask = if (prefix == 0) 0L else (-1L shl (32 - prefix)) and 0xFFFFFFFFL
+            (ipv4ToLong(ip) and mask) to mask
+        }
+
+        private val VERCEL_V4_CIDRS: List<Pair<Long, Long>> = listOf(
+            "76.76.21.0" to 24
+        ).map { (ip, prefix) ->
+            val mask = if (prefix == 0) 0L else (-1L shl (32 - prefix)) and 0xFFFFFFFFL
+            (ipv4ToLong(ip) and mask) to mask
+        }
+
+        fun looksGitHubDirect(ip: String): Boolean = matchesCidrs(ip, GITHUB_V4_CIDRS)
+
+        fun looksVercelDirect(ip: String): Boolean = matchesCidrs(ip, VERCEL_V4_CIDRS)
+
         fun isKnownDirectGeoBlockedIp(host: String, ip: String): Boolean {
             val h = host.lowercase().trimEnd('.')
             if (isGoogleAiRelayHost(h) && looksGoogle(ip)) return true
@@ -693,6 +711,15 @@ class SmartDnsResolver(
                 h == "perplexity.ai" || h.endsWith(".perplexity.ai")
             ) {
                 if (looksCloudflare(ip)) return true
+            }
+            if (h == "copilot.github.com" || h == "api.githubcopilot.com") {
+                if (looksGitHubDirect(ip)) return true
+            }
+            if (h == "cursor.com" || h.endsWith(".cursor.com") || h == "cursor.sh" || h.endsWith(".cursor.sh")) {
+                if (looksVercelDirect(ip) || looksCloudflare(ip)) return true
+            }
+            if (h == "elevenlabs.io" || h.endsWith(".elevenlabs.io")) {
+                if (looksCloudflare(ip) || looksGoogle(ip)) return true
             }
             return false
         }

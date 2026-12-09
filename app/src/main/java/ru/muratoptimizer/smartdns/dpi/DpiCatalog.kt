@@ -191,11 +191,24 @@ object DpiCatalog {
         return set.toList()
     }
 
+    val TELEGRAM_BYPASS_CIDRS: List<String> = listOf(
+        "149.154.160.0/20",
+        "91.108.4.0/22",
+        "91.108.8.0/22",
+        "91.108.12.0/22",
+        "91.108.16.0/22",
+        "91.108.20.0/22",
+        "91.108.56.0/22",
+        "95.161.64.0/20",
+        "185.76.151.0/24"
+    )
+
     fun buildByeDpiArgv(
         command: String,
         host: String,
         port: Int,
-        sni: String = DEFAULT_DPI_SNI
+        sni: String = DEFAULT_DPI_SNI,
+        skipDesyncIpsetPath: String? = null
     ): Array<String> {
         val cleanSni = sni.trim().ifEmpty { DEFAULT_DPI_SNI }
         val expanded = command.trim().replace("{sni}", cleanSni)
@@ -219,6 +232,13 @@ object DpiCatalog {
         if (!hasPort) {
             out.add("--port")
             out.add(port.toString())
+        }
+        val ipsetPath = skipDesyncIpsetPath?.trim().orEmpty()
+        if (ipsetPath.isNotEmpty()) {
+            // Группа 0: подсети Telegram идут без desync (фейки -f и OOB -o не портят MTProto-поток на 127.0.0.1:1083)
+            out.add("--ipset")
+            out.add(ipsetPath)
+            out.add("--auto=none")
         }
         out.addAll(tokens)
         return out.toTypedArray()

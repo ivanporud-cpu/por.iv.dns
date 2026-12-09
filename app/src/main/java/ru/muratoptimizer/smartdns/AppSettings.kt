@@ -346,7 +346,9 @@ object AppSettings {
         "s-aiplatform.googleapis.com",
         "daily-cloudcode-pa.googleapis.com",
         "cloudcode-pa.googleapis.com",
-        "aicode.googleapis.com"
+        "aicode.googleapis.com",
+        "appsgenaiserver-pa.googleapis.com",
+        "taskassist-pa.googleapis.com"
     )
 
     val PACK_OPENAI = listOf(
