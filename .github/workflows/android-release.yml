@@ -1,0 +1,57 @@
+name: Build & Release SmartDNS APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build Release APK (auto-increment version)
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Read auto-incremented version from Gradle
+        id: ver
+        run: |
+          if [ -f app/build/version_info.env ]; then
+            cat app/build/version_info.env >> "$GITHUB_OUTPUT"
+          else
+            NEW_CODE=$((31 + GITHUB_RUN_NUMBER))
+            NEW_NAME="2.3.$((4 + GITHUB_RUN_NUMBER))"
+            echo "VERSION_CODE=${NEW_CODE}" >> "$GITHUB_OUTPUT"
+            echo "VERSION_NAME=${NEW_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare named Release APK
+        run: |
+          APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          mkdir -p release_out
+          cp "$APK_SRC" "release_out/SmartDNS-ByeDPI-v${{ steps.ver.outputs.VERSION_NAME }}.apk"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.VERSION_NAME }}
+          name: SmartDNS + ByeDPI v${{ steps.ver.outputs.VERSION_NAME }}
+          body: |
+            Автоматическая сборка релиза v${{ steps.ver.outputs.VERSION_NAME }} (versionCode ${{ steps.ver.outputs.VERSION_CODE }}).
+            Приложение на Android / Android TV автоматически скачает и предложит установить это обновление.
+          files: release_out/*.apk

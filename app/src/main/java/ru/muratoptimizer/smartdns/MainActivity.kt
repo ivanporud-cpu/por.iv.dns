@@ -267,6 +267,7 @@ class MainActivity : AppCompatActivity() {
     private var sessionBaseRx: Long = -1L
     private var sessionBaseTx: Long = -1L
     private var wasVpnRunningForTraffic: Boolean = false
+    private var wasVpnRunningForUpdate: Boolean = false
 
     // --- Updates ---
     private var pendingInstallApk: File? = null
@@ -314,7 +315,7 @@ class MainActivity : AppCompatActivity() {
                     probeSingleTileAsync(key, isManualTap = false)
                 }
             }
-            speedHandler.postDelayed(this, 5000L)
+            speedHandler.postDelayed(this, 6000L)
         }
     }
 
@@ -1315,10 +1316,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val autoUpdTag = if (settings.autoInstallUpdates) "автообновление ВКЛ" else "вручную"
         tvUpdateSub.text = if (settings.githubRepo.isBlank()) {
             "v${BuildConfig.VERSION_NAME} · укажите GitHub owner/repo"
         } else {
-            "v${BuildConfig.VERSION_NAME} · ${settings.githubRepo}"
+            "v${BuildConfig.VERSION_NAME} · ${settings.githubRepo} ($autoUpdTag)"
         }
     }
 
@@ -1990,6 +1992,12 @@ class MainActivity : AppCompatActivity() {
                 sessionBaseRx = TrafficStats.getTotalRxBytes()
                 sessionBaseTx = TrafficStats.getTotalTxBytes()
             }
+            if (!wasVpnRunningForUpdate) {
+                wasVpnRunningForUpdate = true
+                speedHandler.postDelayed({
+                    if (!isFinishing && !isDestroyed) maybeAutoCheckGithubUpdate()
+                }, 3000L)
+            }
             if (pendingAutoMinimize) {
                 pendingAutoMinimize = false
                 btnPower.postDelayed({
@@ -2004,6 +2012,7 @@ class MainActivity : AppCompatActivity() {
             tvHeaderStatus.setTextColor(Color.parseColor("#34D399"))
         } else {
             wasVpnRunningForTraffic = false
+            wasVpnRunningForUpdate = false
             btnPower.setBackgroundResource(R.drawable.bg_power_off)
             tvPowerTitle.text = "SMARTDNS"
             tvHeaderStatus.text = "Выключен · $engines"
@@ -2675,25 +2684,47 @@ class MainActivity : AppCompatActivity() {
     // ==================== ОБНОВЛЕНИЯ ЧЕРЕЗ GITHUB ====================
     private fun maybeAutoCheckGithubUpdate() {
         val repo = settings.githubRepo
-        if (repo.isBlank()) return
+        if (repo.isBlank() || updateBusy) return
         val now = System.currentTimeMillis()
         val last = AppSettings.getLastUpdateCheckMs(this)
-        if (now - last < 6L * 60L * 60L * 1000L) return
+        // Проверяем не чаще раза в 10 минут, чтобы сразу подхватывать свежие релизы после push
+        if (now - last < 10L * 60L * 1000L) return
         AppSettings.setLastUpdateCheckMs(this, now)
         checkGithubUpdates(silent = true)
     }
 
     private fun showUpdateMenuDialog() {
         val repoLabel = settings.githubRepo.ifBlank { "не задан" }
+        val autoLabel = if (settings.autoInstallUpdates) "✓ Автоскачивание: ВКЛ" else "Автоскачивание: ВЫКЛ"
+        val items = arrayOf(
+            "🔄 Проверить и обновить сейчас",
+            autoLabel,
+            "⚙ Указать GitHub-репозиторий ($repoLabel)"
+        )
         AlertDialog.Builder(this, R.style.TvDarkDialog)
-            .setTitle("Обновления через GitHub")
-            .setMessage("Текущая версия: v${BuildConfig.VERSION_NAME}\nРепозиторий: $repoLabel")
-            .setPositiveButton("Проверить сейчас") { _, _ ->
-                if (settings.githubRepo.isBlank()) showEditGithubRepoDialog(checkAfterSave = true)
-                else checkGithubUpdates(silent = false)
+            .setTitle("Обновления через GitHub · v${BuildConfig.VERSION_NAME}")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        if (settings.githubRepo.isBlank()) showEditGithubRepoDialog(checkAfterSave = true)
+                        else checkGithubUpdates(silent = false)
+                    }
+                    1 -> {
+                        val nextAuto = !settings.autoInstallUpdates
+                        updateSettings(settings.copy(autoInstallUpdates = nextAuto), reloadVpn = false)
+                        Toast.makeText(
+                            this,
+                            if (nextAuto) "✓ Автоскачивание обновлений включено" else "Автоскачивание обновлений выключено",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        if (nextAuto && settings.githubRepo.isNotBlank()) {
+                            checkGithubUpdates(silent = true)
+                        }
+                    }
+                    2 -> showEditGithubRepoDialog(checkAfterSave = false)
+                }
             }
-            .setNeutralButton("Указать репозиторий") { _, _ -> showEditGithubRepoDialog(checkAfterSave = false) }
-            .setNegativeButton("Отмена", null)
+            .setNegativeButton("Закрыть", null)
             .show()
     }
 
@@ -2749,8 +2780,14 @@ class MainActivity : AppCompatActivity() {
             if (res.hasUpdate && rel != null) {
                 tvUpdateState.text = "НОВАЯ ${rel.tagName}"
                 tvUpdateState.setTextColor(Color.parseColor("#34D399"))
-                showNotice("✓ Доступно обновление ${rel.tagName} (у вас v${BuildConfig.VERSION_NAME}).", "#34D399")
-                if (!isFinishing && !isDestroyed) showUpdateAvailableDialog(rel)
+                showNotice("✓ Найдено обновление ${rel.tagName} (у вас v${BuildConfig.VERSION_NAME}).", "#34D399")
+                if (!isFinishing && !isDestroyed) {
+                    if (settings.autoInstallUpdates && rel.apkUrl.isNotBlank()) {
+                        downloadAndInstallUpdate(rel)
+                    } else {
+                        showUpdateAvailableDialog(rel)
+                    }
+                }
             } else {
                 tvUpdateState.text = "АКТУАЛЬНО"
                 tvUpdateState.setTextColor(Color.parseColor("#34D399"))

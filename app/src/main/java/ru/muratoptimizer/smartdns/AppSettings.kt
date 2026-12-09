@@ -65,6 +65,7 @@ data class SettingsSnapshot(
     val packGeoWeb: Boolean = true,
     val customDomains: Set<String> = emptySet(),
     val githubRepo: String = "",
+    val autoInstallUpdates: Boolean = true,
     val excludeGeminiInAllMode: Boolean = true,
     val activeStrategyId: String = "",
     val activeStrategyName: String = "",
@@ -257,6 +258,7 @@ object AppSettings {
     private const val KEY_CUSTOM_DOMAINS = "custom_domains"
     private const val KEY_RANKED_ROUTES = "ranked_routes_json"
     private const val KEY_GITHUB_REPO = "github_repo"
+    private const val KEY_AUTO_INSTALL_UPDATES = "auto_install_updates_v1"
     private const val KEY_LAST_UPDATE_CHECK = "last_update_check_ms"
     private const val KEY_EXCLUDE_GEMINI_IN_ALL = "exclude_gemini_in_all"
 
@@ -434,6 +436,7 @@ object AppSettings {
             packGeoWeb = p.getBoolean(KEY_PACK_GEO_WEB, true),
             customDomains = cleanCustom,
             githubRepo = effectiveRepo,
+            autoInstallUpdates = p.getBoolean(KEY_AUTO_INSTALL_UPDATES, true),
             excludeGeminiInAllMode = p.getBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, true),
             activeStrategyId = (p.getString(KEY_ACTIVE_STRAT_ID, "") ?: "").trim(),
             activeStrategyName = (p.getString(KEY_ACTIVE_STRAT_NAME, "") ?: "").trim(),
@@ -474,6 +477,7 @@ object AppSettings {
             .putBoolean(KEY_PACK_GEO_WEB, s.packGeoWeb)
             .putStringSet(KEY_CUSTOM_DOMAINS, s.customDomains.toSet())
             .putString(KEY_GITHUB_REPO, GithubUpdater.normalizeRepo(s.githubRepo))
+            .putBoolean(KEY_AUTO_INSTALL_UPDATES, s.autoInstallUpdates)
             .putBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, s.excludeGeminiInAllMode)
             .putString(KEY_ACTIVE_STRAT_ID, s.activeStrategyId.trim())
             .putString(KEY_ACTIVE_STRAT_NAME, s.activeStrategyName.trim())

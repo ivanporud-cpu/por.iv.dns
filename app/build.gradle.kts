@@ -14,6 +14,39 @@ val signingStorePass = System.getenv("SIGNING_STORE_PASSWORD").takeIf { !it.isNu
 val signingKeyAlias = System.getenv("SIGNING_KEY_ALIAS").takeIf { !it.isNullOrBlank() } ?: "smartdns"
 val signingKeyPass = System.getenv("SIGNING_KEY_PASSWORD").takeIf { !it.isNullOrBlank() } ?: "smartdns2026"
 
+// --- Автоматический инкремент версии при каждой автосборке (CI и локально) ---
+val baseVersionCode = 31
+val baseMajor = 2
+val baseMinor = 3
+val basePatch = 4
+
+val isCiBuild = (System.getenv("CI") ?: "").equals("true", ignoreCase = true) ||
+    !System.getenv("GITHUB_RUN_NUMBER").isNullOrBlank()
+
+val buildOffset: Int = if (isCiBuild) {
+    (System.getenv("GITHUB_RUN_NUMBER") ?: "1").trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
+} else {
+    val counterFile = file("local_build_counter.txt")
+    val prev = if (counterFile.isFile) {
+        counterFile.readText().trim().toIntOrNull() ?: 0
+    } else {
+        0
+    }
+    val next = prev + 1
+    val requestedTasks = gradle.startParameter.taskNames.joinToString(" ").lowercase()
+    if (requestedTasks.contains("assemble") || requestedTasks.contains("bundle") || requestedTasks.contains("package")) {
+        try {
+            counterFile.writeText(next.toString())
+        } catch (_: Exception) {
+        }
+    }
+    next
+}
+
+val computedVersionCode = baseVersionCode + buildOffset
+val computedVersionName = "$baseMajor.$baseMinor.${basePatch + buildOffset}"
+println(">>> SmartDNS Auto-Version: v$computedVersionName (versionCode=$computedVersionCode, CI=$isCiBuild)")
+
 val abis = setOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
 
 android {
@@ -27,8 +60,8 @@ android {
         applicationId = "ru.muratoptimizer.smartdns"
         minSdk = 24
         targetSdk = 35
-        versionCode = 30
-        versionName = "2.3.3"
+        versionCode = computedVersionCode
+        versionName = computedVersionName
 
         buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"$envGithubRepo\"")
 
@@ -100,6 +133,19 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }
 
+tasks.register("exportVersionInfo") {
+    group = "versioning"
+    description = "Exports computed versionName and versionCode for CI/CD release workflows"
+    doLast {
+        val outFile = layout.buildDirectory.file("version_info.env").get().asFile
+        outFile.parentFile.mkdirs()
+        outFile.writeText(
+            "VERSION_NAME=$computedVersionName\nVERSION_CODE=$computedVersionCode\n"
+        )
+        println("Exported version info to ${outFile.absolutePath}")
+    }
+}
+
 fun resolveNdkBuildExecutable(): File {
     val isWin = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
     val binName = if (isWin) "ndk-build.cmd" else "ndk-build"
@@ -157,5 +203,5 @@ tasks.register("runNdkBuild") {
 }
 
 tasks.matching { it.name == "preBuild" }.configureEach {
-    dependsOn("runNdkBuild")
+    dependsOn("runNdkBuild", "exportVersionInfo")
 }
