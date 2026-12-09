@@ -204,11 +204,28 @@ class SmartDnsVpnService : VpnService() {
         if (defaultNetCallback == null) {
             try {
                 val cm = getSystemService(ConnectivityManager::class.java)
-                val cb = object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) {
-                        val caps = try { cm?.getNetworkCapabilities(network) } catch (_: Exception) { null }
-                        if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                            onDeviceWakeOrNetworkReturn("NETWORK_AVAILABLE")
+                val cb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+                        override fun onAvailable(network: Network) {
+                            val caps = try { cm?.getNetworkCapabilities(network) } catch (_: Exception) { null }
+                            if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                                handleBackgroundNetworkChange(caps, "NETWORK_AVAILABLE")
+                            }
+                        }
+
+                        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                                handleBackgroundNetworkChange(caps, "NETWORK_CAPS")
+                            }
+                        }
+                    }
+                } else {
+                    object : ConnectivityManager.NetworkCallback() {
+                        override fun onAvailable(network: Network) {
+                            val caps = try { cm?.getNetworkCapabilities(network) } catch (_: Exception) { null }
+                            if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                                handleBackgroundNetworkChange(caps, "NETWORK_AVAILABLE")
+                            }
                         }
                     }
                 }
@@ -232,6 +249,27 @@ class SmartDnsVpnService : VpnService() {
             }
         }
         defaultNetCallback = null
+    }
+
+    private fun handleBackgroundNetworkChange(caps: NetworkCapabilities, reason: String) {
+        if (!running.get()) return
+        try {
+            val id = WifiProfileMonitor.extractIdentity(this, caps)
+            val matched = when (id.kind) {
+                ActiveNetKind.WIFI -> if (id.wifiSsid.isNotBlank()) AppSettings.findProfileForWifi(this, id.wifiSsid) else null
+                ActiveNetKind.MOBILE -> AppSettings.findMobileProfile(this)
+                else -> null
+            }
+            val curId = currentSettings?.activeProfileId ?: AppSettings.getActiveProfileId(this)
+            if (matched != null && matched.id != curId) {
+                DiagLogger.i("WIFI", "Автопереключение профиля в фоне (${id.displayLabel()}) → ${matched.name}")
+                AppSettings.switchProfile(this, matched.id)
+                reloadConfig(this)
+                return
+            }
+        } catch (_: Exception) {
+        }
+        onDeviceWakeOrNetworkReturn(reason)
     }
 
     private fun onDeviceWakeOrNetworkReturn(reason: String) {

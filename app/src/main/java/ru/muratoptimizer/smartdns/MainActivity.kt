@@ -19,6 +19,7 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.KeyEvent
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.CheckBox
@@ -58,6 +59,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainActivity : AppCompatActivity() {
 
     private data class AppRow(val name: String, val pkg: String)
+    private data class ServiceTileViews(
+        val box: LinearLayout,
+        val mark: TextView,
+        val sub: TextView,
+        val targetTab: Int
+    )
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val speedHandler = Handler(Looper.getMainLooper())
@@ -66,9 +73,16 @@ class MainActivity : AppCompatActivity() {
     private var activeTabIndex: Int = 0 // 0=Home, 1=AI, 2=Web, 3=DPI, 4=Settings
 
     // --- Header & Tabs ---
+    private lateinit var swipeScrollView: SwipeTabScrollView
     private lateinit var tvHeaderStatus: TextView
     private lateinit var spinnerProviderProfile: Spinner
     private lateinit var btnManageProfiles: TextView
+    private lateinit var tvWifiStatusLine: TextView
+    private lateinit var cardAutoSetupBanner: LinearLayout
+    private lateinit var tvAutoSetupTitle: TextView
+    private lateinit var tvAutoSetupSub: TextView
+    private lateinit var btnAutoSetupCancel: TextView
+    private lateinit var pbAutoSetup: ProgressBar
     private lateinit var tabBtnHome: TextView
     private lateinit var tabBtnAi: TextView
     private lateinit var tabBtnWeb: TextView
@@ -102,16 +116,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnToggleDpi: TextView
     private lateinit var tvActiveDnsSummary: TextView
     private lateinit var tvActiveDpiSummary: TextView
-    private lateinit var tvTgYtAccessBadge: TextView
     private lateinit var tvWhitelistBadge: TextView
+    private lateinit var serviceTiles: Map<String, ServiceTileViews>
     private lateinit var btnModeAll: TextView
     private lateinit var btnModeList: TextView
     private lateinit var rowExcludeGemini: LinearLayout
     private lateinit var cbExcludeGemini: CheckBox
     private lateinit var tvExcludeGeminiSub: TextView
+    private lateinit var rowAiDomainsQuick: LinearLayout
+    private lateinit var tvAiDomainsQuickSub: TextView
     private lateinit var btnClearCache: TextView
-    private lateinit var btnHomeDownloadLog: TextView
-    private lateinit var btnHomeDownloadJournal: TextView
     private lateinit var tvHomeNotice: TextView
 
     // --- Tab 2: AI ---
@@ -168,7 +182,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnTgDiscoverBots: TextView
     private lateinit var btnTgManageBots: TextView
 
-    // --- Tab 5: Settings ---
+    // --- Tab 6: Settings ---
+    private lateinit var rowWifiProfileBind: LinearLayout
+    private lateinit var tvWifiBindSub: TextView
+    private lateinit var tvWifiBindState: TextView
+    private lateinit var rowRunFullAutoSetup: LinearLayout
+    private lateinit var tvAutoSetupRowSub: TextView
     private lateinit var rowWhitelistToggle: LinearLayout
     private lateinit var tvWhitelistState: TextView
     private lateinit var rowWhitelistApps: LinearLayout
@@ -255,6 +274,15 @@ class MainActivity : AppCompatActivity() {
     private var autoStartBatteryStepDone: Boolean = false
     private var autoStartOverlayStepDone: Boolean = false
 
+    // --- Full Auto-Setup & Wi-Fi Auto-Profile ---
+    private var fullAutoSetupRunning: Boolean = false
+    private val fullAutoSetupCancelFlag = AtomicBoolean(false)
+    private var wifiMonitor: WifiProfileMonitor? = null
+    private var currentNetworkIdentity: ActiveNetworkIdentity = ActiveNetworkIdentity(ActiveNetKind.NONE)
+    private val promptedUnknownSsids = HashSet<String>()
+    private var unknownWifiDialogShowing: Boolean = false
+    private var locationPermAskedThisSession: Boolean = false
+
     private val speedTickRunnable = object : Runnable {
         override fun run() {
             updateTrafficTelemetry()
@@ -275,6 +303,13 @@ class MainActivity : AppCompatActivity() {
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
+
+    private val wifiLocationPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        val id = WifiProfileMonitor.queryCurrentNetwork(this)
+        onActiveNetworkChanged(id, fromUserAction = true)
+    }
 
     private val autoStartVpnPermLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -342,23 +377,44 @@ class MainActivity : AppCompatActivity() {
         setupTvRemoteFocusAnimations()
         setupSpinners()
         setupClicks()
-        selectTab(0)
+        selectTab(0, animated = false)
         renderSettings()
         renderDnsScanTab(StrategyScope.AI, selectActive = true)
         renderDnsScanTab(StrategyScope.WEB, selectActive = true)
         renderDpiScanTab(selectActive = true)
         renderTelegramTab()
         renderRuntime(VpnStateBus.snapshot())
+        updateServiceStatusTiles()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+        if (!WifiProfileMonitor.hasLocationPermission(this) && !locationPermAskedThisSession) {
+            locationPermAskedThisSession = true
+            try {
+                wifiLocationPermLauncher.launch(
+                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                )
+            } catch (_: Exception) {
+            }
+        }
 
         btnPower.post { btnPower.requestFocus() }
 
-        handleAutoStartIntent(intent, allowFromSetting = true)
+        val firstLaunchNeedsSetup = !AppSettings.isInitialAutoSetupDone(this) &&
+            aiResults.isEmpty() && webResults.isEmpty() && dpiResults.none { it.totalCount > 0 }
+        if (firstLaunchNeedsSetup) {
+            DiagLogger.i("APP", "Первый запуск — автоматический подбор всех стратегий и автоподключение")
+            btnPower.postDelayed({
+                if (!isFinishing && !isDestroyed && !fullAutoSetupRunning) {
+                    startFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = true)
+                }
+            }, 600L)
+        } else {
+            handleAutoStartIntent(intent, allowFromSetting = true)
+        }
 
         maybeAutoCheckGithubUpdate()
     }
@@ -396,6 +452,12 @@ class MainActivity : AppCompatActivity() {
         VpnStateBus.addListener(stateListener)
         DiagLogger.addListener(diagListener)
         TelegramStateBus.addListener(tgStateListener)
+        if (wifiMonitor == null) {
+            wifiMonitor = WifiProfileMonitor(this)
+        }
+        wifiMonitor?.start { netId ->
+            runOnUiThread { onActiveNetworkChanged(netId, fromUserAction = false) }
+        }
         lastSampleRx = TrafficStats.getTotalRxBytes()
         lastSampleTx = TrafficStats.getTotalTxBytes()
         lastSampleTimeMs = System.currentTimeMillis()
@@ -406,16 +468,19 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         speedHandler.removeCallbacks(speedTickRunnable)
+        wifiMonitor?.stop()
         VpnStateBus.removeListener(stateListener)
         DiagLogger.removeListener(diagListener)
         TelegramStateBus.removeListener(tgStateListener)
     }
 
     override fun onDestroy() {
+        fullAutoSetupCancelFlag.set(true)
         aiCancelFlag.set(true)
         webCancelFlag.set(true)
         dpiCancelFlag.set(true)
         tgCancelFlag.set(true)
+        wifiMonitor?.stop()
         uiScope.cancel()
         super.onDestroy()
     }
@@ -426,9 +491,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindViews() {
+        swipeScrollView = findViewById(R.id.swipeScrollView)
         tvHeaderStatus = findViewById(R.id.tvHeaderStatus)
         spinnerProviderProfile = findViewById(R.id.spinnerProviderProfile)
         btnManageProfiles = findViewById(R.id.btnManageProfiles)
+        tvWifiStatusLine = findViewById(R.id.tvWifiStatusLine)
+        cardAutoSetupBanner = findViewById(R.id.cardAutoSetupBanner)
+        tvAutoSetupTitle = findViewById(R.id.tvAutoSetupTitle)
+        tvAutoSetupSub = findViewById(R.id.tvAutoSetupSub)
+        btnAutoSetupCancel = findViewById(R.id.btnAutoSetupCancel)
+        pbAutoSetup = findViewById(R.id.pbAutoSetup)
         tabBtnHome = findViewById(R.id.tabBtnHome)
         tabBtnAi = findViewById(R.id.tabBtnAi)
         tabBtnWeb = findViewById(R.id.tabBtnWeb)
@@ -462,16 +534,27 @@ class MainActivity : AppCompatActivity() {
         btnToggleDpi = findViewById(R.id.btnToggleDpi)
         tvActiveDnsSummary = findViewById(R.id.tvActiveDnsSummary)
         tvActiveDpiSummary = findViewById(R.id.tvActiveDpiSummary)
-        tvTgYtAccessBadge = findViewById(R.id.tvTgYtAccessBadge)
         tvWhitelistBadge = findViewById(R.id.tvWhitelistBadge)
+        serviceTiles = linkedMapOf(
+            "youtube" to ServiceTileViews(findViewById(R.id.tileYoutube), findViewById(R.id.tvTileYoutubeMark), findViewById(R.id.tvTileYoutubeSub), 3),
+            "telegram" to ServiceTileViews(findViewById(R.id.tileTelegram), findViewById(R.id.tvTileTelegramMark), findViewById(R.id.tvTileTelegramSub), 4),
+            "gemini" to ServiceTileViews(findViewById(R.id.tileGemini), findViewById(R.id.tvTileGeminiMark), findViewById(R.id.tvTileGeminiSub), 1),
+            "chatgpt" to ServiceTileViews(findViewById(R.id.tileChatgpt), findViewById(R.id.tvTileChatgptMark), findViewById(R.id.tvTileChatgptSub), 1),
+            "claude" to ServiceTileViews(findViewById(R.id.tileClaude), findViewById(R.id.tvTileClaudeMark), findViewById(R.id.tvTileClaudeSub), 1),
+            "grok" to ServiceTileViews(findViewById(R.id.tileGrok), findViewById(R.id.tvTileGrokMark), findViewById(R.id.tvTileGrokSub), 1),
+            "cursor" to ServiceTileViews(findViewById(R.id.tileCursor), findViewById(R.id.tvTileCursorMark), findViewById(R.id.tvTileCursorSub), 1),
+            "copilot" to ServiceTileViews(findViewById(R.id.tileCopilot), findViewById(R.id.tvTileCopilotMark), findViewById(R.id.tvTileCopilotSub), 1),
+            "elevenlabs" to ServiceTileViews(findViewById(R.id.tileElevenlabs), findViewById(R.id.tvTileElevenlabsMark), findViewById(R.id.tvTileElevenlabsSub), 1),
+            "perplexity" to ServiceTileViews(findViewById(R.id.tilePerplexity), findViewById(R.id.tvTilePerplexityMark), findViewById(R.id.tvTilePerplexitySub), 1)
+        )
         btnModeAll = findViewById(R.id.btnModeAll)
         btnModeList = findViewById(R.id.btnModeList)
         rowExcludeGemini = findViewById(R.id.rowExcludeGemini)
         cbExcludeGemini = findViewById(R.id.cbExcludeGemini)
         tvExcludeGeminiSub = findViewById(R.id.tvExcludeGeminiSub)
+        rowAiDomainsQuick = findViewById(R.id.rowAiDomainsQuick)
+        tvAiDomainsQuickSub = findViewById(R.id.tvAiDomainsQuickSub)
         btnClearCache = findViewById(R.id.btnClearCache)
-        btnHomeDownloadLog = findViewById(R.id.btnHomeDownloadLog)
-        btnHomeDownloadJournal = findViewById(R.id.btnHomeDownloadJournal)
         tvHomeNotice = findViewById(R.id.tvHomeNotice)
 
         // AI
@@ -529,6 +612,11 @@ class MainActivity : AppCompatActivity() {
         btnTgManageBots = findViewById(R.id.btnTgManageBots)
 
         // Settings
+        rowWifiProfileBind = findViewById(R.id.rowWifiProfileBind)
+        tvWifiBindSub = findViewById(R.id.tvWifiBindSub)
+        tvWifiBindState = findViewById(R.id.tvWifiBindState)
+        rowRunFullAutoSetup = findViewById(R.id.rowRunFullAutoSetup)
+        tvAutoSetupRowSub = findViewById(R.id.tvAutoSetupRowSub)
         rowWhitelistToggle = findViewById(R.id.rowWhitelistToggle)
         tvWhitelistState = findViewById(R.id.tvWhitelistState)
         rowWhitelistApps = findViewById(R.id.rowWhitelistApps)
@@ -562,18 +650,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupTvRemoteFocusAnimations() {
-        val focusables: List<View> = listOf(
-            tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnSettings,
-            btnPower, btnToggleDns, btnToggleDpi, tvWhitelistBadge,
-            btnModeAll, btnModeList, rowExcludeGemini,
-            btnClearCache, btnHomeDownloadLog, btnHomeDownloadJournal,
-            btnAiStartScan, btnAiDownloadLog, btnAiSortPing, btnAiSortCoverage,
-            btnWebStartScan, btnWebDownloadLog, btnWebSortPing, btnWebSortCoverage,
-            btnDpiEditSni, btnDpiStartScan, btnDpiDownloadLog, btnDpiSortPing, btnDpiSortCoverage, tvDpiActiveCmd,
-            rowWhitelistToggle, rowWhitelistApps, rowGeohide, rowBezmezhau, rowDnsAi, rowCustomDoh,
-            btnResetStrategy, rowCustomDomains, rowAutoBoot, rowIpv6Block, rowQuickTile, rowUpdates,
-            btnDownloadJournal, btnDownloadLog
-        )
+        val focusables: List<View> = buildList {
+            addAll(listOf(
+                tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnSettings,
+                btnManageProfiles, tvWifiStatusLine, btnAutoSetupCancel,
+                btnPower, btnToggleDns, btnToggleDpi, tvWhitelistBadge,
+                btnModeAll, btnModeList, rowExcludeGemini, rowAiDomainsQuick,
+                btnClearCache,
+                btnAiStartScan, btnAiDownloadLog, btnAiSortPing, btnAiSortCoverage,
+                btnWebStartScan, btnWebDownloadLog, btnWebSortPing, btnWebSortCoverage,
+                btnDpiEditSni, btnDpiStartScan, btnDpiDownloadLog, btnDpiSortPing, btnDpiSortCoverage, tvDpiActiveCmd,
+                rowWifiProfileBind, rowRunFullAutoSetup,
+                rowWhitelistToggle, rowWhitelistApps, rowGeohide, rowBezmezhau, rowDnsAi, rowCustomDoh,
+                btnResetStrategy, rowCustomDomains, rowAutoBoot, rowIpv6Block, rowQuickTile, rowUpdates,
+                btnDownloadJournal, btnDownloadLog
+            ))
+            addAll(serviceTiles.values.map { it.box })
+        }
         for (v in focusables) {
             v.setOnFocusChangeListener { view, hasFocus ->
                 val scale = if (hasFocus) 1.02f else 1.0f
@@ -658,7 +751,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderProfileSpinner() {
         profiles = AppSettings.loadProfiles(this)
-        val labels = profiles.map { it.name }
+        val labels = profiles.map { pr ->
+            if (pr.wifiSsids.isNotEmpty()) {
+                val firstSsid = pr.wifiSsids.first()
+                val more = if (pr.wifiSsids.size > 1) " +${pr.wifiSsids.size - 1}" else ""
+                "${pr.name} · $firstSsid$more"
+            } else {
+                pr.name
+            }
+        }
         val adapter = ArrayAdapter(this, R.layout.item_spinner_dark, labels).apply {
             setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
         }
@@ -667,10 +768,11 @@ class MainActivity : AppCompatActivity() {
         spinnerProviderProfile.adapter = adapter
         spinnerProviderProfile.setSelection(selIdx, false)
         spinnerProviderProfile.post { suppressProfileSpinner = false }
+        renderWifiStatusLine()
     }
 
-    private fun switchToProfile(profileId: String) {
-        if (aiScanRunning || webScanRunning || dpiScanRunning) {
+    private fun switchToProfile(profileId: String, silentToast: Boolean = false) {
+        if (aiScanRunning || webScanRunning || dpiScanRunning || fullAutoSetupRunning) {
             Toast.makeText(this, "Сначала остановите текущий подбор стратегий", Toast.LENGTH_SHORT).show()
             renderProfileSpinner()
             return
@@ -695,33 +797,40 @@ class MainActivity : AppCompatActivity() {
         renderDnsScanTab(StrategyScope.WEB, selectActive = true)
         renderDpiScanTab(selectActive = true)
         renderTelegramTab()
+        updateServiceStatusTiles()
         SmartDnsVpnService.reloadConfig(this)
 
         val profName = profiles.firstOrNull { it.id == settings.activeProfileId }?.name ?: profileId
-        DiagLogger.i("APP", "Переключена группа провайдера: $profName (dns=${settings.activeStrategyName.ifBlank { "auto" }}, dpi=${settings.dpiCommand})")
-        Toast.makeText(this, "Группа: $profName", Toast.LENGTH_SHORT).show()
+        DiagLogger.i("APP", "Переключён профиль: $profName (dns=${settings.activeStrategyName.ifBlank { "auto" }}, dpi=${settings.dpiCommand})")
+        if (!silentToast) {
+            Toast.makeText(this, "Профиль: $profName", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun showManageProfilesDialog() {
         val curProfile = profiles.firstOrNull { it.id == settings.activeProfileId } ?: profiles.firstOrNull()
         val curName = curProfile?.name ?: "Дом"
         val items = mutableListOf(
-            "➕ Добавить новую группу (провайдера)",
+            "➕ Создать новый профиль",
+            "📶 Привязать Wi-Fi к «$curName»",
+            "⚡ Автонастройка всех вкладок для «$curName»",
             "✎ Переименовать «$curName»"
         )
         if (profiles.size > 1) {
             items.add("🗑 Удалить «$curName»")
         }
-        AlertDialog.Builder(this)
-            .setTitle("Группы сетей / провайдеров")
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Управление профилями")
             .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
                     0 -> showAddOrRenameProfileDialog(editProfile = null)
-                    1 -> if (curProfile != null) showAddOrRenameProfileDialog(editProfile = curProfile)
-                    2 -> if (curProfile != null && profiles.size > 1) {
-                        AlertDialog.Builder(this)
-                            .setTitle("Удалить группу «${curProfile.name}»?")
-                            .setMessage("Сохранённые стратегии и пины этой группы будут удалены.")
+                    1 -> showWifiBindingDialog()
+                    2 -> startFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = false)
+                    3 -> if (curProfile != null) showAddOrRenameProfileDialog(editProfile = curProfile)
+                    4 -> if (curProfile != null && profiles.size > 1) {
+                        AlertDialog.Builder(this, R.style.TvDarkDialog)
+                            .setTitle("Удалить профиль «${curProfile.name}»?")
+                            .setMessage("Сохранённые стратегии, пины и привязки Wi-Fi этого профиля будут удалены.")
                             .setPositiveButton("Удалить") { _, _ ->
                                 settings = AppSettings.deleteProfile(this, curProfile.id)
                                 switchToProfile(settings.activeProfileId)
@@ -761,13 +870,48 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupClicks() {
+        swipeScrollView.onSwipeLeft = {
+            if (activeTabIndex < 5) selectTab(activeTabIndex + 1, animated = true)
+        }
+        swipeScrollView.onSwipeRight = {
+            if (activeTabIndex > 0) selectTab(activeTabIndex - 1, animated = true)
+        }
+
         btnManageProfiles.setOnClickListener { showManageProfilesDialog() }
-        tabBtnHome.setOnClickListener { selectTab(0) }
-        tabBtnAi.setOnClickListener { selectTab(1) }
-        tabBtnWeb.setOnClickListener { selectTab(2) }
-        tabBtnDpi.setOnClickListener { selectTab(3) }
-        tabBtnTelegram.setOnClickListener { selectTab(4) }
-        tabBtnSettings.setOnClickListener { selectTab(5) }
+        tvWifiStatusLine.setOnClickListener {
+            if (currentNetworkIdentity.kind == ActiveNetKind.WIFI && currentNetworkIdentity.wifiSsid.isBlank() &&
+                !WifiProfileMonitor.hasLocationPermission(this)
+            ) {
+                try {
+                    wifiLocationPermLauncher.launch(
+                        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                    )
+                } catch (_: Exception) {
+                    showWifiBindingDialog()
+                }
+            } else {
+                showWifiBindingDialog()
+            }
+        }
+        btnAutoSetupCancel.setOnClickListener {
+            fullAutoSetupCancelFlag.set(true)
+            aiCancelFlag.set(true)
+            webCancelFlag.set(true)
+            dpiCancelFlag.set(true)
+            tgCancelFlag.set(true)
+            tvAutoSetupSub.text = "Останавливаю автонастройку…"
+        }
+
+        tabBtnHome.setOnClickListener { selectTab(0, animated = true) }
+        tabBtnAi.setOnClickListener { selectTab(1, animated = true) }
+        tabBtnWeb.setOnClickListener { selectTab(2, animated = true) }
+        tabBtnDpi.setOnClickListener { selectTab(3, animated = true) }
+        tabBtnTelegram.setOnClickListener { selectTab(4, animated = true) }
+        tabBtnSettings.setOnClickListener { selectTab(5, animated = true) }
+
+        for ((_, tile) in serviceTiles) {
+            tile.box.setOnClickListener { selectTab(tile.targetTab, animated = true) }
+        }
 
         btnTgModeVpn.setOnClickListener {
             updateSettings(settings.copy(tgProxyMode = TelegramProxyMode.AUTO_VPN_TRANSPARENT.code), reloadVpn = true)
@@ -852,8 +996,9 @@ class MainActivity : AppCompatActivity() {
             showNotice("✓ Кэш SmartDNS и счётчики сброшены.", "#34D399")
         }
 
-        btnHomeDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnHomeDownloadLog, origLabel = "⬇ Скачать лог") }
-        btnHomeDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false, triggerBtn = btnHomeDownloadJournal, origLabel = "⬇ Журнал DNS") }
+        rowAiDomainsQuick.setOnClickListener { showDomainsAndPacksDialog() }
+        rowWifiProfileBind.setOnClickListener { showWifiBindingDialog() }
+        rowRunFullAutoSetup.setOnClickListener { startFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = false) }
 
         // AI tab
         btnAiStartScan.setOnClickListener { toggleDnsScan(StrategyScope.AI) }
@@ -955,17 +1100,42 @@ class MainActivity : AppCompatActivity() {
         rowIpv6Block.setOnClickListener { updateSettings(settings.copy(blockIpv6OnSmartDns = !settings.blockIpv6OnSmartDns)) }
         rowQuickTile.setOnClickListener { onQuickTileRowClicked() }
         rowUpdates.setOnClickListener { showUpdateMenuDialog() }
-        btnDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false, triggerBtn = btnDownloadJournal, origLabel = "⬇ Скачать журнал") }
-        btnDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDownloadLog, origLabel = "⬇ Скачать лог") }
+        btnDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false, triggerBtn = btnDownloadJournal, origLabel = "⬇ Журнал DNS") }
+        btnDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDownloadLog, origLabel = "⬇ Полный лог") }
     }
 
-    private fun selectTab(idx: Int) {
-        activeTabIndex = idx
+    private fun selectTab(idx: Int, animated: Boolean = true) {
+        val target = idx.coerceIn(0, 5)
+        val prev = activeTabIndex
+        activeTabIndex = target
         val tabs = listOf(tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnSettings)
         val panels = listOf(panelHome, panelAi, panelWeb, panelDpi, panelTelegram, panelSettings)
         for (i in tabs.indices) {
-            tabs[i].setBackgroundResource(if (i == idx) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
-            panels[i].visibility = if (i == idx) View.VISIBLE else View.GONE
+            tabs[i].setBackgroundResource(if (i == target) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+            if (i != target) {
+                panels[i].animate().cancel()
+                panels[i].alpha = 1f
+                panels[i].translationX = 0f
+                panels[i].visibility = View.GONE
+            }
+        }
+        val incoming = panels[target]
+        incoming.animate().cancel()
+        incoming.visibility = View.VISIBLE
+        if (animated && prev != target) {
+            val slideDist = (44f * resources.displayMetrics.density) * if (target > prev) 1f else -1f
+            incoming.alpha = 0f
+            incoming.translationX = slideDist
+            incoming.animate()
+                .alpha(1f)
+                .translationX(0f)
+                .setDuration(220L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+            swipeScrollView.smoothScrollTo(0, 0)
+        } else {
+            incoming.alpha = 1f
+            incoming.translationX = 0f
         }
     }
 
@@ -1079,7 +1249,10 @@ class MainActivity : AppCompatActivity() {
         if (settings.packDevAi) activePacks.add("Другие AI")
         if (settings.packGeoWeb) activePacks.add("Гео-сайты РФ")
         val packsStr = if (activePacks.isEmpty()) "наборы выкл." else activePacks.joinToString(", ")
-        tvDomainsSummary.text = "$packsStr · своих: ${settings.customDomains.size}"
+        val domSummaryText = "$packsStr · своих: ${settings.customDomains.size}"
+        tvDomainsSummary.text = domSummaryText
+        tvAiDomainsQuickSub.text = domSummaryText
+        renderWifiStatusLine()
 
         rowQuickTile.visibility = if (isTelevision()) View.GONE else View.VISIBLE
         if (!isTelevision()) {
@@ -1098,19 +1271,64 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateTgYtAccessBadge() {
+        updateServiceStatusTiles()
+    }
+
+    private fun applyTileVisual(key: String, state: Int, mark: String, sub: String) {
+        val tile = serviceTiles[key] ?: return
+        val bgRes = when (state) {
+            1 -> R.drawable.bg_tile_ok
+            -1 -> R.drawable.bg_tile_fail
+            2 -> R.drawable.bg_tile_warn
+            else -> R.drawable.bg_tile_idle
+        }
+        val markColor = when (state) {
+            1 -> "#34D399"
+            -1 -> "#F87171"
+            2 -> "#FBBF24"
+            else -> "#667B9C"
+        }
+        tile.box.setBackgroundResource(bgRes)
+        tile.mark.text = mark
+        tile.mark.setTextColor(Color.parseColor(markColor))
+        tile.sub.text = sub
+    }
+
+    private fun updateServiceStatusTiles() {
         val activeDpi = if (settings.dpiEnabled) {
             dpiResults.firstOrNull { it.command == settings.dpiCommand && it.siteResults.isNotEmpty() }
+                ?: dpiResults.firstOrNull { it.siteResults.isNotEmpty() }
         } else null
         val activeWeb = if (settings.dnsEnabled) {
             webResults.firstOrNull { it.strategy.id == settings.activeStrategyId && it.targetResults.isNotEmpty() }
+                ?: webResults.firstOrNull { it.targetResults.isNotEmpty() }
+        } else null
+        val activeAi = if (settings.dnsEnabled) {
+            aiResults.firstOrNull { it.strategy.id == settings.activeStrategyId && it.targetResults.isNotEmpty() }
+                ?: aiResults.firstOrNull { it.targetResults.isNotEmpty() }
         } else null
 
         val vpnRunning = VpnStateBus.isRunning()
+
+        // 1. YouTube
+        val ytDpiRes = activeDpi?.siteResults?.firstOrNull {
+            it.ok && (it.host.contains("youtube.com") || it.host.contains("youtu.be") ||
+                it.host.contains("googlevideo.com") || it.host.contains("ytimg.com"))
+        }
+        val ytWebRes = activeWeb?.targetResults?.firstOrNull {
+            it.ok && (it.host.contains("youtube.com") || it.host.contains("youtu.be"))
+        }
+        when {
+            ytDpiRes != null -> applyTileVisual("youtube", 1, "✓", "DPI · ${ytDpiRes.pingMs} мс")
+            ytWebRes != null -> applyTileVisual("youtube", 1, "✓", "DNS · ${ytWebRes.tlsMs} мс")
+            activeDpi != null || activeWeb != null -> applyTileVisual("youtube", -1, "✖", "нет доступа")
+            else -> applyTileVisual("youtube", 0, "—", "запустите подбор")
+        }
+
+        // 2. Telegram
         val tgSnap = TelegramStateBus.snapshot()
         val tgMode = settings.tgProxyModeEnum()
         val tgTransparentReady = tgMode != TelegramProxyMode.AUTO_VPN_TRANSPARENT || settings.dpiEnabled
-
-        // Реальный подтверждённый авто-прокси: работает релей + активный прокси прошёл TLS или пропустил реальные байты
         val tgAutoConfirmed = vpnRunning &&
             tgMode != TelegramProxyMode.OFF &&
             tgTransparentReady &&
@@ -1122,47 +1340,443 @@ class MainActivity : AppCompatActivity() {
             tgTransparentReady &&
             tgSnap.relayRunning &&
             (tgSnap.isChecking || (tgSnap.activeSocks != null && !tgSnap.isConfirmed))
-        val tgAutoStandby = !vpnRunning && tgMode != TelegramProxyMode.OFF && tgSocksPool.isNotEmpty()
+        val tgDpiRes = activeDpi?.siteResults?.firstOrNull {
+            it.ok && (it.host.contains("telegram.org") || it.host.contains("t.me"))
+        }
+        val tgWebRes = activeWeb?.targetResults?.firstOrNull {
+            it.ok && (it.host.contains("telegram.org") || it.host.contains("t.me"))
+        }
+        when {
+            tgAutoConfirmed -> {
+                val p = tgSnap.activeSocks?.pingMs ?: 0
+                val pTxt = if (p in 1..8999) "${p} мс" else "OK"
+                applyTileVisual("telegram", 1, "✓", "Прокси · $pTxt")
+            }
+            tgAutoChecking -> applyTileVisual("telegram", 2, "⟳", "подбор прокси…")
+            tgDpiRes != null -> applyTileVisual("telegram", 1, "✓", "DPI · ${tgDpiRes.pingMs} мс")
+            tgWebRes != null -> applyTileVisual("telegram", 1, "✓", "DNS · ${tgWebRes.tlsMs} мс")
+            !vpnRunning && tgMode != TelegramProxyMode.OFF && tgSocksPool.isNotEmpty() -> {
+                val bestMs = tgSocksPool.firstOrNull()?.pingMs ?: 0
+                applyTileVisual("telegram", 1, "✓", "резерв ${tgSocksPool.size} · ${bestMs} мс")
+            }
+            vpnRunning && tgMode != TelegramProxyMode.OFF && tgSnap.relayRunning ->
+                applyTileVisual("telegram", -1, "✖", "поиск прокси")
+            activeDpi != null || activeWeb != null -> applyTileVisual("telegram", -1, "✖", "нет прокси")
+            else -> applyTileVisual("telegram", 0, "—", "запустите подбор")
+        }
 
-        val hasAnyTest = activeDpi != null || activeWeb != null || tgAutoConfirmed || tgAutoChecking || tgAutoStandby
-        if (!hasAnyTest) {
-            tvTgYtAccessBadge.text = "Telegram: — · YouTube: — (запустите подбор)"
-            tvTgYtAccessBadge.setTextColor(Color.parseColor("#93A7C6"))
+        // 3..10. Каждая нейросеть на своей плитке
+        val aiTileMatchers: List<Pair<String, (TargetProbeResult) -> Boolean>> = listOf(
+            "gemini" to { t -> t.host == "gemini.google.com" || t.host.contains("generativelanguage") || t.host.contains("aistudio.google") },
+            "chatgpt" to { t -> t.host.contains("chatgpt.com") || t.host.contains("openai.com") },
+            "claude" to { t -> t.host.contains("claude.ai") || t.host.contains("anthropic.com") },
+            "grok" to { t -> t.host.contains("grok.com") || t.host.contains("x.ai") },
+            "cursor" to { t -> t.host.contains("cursor.com") },
+            "copilot" to { t -> t.host.contains("copilot.github.com") },
+            "elevenlabs" to { t -> t.host.contains("elevenlabs.io") },
+            "perplexity" to { t -> t.host.contains("perplexity.ai") }
+        )
+
+        val pinnedMap = AppSettings.loadRankedRoutes(this)
+        for ((key, matcher) in aiTileMatchers) {
+            if (!settings.dnsEnabled) {
+                applyTileVisual(key, 0, "—", "SmartDNS выкл.")
+                continue
+            }
+            if (activeAi == null) {
+                // Проверяем сохранённые пины, если скан ещё не загружен
+                val pinHost = when (key) {
+                    "gemini" -> pinnedMap["gemini.google.com"]
+                    "chatgpt" -> pinnedMap["chatgpt.com"]
+                    "claude" -> pinnedMap["claude.ai"]
+                    "grok" -> pinnedMap["grok.com"]
+                    "cursor" -> pinnedMap["cursor.com"]
+                    "copilot" -> pinnedMap["copilot.github.com"]
+                    "elevenlabs" -> pinnedMap["elevenlabs.io"]
+                    "perplexity" -> pinnedMap["perplexity.ai"]
+                    else -> null
+                }
+                if (pinHost != null && pinHost.ips.isNotEmpty()) {
+                    val rtt = pinHost.ips.first().rttMs
+                    applyTileVisual(key, 1, "✓", if (rtt > 0) "PIN · ${rtt} мс" else "PIN готов")
+                } else {
+                    applyTileVisual(key, 0, "—", "запустите подбор")
+                }
+                continue
+            }
+
+            val matchedTargets = activeAi.targetResults.filter(matcher)
+            val okTarget = matchedTargets.filter { it.ok }.minByOrNull { it.tlsMs }
+            when {
+                okTarget != null -> {
+                    val ms = if (okTarget.tlsMs > 0) "${okTarget.tlsMs} мс" else "OK"
+                    applyTileVisual(key, 1, "✓", ms)
+                }
+                matchedTargets.isNotEmpty() -> {
+                    val reason = matchedTargets.first().stage?.label ?: "недоступен"
+                    applyTileVisual(key, -1, "✖", reason)
+                }
+                else -> applyTileVisual(key, 0, "—", "не проверен")
+            }
+        }
+    }
+
+    // ==================== ПРИВЯЗКА WI-FI К ПРОФИЛЯМ ====================
+
+    private fun renderWifiStatusLine() {
+        val curProfile = profiles.firstOrNull { it.id == settings.activeProfileId }
+        val boundList = curProfile?.wifiSsids?.joinToString(", ").orEmpty()
+        val netText = currentNetworkIdentity.displayLabel()
+        val boundPart = if (boundList.isNotEmpty()) " · привязан: $boundList" else " · нажмите, чтобы привязать"
+        tvWifiStatusLine.text = "📶 $netText$boundPart"
+        val color = when {
+            currentNetworkIdentity.kind == ActiveNetKind.WIFI && currentNetworkIdentity.wifiSsid.isNotBlank() -> "#34D399"
+            currentNetworkIdentity.kind == ActiveNetKind.WIFI -> "#FBBF24"
+            else -> "#93A7C6"
+        }
+        tvWifiStatusLine.setTextColor(Color.parseColor(color))
+
+        val totalBound = profiles.sumOf { it.wifiSsids.size }
+        tvWifiBindSub.text = if (boundList.isNotEmpty()) {
+            "Текущий профиль: $boundList (всего привязок: $totalBound)"
+        } else {
+            "Сейчас: $netText (всего привязок: $totalBound)"
+        }
+        tvWifiBindState.text = if (totalBound > 0) "Wi-Fi: $totalBound ›" else "НАСТРОИТЬ ›"
+    }
+
+    private fun onActiveNetworkChanged(netId: ActiveNetworkIdentity, fromUserAction: Boolean) {
+        currentNetworkIdentity = netId
+        renderWifiStatusLine()
+
+        if (netId.kind == ActiveNetKind.WIFI && netId.wifiSsid.isNotBlank()) {
+            val ssid = netId.wifiSsid
+            val matched = AppSettings.findProfileForWifi(this, ssid)
+            if (matched != null) {
+                if (matched.id != settings.activeProfileId && !fullAutoSetupRunning &&
+                    !aiScanRunning && !webScanRunning && !dpiScanRunning
+                ) {
+                    DiagLogger.i("WIFI", "Обнаружен Wi-Fi «$ssid» — автопереключение на профиль «${matched.name}»")
+                    switchToProfile(matched.id, silentToast = true)
+                    Toast.makeText(this, "📶 Wi-Fi «$ssid» → профиль «${matched.name}»", Toast.LENGTH_LONG).show()
+                }
+            } else if (!fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning &&
+                !unknownWifiDialogShowing && AppSettings.isInitialAutoSetupDone(this)
+            ) {
+                val key = ssid.lowercase(Locale.ROOT)
+                if (fromUserAction || promptedUnknownSsids.add(key)) {
+                    showNewWifiProfileDialog(ssid)
+                }
+            }
+        } else if (netId.kind == ActiveNetKind.MOBILE) {
+            val mob = AppSettings.findMobileProfile(this)
+            if (mob != null && mob.id != settings.activeProfileId &&
+                !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning
+            ) {
+                DiagLogger.i("WIFI", "Переход на мобильную сеть — автопереключение на профиль «${mob.name}»")
+                switchToProfile(mob.id, silentToast = true)
+                Toast.makeText(this, "📱 Мобильная сеть → профиль «${mob.name}»", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun showNewWifiProfileDialog(ssid: String) {
+        if (isFinishing || isDestroyed || unknownWifiDialogShowing) return
+        unknownWifiDialogShowing = true
+        val curName = profiles.firstOrNull { it.id == settings.activeProfileId }?.name ?: "текущий"
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Новая сеть Wi-Fi: «$ssid»")
+            .setMessage("Эта сеть Wi-Fi ещё не привязана ни к одному профилю.\n\nСоздать новый профиль для «$ssid» и автоматически проверить все стратегии (Нейросети, Интернет, DPI, Telegram)?")
+            .setPositiveButton("Создать и подобрать") { _, _ ->
+                unknownWifiDialogShowing = false
+                val created = AppSettings.addProfile(this, "📶 $ssid", initialWifiSsid = ssid)
+                switchToProfile(created.id, silentToast = true)
+                Toast.makeText(this, "Создан профиль «${created.name}» — запускаю подбор…", Toast.LENGTH_SHORT).show()
+                startFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = true)
+            }
+            .setNeutralButton("Привязать к «$curName»") { _, _ ->
+                unknownWifiDialogShowing = false
+                AppSettings.bindWifiToProfile(this, settings.activeProfileId, ssid)
+                renderProfileSpinner()
+                Toast.makeText(this, "✓ Wi-Fi «$ssid» привязан к «$curName»", Toast.LENGTH_LONG).show()
+            }
+            .setNegativeButton("Позже") { _, _ ->
+                unknownWifiDialogShowing = false
+            }
+            .setOnDismissListener { unknownWifiDialogShowing = false }
+            .show()
+    }
+
+    private fun showWifiBindingDialog() {
+        val curProfile = profiles.firstOrNull { it.id == settings.activeProfileId } ?: return
+        val curSsid = currentNetworkIdentity.wifiSsid
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+
+        if (curSsid.isNotBlank()) {
+            val alreadyHere = curProfile.wifiSsids.any { it.equals(curSsid, ignoreCase = true) }
+            if (alreadyHere) {
+                items.add("✖ Отвязать «$curSsid» от «${curProfile.name}»" to {
+                    AppSettings.unbindWifiFromProfile(this, curProfile.id, curSsid)
+                    renderProfileSpinner()
+                    Toast.makeText(this, "Wi-Fi «$curSsid» отвязан", Toast.LENGTH_SHORT).show()
+                })
+            } else {
+                items.add("✓ Привязать текущий Wi-Fi «$curSsid» к «${curProfile.name}»" to {
+                    AppSettings.bindWifiToProfile(this, curProfile.id, curSsid)
+                    renderProfileSpinner()
+                    Toast.makeText(this, "✓ «$curSsid» → «${curProfile.name}»", Toast.LENGTH_LONG).show()
+                })
+                items.add("➕ Создать новый профиль для «$curSsid» и подобрать всё" to {
+                    val created = AppSettings.addProfile(this, "📶 $curSsid", initialWifiSsid = curSsid)
+                    switchToProfile(created.id, silentToast = true)
+                    startFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = true)
+                })
+            }
+        } else if (!WifiProfileMonitor.hasLocationPermission(this)) {
+            items.add("📍 Выдать доступ к геолокации (Android требует для имени Wi-Fi)" to {
+                try {
+                    wifiLocationPermLauncher.launch(
+                        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                    )
+                } catch (_: Exception) {
+                }
+            })
+        }
+
+        items.add("✎ Ввести имя Wi-Fi (SSID) вручную для «${curProfile.name}»" to {
+            val input = EditText(this).apply {
+                hint = "Точное имя Wi-Fi сети (например: Keenetic-Home)"
+                setText(curSsid)
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#667B9C"))
+                setSingleLine(true)
+            }
+            AlertDialog.Builder(this, R.style.TvDarkDialog)
+                .setTitle("Привязать Wi-Fi к «${curProfile.name}»")
+                .setView(input)
+                .setPositiveButton("Привязать") { _, _ ->
+                    val s = AppSettings.normalizeSsid(input.text.toString())
+                    if (s.isNotEmpty()) {
+                        AppSettings.bindWifiToProfile(this, curProfile.id, s)
+                        renderProfileSpinner()
+                        Toast.makeText(this, "✓ Wi-Fi «$s» привязан к «${curProfile.name}»", Toast.LENGTH_LONG).show()
+                    }
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+        })
+
+        for (savedSsid in curProfile.wifiSsids) {
+            if (!savedSsid.equals(curSsid, ignoreCase = true)) {
+                items.add("🗑 Отвязать «$savedSsid»" to {
+                    AppSettings.unbindWifiFromProfile(this, curProfile.id, savedSsid)
+                    renderProfileSpinner()
+                    Toast.makeText(this, "Отвязано: $savedSsid", Toast.LENGTH_SHORT).show()
+                })
+            }
+        }
+
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Wi-Fi привязка · ${curProfile.name}")
+            .setItems(items.map { it.first }.toTypedArray()) { _, which ->
+                items.getOrNull(which)?.second?.invoke()
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    // ==================== ПОЛНАЯ АВТОНАСТРОЙКА ВСЕХ ВКЛАДОК ====================
+
+    private fun startFullAutoSetup(autoConnectAtEnd: Boolean, bindCurrentWifi: Boolean) {
+        if (fullAutoSetupRunning || aiScanRunning || webScanRunning || dpiScanRunning || tgScanRunning) {
+            Toast.makeText(this, "Подбор стратегий уже выполняется", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val tgDirectOk = (activeDpi?.hasTelegramAccess() == true) ||
-            (activeWeb?.targetResults?.any { it.ok && (it.host.contains("telegram.org") || it.host.contains("t.me")) } == true)
-        val tgOk = tgAutoConfirmed || tgDirectOk
-        val ytOk = (activeDpi?.hasYoutubeAccess() == true) ||
-            (activeWeb?.targetResults?.any { it.ok && (it.host.contains("youtube.com") || it.host.contains("youtu.be")) } == true)
+        fullAutoSetupRunning = true
+        fullAutoSetupCancelFlag.set(false)
+        aiCancelFlag.set(false)
+        webCancelFlag.set(false)
+        dpiCancelFlag.set(false)
+        tgCancelFlag.set(false)
 
-        when {
-            tgOk && ytOk -> {
-                tvTgYtAccessBadge.text = "✓ Доступ к Telegram и YouTube есть"
-                tvTgYtAccessBadge.setTextColor(Color.parseColor("#34D399"))
+        if (bindCurrentWifi) {
+            val netNow = WifiProfileMonitor.queryCurrentNetwork(this)
+            currentNetworkIdentity = netNow
+            if (netNow.kind == ActiveNetKind.WIFI && netNow.wifiSsid.isNotBlank()) {
+                val existing = AppSettings.findProfileForWifi(this, netNow.wifiSsid)
+                if (existing == null) {
+                    AppSettings.bindWifiToProfile(this, settings.activeProfileId, netNow.wifiSsid)
+                    renderProfileSpinner()
+                }
             }
-            tgOk -> {
-                tvTgYtAccessBadge.text = "Telegram: ✓ связь подтверждена · YouTube: ✖ нет доступа"
-                tvTgYtAccessBadge.setTextColor(Color.parseColor("#FBBF24"))
-            }
-            tgAutoChecking -> {
-                val ytTag = if (ytOk) "✓ есть" else "✖ нет"
-                tvTgYtAccessBadge.text = "Telegram: ⟳ проверка/переключение прокси… · YouTube: $ytTag"
-                tvTgYtAccessBadge.setTextColor(Color.parseColor("#FBBF24"))
-            }
-            tgAutoStandby -> {
-                val ytTag = if (ytOk) "✓ есть" else "✖ нет"
-                tvTgYtAccessBadge.text = "Telegram: резерв ${tgSocksPool.size} прокси (вкл. VPN) · YouTube: $ytTag"
-                tvTgYtAccessBadge.setTextColor(Color.parseColor("#38BDF8"))
-            }
-            ytOk -> {
-                tvTgYtAccessBadge.text = "Telegram: ✖ нет связи · YouTube: ✓ доступ есть"
-                tvTgYtAccessBadge.setTextColor(Color.parseColor("#FBBF24"))
-            }
-            else -> {
-                tvTgYtAccessBadge.text = "Telegram: ✖ нет · YouTube: ✖ нет (подберите другую стратегию)"
-                tvTgYtAccessBadge.setTextColor(Color.parseColor("#F87171"))
+        }
+
+        val curProfName = profiles.firstOrNull { it.id == settings.activeProfileId }?.name ?: "Профиль"
+        cardAutoSetupBanner.visibility = View.VISIBLE
+        tvAutoSetupTitle.text = "⚡ Автонастройка всех вкладок ($curProfName)"
+        tvAutoSetupSub.text = "Шаг 1/4: Подбор DNS для нейросетей…"
+        pbAutoSetup.progress = 2
+        showNotice("⚡ Запущена автоматическая настройка всех стратегий (Нейросети → Интернет → DPI → Telegram)…", "#FBBF24")
+
+        val cfgSnap = settings
+        val botsSnap = tgBots
+
+        uiScope.launch {
+            try {
+                // --- ШАГ 1/4: НЕЙРОСЕТИ (AI DNS) ---
+                val aiReport = withContext(Dispatchers.IO) {
+                    val r = SmartDnsResolver()
+                    RouteRanker.runExhaustiveStrategyScan(
+                        scope = StrategyScope.AI,
+                        resolver = r,
+                        settings = cfgSnap,
+                        cancelFlag = fullAutoSetupCancelFlag,
+                        onProgress = { done, total, msg ->
+                            runOnUiThread {
+                                val pct = if (total > 0) (done * 25 / total).coerceIn(1, 25) else 5
+                                pbAutoSetup.progress = pct
+                                tvAutoSetupSub.text = "Шаг 1/4 (Нейросети): $msg"
+                                pbAiScan.progress = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
+                                tvAiScanStatus.text = msg
+                            }
+                        }
+                    )
+                }
+                aiResults = RouteRanker.sortResults(aiReport.results, aiSortMode)
+                AppSettings.saveScanResults(this@MainActivity, StrategyScope.AI, aiResults)
+                val bestAi = aiResults.firstOrNull { it.passedCount > 0 }
+                if (bestAi != null) {
+                    applyDnsStrategy(bestAi, notifyUser = false)
+                }
+                renderDnsScanTab(StrategyScope.AI, selectActive = true)
+                updateServiceStatusTiles()
+
+                // --- ШАГ 2/4: ВЕСЬ ИНТЕРНЕТ (WEB DNS) ---
+                if (!fullAutoSetupCancelFlag.get()) {
+                    tvAutoSetupSub.text = "Шаг 2/4: Подбор DNS для всего интернета…"
+                    val webReport = withContext(Dispatchers.IO) {
+                        val r = SmartDnsResolver()
+                        RouteRanker.runExhaustiveStrategyScan(
+                            scope = StrategyScope.WEB,
+                            resolver = r,
+                            settings = settings,
+                            cancelFlag = fullAutoSetupCancelFlag,
+                            onProgress = { done, total, msg ->
+                                runOnUiThread {
+                                    val pct = 25 + if (total > 0) (done * 25 / total).coerceIn(0, 25) else 0
+                                    pbAutoSetup.progress = pct
+                                    tvAutoSetupSub.text = "Шаг 2/4 (Интернет): $msg"
+                                    pbWebScan.progress = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
+                                    tvWebScanStatus.text = msg
+                                }
+                            }
+                        )
+                    }
+                    webResults = RouteRanker.sortResults(webReport.results, webSortMode)
+                    AppSettings.saveScanResults(this@MainActivity, StrategyScope.WEB, webResults)
+                    val bestWeb = webResults.firstOrNull { it.passedCount > 0 }
+                    if (bestWeb != null) {
+                        // Применяем пины интернета, а базой оставляем лучшую AI-стратегию (если найдена), чтобы обе вкладки работали вместе
+                        applyDnsStrategy(bestWeb, notifyUser = false)
+                        if (bestAi != null) {
+                            applyDnsStrategy(bestAi, notifyUser = false)
+                        }
+                    }
+                    renderDnsScanTab(StrategyScope.WEB, selectActive = true)
+                    updateServiceStatusTiles()
+                }
+
+                // --- ШАГ 3/4: BYEDPI (60 СТРАТЕГИЙ) ---
+                if (!fullAutoSetupCancelFlag.get()) {
+                    tvAutoSetupSub.text = "Шаг 3/4: Подбор лучшей стратегии ByeDPI…"
+                    val dpiReport = withContext(Dispatchers.IO) {
+                        DpiStrategyTester.runAllStrategiesScan(
+                            context = this@MainActivity,
+                            packId = settings.dpiSitePackId,
+                            sni = settings.dpiSni,
+                            cancelFlag = fullAutoSetupCancelFlag,
+                            onProgress = { done, total, msg, partial ->
+                                runOnUiThread {
+                                    val pct = 50 + if (total > 0) (done * 35 / total).coerceIn(0, 35) else 0
+                                    pbAutoSetup.progress = pct
+                                    tvAutoSetupSub.text = "Шаг 3/4 (DPI): $msg"
+                                    pbDpiScan.progress = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
+                                    tvDpiScanStatus.text = msg
+                                    if (partial.isNotEmpty() && (done % 5 == 0 || done == total)) {
+                                        dpiResults = DpiStrategyTester.sortDpiResults(partial, dpiSortMode)
+                                        renderDpiScanTab(selectActive = false)
+                                        updateServiceStatusTiles()
+                                    }
+                                }
+                            }
+                        )
+                    }
+                    dpiResults = DpiStrategyTester.sortDpiResults(dpiReport.results, dpiSortMode)
+                    AppSettings.saveDpiScanResults(this@MainActivity, dpiResults)
+                    val bestDpi = dpiResults.firstOrNull { it.passedCount > 0 }
+                    if (bestDpi != null) {
+                        applyDpiStrategy(bestDpi, notifyUser = false)
+                    }
+                    renderDpiScanTab(selectActive = true)
+                    updateServiceStatusTiles()
+                }
+
+                // --- ШАГ 4/4: TELEGRAM SOCKS5 ---
+                if (!fullAutoSetupCancelFlag.get()) {
+                    tvAutoSetupSub.text = "Шаг 4/4: Подбор быстрых SOCKS5-прокси для Telegram…"
+                    val foundTg = withContext(Dispatchers.IO) {
+                        TelegramProxyTester.scanSocks5FromBots(
+                            bots = botsSnap,
+                            cancelFlag = fullAutoSetupCancelFlag,
+                            maxCandidates = 350,
+                            targetWorkingCount = 15,
+                            onProgress = { done, total, msg ->
+                                runOnUiThread {
+                                    val pct = 85 + if (total > 0) (done * 15 / total).coerceIn(0, 15) else 0
+                                    pbAutoSetup.progress = pct
+                                    tvAutoSetupSub.text = "Шаг 4/4 (Telegram): $msg"
+                                    pbTgScan.progress = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
+                                    tvTgScanStatus.text = msg
+                                }
+                            }
+                        )
+                    }
+                    if (foundTg.isNotEmpty()) {
+                        tgSocksPool = foundTg
+                        AppSettings.saveTelegramSocksPool(this@MainActivity, foundTg)
+                        SmartDnsVpnService.notifyTelegramPoolUpdated(this@MainActivity)
+                        tvTgScanStatus.text = "✓ Найдено ${foundTg.size} рабочих SOCKS5 (лучший: ${foundTg.first().pingMs} мс)"
+                    }
+                    renderTelegramTab()
+                    updateServiceStatusTiles()
+                }
+
+                AppSettings.setInitialAutoSetupDone(this@MainActivity, true)
+                pbAutoSetup.progress = 100
+                val cancelled = fullAutoSetupCancelFlag.get()
+                if (!cancelled) {
+                    val msg = "✓ Автонастройка завершена: все вкладки настроены, запускаю подключение!"
+                    showNotice(msg, "#34D399")
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                    if (autoConnectAtEnd) {
+                        if (VpnStateBus.isRunning()) {
+                            SmartDnsVpnService.reloadConfig(this@MainActivity)
+                        } else {
+                            requestStartVpn()
+                        }
+                    }
+                } else {
+                    showNotice("Автонастройка остановлена пользователем (найденные стратегии сохранены).", "#FBBF24")
+                }
+            } catch (e: Exception) {
+                DiagLogger.e("APP", "Ошибка полной автонастройки: ${e.message}")
+                showNotice("✖ Ошибка автонастройки: ${e.message}", "#F87171")
+            } finally {
+                fullAutoSetupRunning = false
+                cardAutoSetupBanner.visibility = View.GONE
+                renderSettings()
+                updateServiceStatusTiles()
             }
         }
     }

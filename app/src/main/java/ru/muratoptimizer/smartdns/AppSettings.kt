@@ -41,7 +41,9 @@ data class ProviderProfile(
     val dpiCommand: String = DpiCatalog.DEFAULT_DPI_COMMAND,
     val dpiSni: String = DpiCatalog.DEFAULT_DPI_SNI,
     val dpiSitePackId: String = "all_dpi",
-    val dpiActivePingMs: Int = 0
+    val dpiActivePingMs: Int = 0,
+    val wifiSsids: Set<String> = emptySet(),
+    val autoMatchMobile: Boolean = false
 )
 
 data class SettingsSnapshot(
@@ -279,6 +281,7 @@ object AppSettings {
 
     private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id_v1"
     private const val KEY_PROFILES_JSON = "provider_profiles_v1"
+    private const val KEY_INITIAL_AUTO_SETUP_DONE = "initial_auto_setup_done_v1"
 
     private const val KEY_TG_PROXY_MODE = "tg_proxy_mode_v1"
     private const val KEY_TG_BOTS_JSON = "tg_bots_v1"
@@ -523,7 +526,19 @@ object AppSettings {
                             dpiCommand = o.optString("dpiCmd", DpiCatalog.DEFAULT_DPI_COMMAND).ifBlank { DpiCatalog.DEFAULT_DPI_COMMAND },
                             dpiSni = o.optString("dpiSni", DpiCatalog.DEFAULT_DPI_SNI).ifBlank { DpiCatalog.DEFAULT_DPI_SNI },
                             dpiSitePackId = o.optString("dpiPack", "all_dpi").ifBlank { "all_dpi" },
-                            dpiActivePingMs = o.optInt("dpiPing", 0)
+                            dpiActivePingMs = o.optInt("dpiPing", 0),
+                            wifiSsids = run {
+                                val set = LinkedHashSet<String>()
+                                val wArr = o.optJSONArray("wifiSsids")
+                                if (wArr != null) {
+                                    for (k in 0 until wArr.length()) {
+                                        val s = normalizeSsid(wArr.optString(k, ""))
+                                        if (s.isNotEmpty()) set.add(s)
+                                    }
+                                }
+                                set
+                            },
+                            autoMatchMobile = o.optBoolean("autoMatchMobile", id == DEFAULT_PROFILE_MOBILE)
                         )
                     )
                 }
@@ -558,7 +573,8 @@ object AppSettings {
             ),
             ProviderProfile(
                 id = DEFAULT_PROFILE_MOBILE,
-                name = "📱 Мобильная сеть"
+                name = "📱 Мобильная сеть",
+                autoMatchMobile = true
             )
         )
         saveProfiles(context, defaults)
@@ -584,6 +600,13 @@ object AppSettings {
             o.put("dpiSni", pr.dpiSni)
             o.put("dpiPack", pr.dpiSitePackId)
             o.put("dpiPing", pr.dpiActivePingMs)
+            val wArr = JSONArray()
+            for (ssid in pr.wifiSsids) {
+                val clean = normalizeSsid(ssid)
+                if (clean.isNotEmpty()) wArr.put(clean)
+            }
+            o.put("wifiSsids", wArr)
+            o.put("autoMatchMobile", pr.autoMatchMobile)
             arr.put(o)
         }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -642,14 +665,74 @@ object AppSettings {
         return next
     }
 
-    fun addProfile(context: Context, name: String): ProviderProfile {
-        val cleanName = name.trim().ifEmpty { "Провайдер" }
-        val profiles = loadProfiles(context).toMutableList()
+    fun normalizeSsid(raw: String?): String {
+        val s = (raw ?: "").trim().trim('"').trim()
+        if (s.isEmpty() || s.equals("<unknown ssid>", ignoreCase = true) || s == "0x") return ""
+        return s
+    }
+
+    fun isInitialAutoSetupDone(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_INITIAL_AUTO_SETUP_DONE, false)
+    }
+
+    fun setInitialAutoSetupDone(context: Context, done: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_INITIAL_AUTO_SETUP_DONE, done)
+            .apply()
+    }
+
+    fun addProfile(context: Context, name: String, initialWifiSsid: String = ""): ProviderProfile {
+        val cleanName = name.trim().ifEmpty { "Профиль" }
+        val cleanSsid = normalizeSsid(initialWifiSsid)
+        val profiles = loadProfiles(context).map { pr ->
+            if (cleanSsid.isNotEmpty()) {
+                pr.copy(wifiSsids = pr.wifiSsids.filterNot { it.equals(cleanSsid, ignoreCase = true) }.toSet())
+            } else pr
+        }.toMutableList()
         val id = "prof_${System.currentTimeMillis()}"
-        val created = ProviderProfile(id = id, name = cleanName)
+        val created = ProviderProfile(
+            id = id,
+            name = cleanName,
+            wifiSsids = if (cleanSsid.isNotEmpty()) setOf(cleanSsid) else emptySet()
+        )
         profiles.add(created)
         saveProfiles(context, profiles)
         return created
+    }
+
+    fun bindWifiToProfile(context: Context, profileId: String, ssid: String) {
+        val clean = normalizeSsid(ssid)
+        if (clean.isEmpty()) return
+        val profiles = loadProfiles(context).map { pr ->
+            val stripped = pr.wifiSsids.filterNot { it.equals(clean, ignoreCase = true) }.toSet()
+            if (pr.id == profileId) pr.copy(wifiSsids = stripped + clean) else pr.copy(wifiSsids = stripped)
+        }
+        saveProfiles(context, profiles)
+    }
+
+    fun unbindWifiFromProfile(context: Context, profileId: String, ssid: String) {
+        val clean = normalizeSsid(ssid)
+        if (clean.isEmpty()) return
+        val profiles = loadProfiles(context).map { pr ->
+            if (pr.id == profileId) {
+                pr.copy(wifiSsids = pr.wifiSsids.filterNot { it.equals(clean, ignoreCase = true) }.toSet())
+            } else pr
+        }
+        saveProfiles(context, profiles)
+    }
+
+    fun findProfileForWifi(context: Context, ssid: String): ProviderProfile? {
+        val clean = normalizeSsid(ssid)
+        if (clean.isEmpty()) return null
+        return loadProfiles(context).firstOrNull { pr ->
+            pr.wifiSsids.any { it.equals(clean, ignoreCase = true) }
+        }
+    }
+
+    fun findMobileProfile(context: Context): ProviderProfile? {
+        return loadProfiles(context).firstOrNull { it.autoMatchMobile }
     }
 
     fun renameProfile(context: Context, profileId: String, newName: String) {
