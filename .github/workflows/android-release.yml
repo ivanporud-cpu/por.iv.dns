@@ -22,11 +22,29 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
+      - name: Set up Gradle (works with or without gradlew)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Ensure Android NDK & CMake are installed
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMGR="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            "$SDKMGR" "cmake;3.22.1" "ndk;26.1.10909125" >/dev/null
+            echo "ANDROID_NDK_HOME=$SDK_DIR/ndk/26.1.10909125" >> "$GITHUB_ENV"
+          fi
 
       - name: Build Release APK (auto-increment version)
-        run: ./gradlew assembleRelease --no-daemon
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleRelease --no-daemon
+          else
+            gradle assembleRelease --no-daemon
+          fi
 
       - name: Read auto-incremented version from Gradle
         id: ver

@@ -315,7 +315,7 @@ class MainActivity : AppCompatActivity() {
                     probeSingleTileAsync(key, isManualTap = false)
                 }
             }
-            speedHandler.postDelayed(this, 6000L)
+            speedHandler.postDelayed(this, 2500L)
         }
     }
 
