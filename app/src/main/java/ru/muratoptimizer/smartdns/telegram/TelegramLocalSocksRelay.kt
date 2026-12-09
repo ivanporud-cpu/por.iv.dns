@@ -384,7 +384,10 @@ class TelegramLocalSocksRelay(
                     this[6 + hb.size] = (dstPort and 0xFF).toByte()
                 }
             }
-            out.write(req)
+            sock.soTimeout = 4500
+            out.write(byteArrayOf(0x05, 0x01))
+            out.flush()
+            out.write(req.copyOfRange(2, req.size))
             out.flush()
 
             val rVer = inp.readUnsignedByte()

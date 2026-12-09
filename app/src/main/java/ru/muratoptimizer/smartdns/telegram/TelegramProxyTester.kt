@@ -125,21 +125,27 @@ object TelegramProxyTester {
             if (ver != 0x05 || method != 0x00) return -2
             stage = -3
 
-            // 2. SOCKS5 CONNECT to Telegram DC IPv4:443
-            val req = byteArrayOf(
-                0x05, 0x01, 0x00, 0x01,
+            // 2. SOCKS5 CONNECT to Telegram DC IPv4:443 (разбиваем на 2 TCP-пакета против DPI-сигнатуры SOCKS5)
+            sock.soTimeout = maxOf(timeoutMs, 4000)
+            out.write(byteArrayOf(0x05, 0x01))
+            out.flush()
+            val reqRest = byteArrayOf(
+                0x00, 0x01,
                 dcBytes[0], dcBytes[1], dcBytes[2], dcBytes[3],
                 ((dcPort shr 8) and 0xFF).toByte(),
                 (dcPort and 0xFF).toByte()
             )
-            out.write(req)
+            out.write(reqRest)
             out.flush()
 
             val rVer = inp.readUnsignedByte()
             val rRep = inp.readUnsignedByte()
             inp.readUnsignedByte() // RSV
             val rAtyp = inp.readUnsignedByte()
-            if (rVer != 0x05 || rRep != 0x00) return -3
+            if (rVer != 0x05 || rRep != 0x00) {
+                logSampleReject(proxy, "rVer=$rVer rRep=0x${rRep.toString(16)}")
+                return -3
+            }
 
             // Дочитываем BND.ADDR + BND.PORT
             when (rAtyp) {
@@ -152,10 +158,21 @@ object TelegramProxyTester {
             }
 
             maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (stage == -3) {
+                logSampleReject(proxy, "${e.javaClass.simpleName}: ${e.message?.take(45)}")
+            }
             stage
         } finally {
             try { sock?.close() } catch (_: Exception) {}
+        }
+    }
+
+    private val rejectLogCount = AtomicInteger(0)
+
+    private fun logSampleReject(proxy: TelegramSocksProxy, reason: String) {
+        if (rejectLogCount.incrementAndGet() <= 8) {
+            DiagLogger.d("TG_SCAN", "  SOCKS5 отказ ${proxy.host}:${proxy.port} (${proxy.source}) -> $reason")
         }
     }
 
@@ -233,6 +250,7 @@ object TelegramProxyTester {
         }
 
         val sample = selected.values.toList()
+        rejectLogCount.set(0)
         val total = sample.size
         val doneCnt = AtomicInteger(0)
         val foundCnt = AtomicInteger(0)
