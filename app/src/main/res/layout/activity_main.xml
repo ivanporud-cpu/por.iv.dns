@@ -342,13 +342,33 @@
                 android:background="@drawable/bg_panel"
                 android:orientation="vertical"
                 android:padding="12dp">
-                <TextView
-                    android:layout_width="wrap_content"
+                <LinearLayout
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="СТАТУС СЕРВИСОВ И НЕЙРОСЕТЕЙ"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold" />
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="СТАТУС СЕРВИСОВ (ТАП — ПИНГ)"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="10.5sp"
+                        android:textStyle="bold" />
+                    <TextView
+                        android:id="@+id/btnRefreshAllTiles"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_seg_idle"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:paddingHorizontal="9dp"
+                        android:paddingVertical="4dp"
+                        android:text="⟳ Все"
+                        android:textColor="#38BDF8"
+                        android:textSize="10.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -2365,7 +2385,7 @@
                 <LinearLayout android:id="@+id/rowUpdates" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center_vertical" android:orientation="horizontal" android:padding="11dp">
                     <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
                         <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Обновления через GitHub" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
-                        <TextView android:id="@+id/tvUpdateSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="v2.3.1" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                        <TextView android:id="@+id/tvUpdateSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="v2.3.3" android:textColor="@color/text_secondary" android:textSize="11sp" />
                     </LinearLayout>
                     <TextView android:id="@+id/tvUpdateState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ПРОВЕРИТЬ" android:textColor="#38BDF8" android:textSize="12sp" android:textStyle="bold" />
                 </LinearLayout>

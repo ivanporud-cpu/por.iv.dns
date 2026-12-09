@@ -456,7 +456,7 @@ object DnsCatalog {
         ProbeTarget("chatgpt.com", "ChatGPT", "OpenAI", browserPath = "/", requireSubstituted = true),
         ProbeTarget("api.openai.com", "OpenAI API", "OpenAI", browserPath = null, requireSubstituted = true),
         ProbeTarget("claude.ai", "Claude AI", "Anthropic", browserPath = "/", requireSubstituted = true),
-        ProbeTarget("perplexity.ai", "Perplexity AI", "AI Search", browserPath = "/", requireSubstituted = true),
+        ProbeTarget("perplexity.ai", "Perplexity AI", "AI Search", browserPath = "/", requireSubstituted = false),
         ProbeTarget("grok.com", "Grok (xAI)", "xAI", browserPath = "/", requireSubstituted = true),
         ProbeTarget("copilot.github.com", "GitHub Copilot", "Dev AI", browserPath = null, requireSubstituted = true),
         ProbeTarget("cursor.com", "Cursor AI", "Dev AI", browserPath = "/", requireSubstituted = true),

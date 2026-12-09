@@ -707,8 +707,7 @@ class SmartDnsResolver(
             }
             if (SettingsSnapshot.matchesAny(h, AppSettings.PACK_OPENAI) ||
                 h == "grok.com" || h.endsWith(".grok.com") ||
-                h == "x.ai" || h.endsWith(".x.ai") ||
-                h == "perplexity.ai" || h.endsWith(".perplexity.ai")
+                h == "x.ai" || h.endsWith(".x.ai")
             ) {
                 if (looksCloudflare(ip)) return true
             }

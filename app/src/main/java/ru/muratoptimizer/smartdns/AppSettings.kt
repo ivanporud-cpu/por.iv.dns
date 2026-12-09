@@ -162,6 +162,11 @@ data class SettingsSnapshot(
             return false
         }
 
+        // Perplexity сидит за Cloudflare WAF (публичные SmartDNS-релеи режет), но отлично работает через прямой DNS + ByeDPI
+        if (dpiEnabled && (h == "perplexity.ai" || h.endsWith(".perplexity.ai"))) {
+            return false
+        }
+
         if (matchesEnabledPacks(h)) return true
 
         if (matchesAny(h, AppSettings.ANDROID_TELEMETRY_DIRECT)) {
@@ -374,7 +379,6 @@ object AppSettings {
         "api.githubcopilot.com",
         "cursor.com",
         "cursor.sh",
-        "perplexity.ai",
         "grok.com",
         "x.ai",
         "elevenlabs.io",
