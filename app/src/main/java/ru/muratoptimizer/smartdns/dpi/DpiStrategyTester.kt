@@ -3,8 +3,10 @@ package ru.muratoptimizer.smartdns.dpi
 import android.content.Context
 import okhttp3.ConnectionPool
 import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import ru.muratoptimizer.smartdns.DiagLogger
 import ru.muratoptimizer.smartdns.DnsCodec
 import ru.muratoptimizer.smartdns.StrategySortMode
@@ -23,13 +25,32 @@ import java.util.concurrent.atomic.AtomicBoolean
 object DpiStrategyTester {
 
     private val cleanDnsCache = ConcurrentHashMap<String, List<InetAddress>>()
+    private val dnsMediaType = "application/dns-message".toMediaType()
+
+    private val dohBootstrapClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(2500, TimeUnit.MILLISECONDS)
+        .writeTimeout(2500, TimeUnit.MILLISECONDS)
+        .dns(object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                return when (hostname.lowercase()) {
+                    "cloudflare-dns.com" -> listOf(InetAddress.getByName("1.1.1.1"), InetAddress.getByName("1.0.0.1"))
+                    "dns.google" -> listOf(InetAddress.getByName("8.8.8.8"), InetAddress.getByName("8.8.4.4"))
+                    else -> Dns.SYSTEM.lookup(hostname)
+                }
+            }
+        })
+        .build()
 
     /**
-     * Чистый DNS для DPI-теста: резолвит IPv4 через 1.1.1.1 / 8.8.8.8 / 9.9.9.9,
-     * чтобы отравленный DNS провайдера (0.0.0.0 / NXDOMAIN для Telegram, Instagram и др.)
-     * не давал ложное "SOCKS: Host unreachable" при тесте ByeDPI.
+     * Чистый DNS для DPI-теста: сначала DoH (Cloudflare / Google) в обход перехвата UDP:53 провайдером,
+     * затем резервный UDP:53, чтобы youtube.com / googlevideo.com / telegram.org получали реальные IP.
      */
     private val cleanTestDns = object : Dns {
+        private val dohUrls = listOf(
+            "https://cloudflare-dns.com/dns-query",
+            "https://dns.google/dns-query"
+        )
         private val upstreams = listOf("1.1.1.1", "8.8.8.8", "9.9.9.9")
 
         override fun lookup(hostname: String): List<InetAddress> {
@@ -37,20 +58,46 @@ object DpiStrategyTester {
             cleanDnsCache[key]?.let { if (it.isNotEmpty()) return it }
 
             val qWire = DnsCodec.buildQueryPacket(key, DnsCodec.TYPE_A)
+            for (url in dohUrls) {
+                val ips = queryDohIpv4(url, qWire)
+                val addrs = toValidAddresses(ips)
+                if (addrs.isNotEmpty()) {
+                    cleanDnsCache[key] = addrs
+                    return addrs
+                }
+            }
             for (dnsIp in upstreams) {
                 val ips = queryUdpIpv4(dnsIp, qWire)
-                val valid = ips.filter { !it.startsWith("0.") && !it.startsWith("127.") && !it.startsWith("10.") }
-                if (valid.isNotEmpty()) {
-                    val addrs = valid.mapNotNull { ip ->
-                        try { InetAddress.getByName(ip) } catch (_: Exception) { null }
-                    }
-                    if (addrs.isNotEmpty()) {
-                        cleanDnsCache[key] = addrs
-                        return addrs
-                    }
+                val addrs = toValidAddresses(ips)
+                if (addrs.isNotEmpty()) {
+                    cleanDnsCache[key] = addrs
+                    return addrs
                 }
             }
             return Dns.SYSTEM.lookup(hostname)
+        }
+
+        private fun toValidAddresses(ips: List<String>): List<InetAddress> {
+            return ips
+                .filter { !it.startsWith("0.") && !it.startsWith("127.") && !it.startsWith("10.") }
+                .mapNotNull { ip -> try { InetAddress.getByName(ip) } catch (_: Exception) { null } }
+        }
+
+        private fun queryDohIpv4(url: String, queryWire: ByteArray): List<String> {
+            return try {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/dns-message")
+                    .post(queryWire.toRequestBody(dnsMediaType))
+                    .build()
+                dohBootstrapClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return emptyList()
+                    val body = resp.body?.bytes() ?: return emptyList()
+                    DnsCodec.parseAnswerIpv4s(body)
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
 
         private fun queryUdpIpv4(serverIp: String, queryWire: ByteArray): List<String> {

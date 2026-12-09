@@ -20,6 +20,8 @@ static int proxy_running = 0;
 
 /* Local SmartDNS UDP/TCP port (0 = disabled, 1053 when DNS+DPI simultaneous mode is active) */
 static volatile int g_local_dns_port = 0;
+/* Drop outbound UDP:443 (QUIC) so YouTube / Chrome fall back to TCP:443 where ByeDPI TLS desync works */
+static volatile int g_block_quic = 0;
 
 #define MAX_TRACKED_FDS 4096
 static volatile uint8_t g_fd_dns_octet[MAX_TRACKED_FDS];
@@ -117,8 +119,31 @@ static void rewrite_dns_inbound(int fd, struct sockaddr *addr, socklen_t *addr_l
     }
 }
 
+static int is_udp_quic_443(int fd, const struct sockaddr *addr, socklen_t addr_len) {
+    if (!g_block_quic || !addr) return 0;
+    uint16_t port = 0;
+    if (addr->sa_family == AF_INET && addr_len >= (socklen_t) sizeof(struct sockaddr_in)) {
+        port = ntohs(((const struct sockaddr_in *) addr)->sin_port);
+    } else if (addr->sa_family == AF_INET6 && addr_len >= (socklen_t) sizeof(struct sockaddr_in6)) {
+        port = ntohs(((const struct sockaddr_in6 *) addr)->sin6_port);
+    } else {
+        return 0;
+    }
+    if (port != 443) return 0;
+    int stype = 0;
+    socklen_t slen = (socklen_t) sizeof(stype);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 && stype == SOCK_DGRAM) {
+        return 1;
+    }
+    return 0;
+}
+
 ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags,
                       const struct sockaddr *addr, socklen_t addr_len) {
+    if (is_udp_quic_443(fd, addr, addr_len)) {
+        errno = ECONNREFUSED;
+        return -1;
+    }
     struct sockaddr_storage ss;
     socklen_t new_len = 0;
     if (rewrite_dns_outbound(fd, addr, addr_len, &ss, &new_len)) {
@@ -137,6 +162,10 @@ ssize_t __wrap_recvfrom(int fd, void *buf, size_t n, int flags,
 }
 
 int __wrap_connect(int fd, const struct sockaddr *addr, socklen_t addr_len) {
+    if (is_udp_quic_443(fd, addr, addr_len)) {
+        errno = ECONNREFUSED;
+        return -1;
+    }
     struct sockaddr_storage ss;
     socklen_t new_len = 0;
     if (rewrite_dns_outbound(fd, addr, addr_len, &ss, &new_len)) {
@@ -158,6 +187,15 @@ Java_ru_muratoptimizer_smartdns_dpi_ByeDpiProxy_jniSetLocalDnsPort(
         jint port) {
     g_local_dns_port = (port > 0 && port <= 65535) ? (int) port : 0;
     LOG(LOG_S, "SmartDNS local redirect port set to %d", (int) g_local_dns_port);
+}
+
+JNIEXPORT void JNICALL
+Java_ru_muratoptimizer_smartdns_dpi_ByeDpiProxy_jniSetBlockQuic(
+        __attribute__((unused)) JNIEnv *env,
+        __attribute__((unused)) jobject thiz,
+        jboolean enabled) {
+    g_block_quic = enabled ? 1 : 0;
+    LOG(LOG_S, "QUIC (UDP:443) block set to %d", (int) g_block_quic);
 }
 
 JNIEXPORT jint JNICALL

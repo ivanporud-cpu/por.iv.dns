@@ -74,7 +74,7 @@ data class SettingsSnapshot(
 ) {
     fun tunnelFingerprint(): String {
         val wl = if (useAppWhitelist) whitelistedApps.sorted().joinToString(",") else "ALL"
-        return "dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|wl=$useAppWhitelist:$wl"
+        return "dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|wl=$useAppWhitelist:$wl"
     }
 
     fun activeStrategyOrNull(): StrategyCandidate? {

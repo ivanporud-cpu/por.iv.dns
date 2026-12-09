@@ -139,6 +139,8 @@ object DpiCatalog {
                 "youtu.be",
                 "i.ytimg.com",
                 "youtubei.googleapis.com",
+                "redirector.googlevideo.com",
+                "rr1---sn-ug5onuxaxjvh-n8v6.googlevideo.com",
                 "discord.com",
                 "discord.gg",
                 "discordapp.com",

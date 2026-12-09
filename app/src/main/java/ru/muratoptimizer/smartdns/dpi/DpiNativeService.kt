@@ -84,6 +84,7 @@ open class DpiNativeService : Service() {
         val host = data.getString(DpiProtocol.KEY_HOST) ?: DpiProtocol.VPN_PROXY_HOST
         val port = data.getInt(DpiProtocol.KEY_PORT, DpiProtocol.VPN_PROXY_PORT)
         val dnsRedirectPort = data.getInt(DpiProtocol.KEY_DNS_REDIRECT_PORT, 0)
+        val blockQuic = data.getBoolean(DpiProtocol.KEY_BLOCK_QUIC, false)
         val pfd: ParcelFileDescriptor? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             data.getParcelable(DpiProtocol.KEY_TUN_FD, ParcelFileDescriptor::class.java)
         } else {
@@ -102,6 +103,7 @@ open class DpiNativeService : Service() {
             try {
                 val engine = ByeDpiProxy()
                 engine.setLocalDnsPort(dnsRedirectPort)
+                engine.setBlockQuic(blockQuic)
                 proxy = engine
 
                 proxyThread = thread(name = "ByeDPI-Core", isDaemon = true) {

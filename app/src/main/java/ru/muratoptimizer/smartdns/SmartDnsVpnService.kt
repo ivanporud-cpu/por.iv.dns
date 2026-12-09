@@ -236,6 +236,7 @@ class SmartDnsVpnService : VpnService() {
                 host = DpiProtocol.VPN_PROXY_HOST,
                 port = DpiProtocol.VPN_PROXY_PORT,
                 dnsRedirectPort = DpiProtocol.LOCAL_SMARTDNS_PORT,
+                blockQuic = cfg.blockIpv6OnSmartDns,
                 tunFd = dupFd,
                 timeoutMs = 10_000L
             )
