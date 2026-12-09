@@ -6,6 +6,12 @@ import org.json.JSONObject
 import ru.muratoptimizer.smartdns.dpi.DpiCatalog
 import ru.muratoptimizer.smartdns.dpi.DpiSiteResult
 import ru.muratoptimizer.smartdns.dpi.DpiStrategyResult
+import ru.muratoptimizer.smartdns.telegram.TelegramBotKind
+import ru.muratoptimizer.smartdns.telegram.TelegramBotSource
+import ru.muratoptimizer.smartdns.telegram.TelegramMtprotoProxy
+import ru.muratoptimizer.smartdns.telegram.TelegramProxyCatalog
+import ru.muratoptimizer.smartdns.telegram.TelegramProxyMode
+import ru.muratoptimizer.smartdns.telegram.TelegramSocksProxy
 import java.net.URI
 
 data class RankedIp(
@@ -70,11 +76,14 @@ data class SettingsSnapshot(
     val dpiSitePackId: String = "all_dpi",
     val dpiActivePingMs: Int = 0,
     val useAppWhitelist: Boolean = false,
-    val whitelistedApps: Set<String> = emptySet()
+    val whitelistedApps: Set<String> = emptySet(),
+    val tgProxyMode: String = TelegramProxyMode.AUTO_VPN_TRANSPARENT.code
 ) {
+    fun tgProxyModeEnum(): TelegramProxyMode = TelegramProxyMode.fromCode(tgProxyMode)
+
     fun tunnelFingerprint(): String {
         val wl = if (useAppWhitelist) whitelistedApps.sorted().joinToString(",") else "ALL"
-        return "dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|wl=$useAppWhitelist:$wl"
+        return "dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl"
     }
 
     fun activeStrategyOrNull(): StrategyCandidate? {
@@ -271,6 +280,11 @@ object AppSettings {
     private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id_v1"
     private const val KEY_PROFILES_JSON = "provider_profiles_v1"
 
+    private const val KEY_TG_PROXY_MODE = "tg_proxy_mode_v1"
+    private const val KEY_TG_BOTS_JSON = "tg_bots_v1"
+    private const val KEY_TG_SOCKS_POOL = "tg_socks_pool_v1"
+    private const val KEY_TG_MTPROTO_POOL = "tg_mtproto_pool_v1"
+
     val ANDROID_TELEMETRY_DIRECT = listOf(
         "play.googleapis.com",
         "firebaselogging.googleapis.com",
@@ -424,7 +438,9 @@ object AppSettings {
             dpiSitePackId = (p.getString(KEY_DPI_SITE_PACK, "all_dpi") ?: "all_dpi").trim(),
             dpiActivePingMs = p.getInt(KEY_DPI_PING, 0),
             useAppWhitelist = p.getBoolean(KEY_USE_APP_WHITELIST, false),
-            whitelistedApps = wlApps
+            whitelistedApps = wlApps,
+            tgProxyMode = (p.getString(KEY_TG_PROXY_MODE, TelegramProxyMode.AUTO_VPN_TRANSPARENT.code)
+                ?: TelegramProxyMode.AUTO_VPN_TRANSPARENT.code).trim()
         )
     }
 
@@ -463,6 +479,7 @@ object AppSettings {
             .putInt(KEY_DPI_PING, s.dpiActivePingMs)
             .putBoolean(KEY_USE_APP_WHITELIST, s.useAppWhitelist)
             .putStringSet(KEY_WHITELISTED_APPS, s.whitelistedApps.filter { it != context.packageName }.toSet())
+            .putString(KEY_TG_PROXY_MODE, s.tgProxyMode.trim().ifEmpty { TelegramProxyMode.AUTO_VPN_TRANSPARENT.code })
             .apply()
         syncSettingsToActiveProfile(context, s)
     }
@@ -989,6 +1006,152 @@ object AppSettings {
                         evaluatedAtMs = o.optLong("evalAt", 0L)
                     )
                 )
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    // ==================== TELEGRAM BOTS & PROXY POOLS ====================
+
+    fun loadTelegramBots(context: Context): List<TelegramBotSource> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_TG_BOTS_JSON, "") ?: ""
+        if (raw.isBlank()) return TelegramProxyCatalog.DEFAULT_BOT_SOURCES
+        val out = mutableListOf<TelegramBotSource>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "").trim()
+                val name = o.optString("name", "").trim()
+                val url = o.optString("url", "").trim()
+                if (id.isEmpty() || url.isEmpty()) continue
+                out.add(
+                    TelegramBotSource(
+                        id = id,
+                        name = name.ifEmpty { id },
+                        url = url,
+                        kind = TelegramBotKind.fromCode(o.optString("kind", "socks5")),
+                        enabled = o.optBoolean("enabled", true),
+                        isCustom = o.optBoolean("custom", false)
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        }
+        return if (out.isEmpty()) TelegramProxyCatalog.DEFAULT_BOT_SOURCES else out
+    }
+
+    fun saveTelegramBots(context: Context, bots: List<TelegramBotSource>) {
+        val arr = JSONArray()
+        for (b in bots) {
+            val o = JSONObject()
+            o.put("id", b.id)
+            o.put("name", b.name)
+            o.put("url", b.url)
+            o.put("kind", b.kind.code)
+            o.put("enabled", b.enabled)
+            o.put("custom", b.isCustom)
+            arr.put(o)
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_TG_BOTS_JSON, arr.toString())
+            .apply()
+    }
+
+    fun saveTelegramSocksPool(context: Context, list: List<TelegramSocksProxy>) {
+        val arr = JSONArray()
+        for (p in list.take(25)) {
+            val o = JSONObject()
+            o.put("host", p.host)
+            o.put("port", p.port)
+            o.put("ping", p.pingMs)
+            o.put("src", p.source)
+            o.put("ts", p.lastCheckedMs)
+            arr.put(o)
+        }
+        val pid = getActiveProfileId(context)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(profileKey(KEY_TG_SOCKS_POOL, pid), arr.toString())
+            .apply()
+    }
+
+    fun loadTelegramSocksPool(context: Context): List<TelegramSocksProxy> {
+        val pid = getActiveProfileId(context)
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(profileKey(KEY_TG_SOCKS_POOL, pid), "") ?: ""
+        if (raw.isBlank()) return emptyList()
+        val out = mutableListOf<TelegramSocksProxy>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val h = o.optString("host", "").trim()
+                val pt = o.optInt("port", 0)
+                if (h.isNotEmpty() && pt in 1..65535) {
+                    out.add(
+                        TelegramSocksProxy(
+                            host = h,
+                            port = pt,
+                            pingMs = o.optInt("ping", 9999),
+                            source = o.optString("src", ""),
+                            lastCheckedMs = o.optLong("ts", 0L),
+                            ok = true
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    fun saveTelegramMtprotoPool(context: Context, list: List<TelegramMtprotoProxy>) {
+        val arr = JSONArray()
+        for (p in list.take(25)) {
+            val o = JSONObject()
+            o.put("server", p.server)
+            o.put("port", p.port)
+            o.put("secret", p.secret)
+            o.put("ping", p.pingMs)
+            o.put("src", p.source)
+            arr.put(o)
+        }
+        val pid = getActiveProfileId(context)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(profileKey(KEY_TG_MTPROTO_POOL, pid), arr.toString())
+            .apply()
+    }
+
+    fun loadTelegramMtprotoPool(context: Context): List<TelegramMtprotoProxy> {
+        val pid = getActiveProfileId(context)
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(profileKey(KEY_TG_MTPROTO_POOL, pid), "") ?: ""
+        if (raw.isBlank()) return emptyList()
+        val out = mutableListOf<TelegramMtprotoProxy>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val srv = o.optString("server", "").trim()
+                val pt = o.optInt("port", 0)
+                val sec = o.optString("secret", "").trim()
+                if (srv.isNotEmpty() && pt in 1..65535 && sec.isNotEmpty()) {
+                    out.add(
+                        TelegramMtprotoProxy(
+                            server = srv,
+                            port = pt,
+                            secret = sec,
+                            pingMs = o.optInt("ping", 9999),
+                            source = o.optString("src", ""),
+                            ok = true
+                        )
+                    )
+                }
             }
         } catch (_: Exception) {
         }

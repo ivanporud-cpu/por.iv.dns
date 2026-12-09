@@ -15,6 +15,9 @@ import ru.muratoptimizer.smartdns.dpi.DpiCatalog
 import ru.muratoptimizer.smartdns.dpi.DpiNativeClient
 import ru.muratoptimizer.smartdns.dpi.DpiNativeService
 import ru.muratoptimizer.smartdns.dpi.DpiProtocol
+import ru.muratoptimizer.smartdns.telegram.TelegramLocalSocksRelay
+import ru.muratoptimizer.smartdns.telegram.TelegramProxyCatalog
+import ru.muratoptimizer.smartdns.telegram.TelegramProxyMode
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.ExecutorService
@@ -28,6 +31,7 @@ class SmartDnsVpnService : VpnService() {
     private var readerThread: Thread? = null
     private var workerPool: ExecutorService? = null
     private var localDnsServer: SmartDnsLocalDnsServer? = null
+    private var telegramRelay: TelegramLocalSocksRelay? = null
     private var dpiClient: DpiNativeClient? = null
     private val running = AtomicBoolean(false)
     private val writeLock = Any()
@@ -80,6 +84,15 @@ class SmartDnsVpnService : VpnService() {
             ACTION_CLEAR_CACHE -> {
                 DiagLogger.i("VPN", "Сброс кэша DNS-резолвера")
                 resolver.clearCache()
+                return START_STICKY
+            }
+            ACTION_UPDATE_TG_POOL -> {
+                val freshPool = AppSettings.loadTelegramSocksPool(this)
+                telegramRelay?.updatePool(freshPool)
+                return START_STICKY
+            }
+            ACTION_TG_CHECK_NOW -> {
+                telegramRelay?.triggerImmediateCheck()
                 return START_STICKY
             }
             else -> {
@@ -199,6 +212,18 @@ class SmartDnsVpnService : VpnService() {
         activeTunnelFingerprint = cfg.tunnelFingerprint()
         running.set(true)
 
+        val tgMode = cfg.tgProxyModeEnum()
+        var activeTgRelayPort = 0
+        if (tgMode != TelegramProxyMode.OFF) {
+            val relay = TelegramLocalSocksRelay(this, protectSocket = { sock -> protect(sock) })
+            if (relay.start(tgMode, AppSettings.loadTelegramSocksPool(this))) {
+                telegramRelay = relay
+                if (tgMode == TelegramProxyMode.AUTO_VPN_TRANSPARENT) {
+                    activeTgRelayPort = TelegramProxyCatalog.LOCAL_TRANSPARENT_ROUTER_PORT
+                }
+            }
+        }
+
         val argv = DpiCatalog.buildByeDpiArgv(
             command = cfg.dpiCommand,
             host = DpiProtocol.VPN_PROXY_HOST,
@@ -237,6 +262,7 @@ class SmartDnsVpnService : VpnService() {
                 port = DpiProtocol.VPN_PROXY_PORT,
                 dnsRedirectPort = DpiProtocol.LOCAL_SMARTDNS_PORT,
                 blockQuic = cfg.blockIpv6OnSmartDns,
+                tgRelayPort = activeTgRelayPort,
                 tunFd = dupFd,
                 timeoutMs = 10_000L
             )
@@ -291,6 +317,12 @@ class SmartDnsVpnService : VpnService() {
         tunInterface = pfd
         activeTunnelFingerprint = cfg.tunnelFingerprint()
         running.set(true)
+        if (cfg.tgProxyModeEnum() != TelegramProxyMode.OFF) {
+            val relay = TelegramLocalSocksRelay(this, protectSocket = { sock -> protect(sock) })
+            if (relay.start(cfg.tgProxyModeEnum(), AppSettings.loadTelegramSocksPool(this))) {
+                telegramRelay = relay
+            }
+        }
         VpnStateBus.setRunning(true, dpiActive = false, banner = cfg.activeEngineSummary())
         updateNotification()
         SmartDnsTileService.requestTileRefresh(this)
@@ -346,6 +378,9 @@ class SmartDnsVpnService : VpnService() {
 
         try { localDnsServer?.stop() } catch (_: Exception) {}
         localDnsServer = null
+
+        try { telegramRelay?.stop() } catch (_: Exception) {}
+        telegramRelay = null
 
         try { tunInterface?.close() } catch (_: Exception) {}
         tunInterface = null
@@ -415,6 +450,8 @@ class SmartDnsVpnService : VpnService() {
         const val ACTION_STOP = "ru.muratoptimizer.smartdns.STOP"
         const val ACTION_RELOAD = "ru.muratoptimizer.smartdns.RELOAD"
         const val ACTION_CLEAR_CACHE = "ru.muratoptimizer.smartdns.CLEAR_CACHE"
+        const val ACTION_UPDATE_TG_POOL = "ru.muratoptimizer.smartdns.UPDATE_TG_POOL"
+        const val ACTION_TG_CHECK_NOW = "ru.muratoptimizer.smartdns.TG_CHECK_NOW"
 
         private const val VIRTUAL_CLIENT_IP = "10.215.0.1"
         private const val VIRTUAL_DNS_1 = "10.215.0.2"
@@ -445,6 +482,18 @@ class SmartDnsVpnService : VpnService() {
         fun clearCache(context: Context) {
             if (!VpnStateBus.isRunning()) return
             val i = Intent(context, SmartDnsVpnService::class.java).setAction(ACTION_CLEAR_CACHE)
+            context.startService(i)
+        }
+
+        fun notifyTelegramPoolUpdated(context: Context) {
+            if (!VpnStateBus.isRunning()) return
+            val i = Intent(context, SmartDnsVpnService::class.java).setAction(ACTION_UPDATE_TG_POOL)
+            context.startService(i)
+        }
+
+        fun triggerTelegramCheckNow(context: Context) {
+            if (!VpnStateBus.isRunning()) return
+            val i = Intent(context, SmartDnsVpnService::class.java).setAction(ACTION_TG_CHECK_NOW)
             context.startService(i)
         }
     }

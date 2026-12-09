@@ -42,6 +42,15 @@ import kotlinx.coroutines.withContext
 import ru.muratoptimizer.smartdns.dpi.DpiCatalog
 import ru.muratoptimizer.smartdns.dpi.DpiStrategyResult
 import ru.muratoptimizer.smartdns.dpi.DpiStrategyTester
+import ru.muratoptimizer.smartdns.telegram.TelegramBotKind
+import ru.muratoptimizer.smartdns.telegram.TelegramBotSource
+import ru.muratoptimizer.smartdns.telegram.TelegramMtprotoProxy
+import ru.muratoptimizer.smartdns.telegram.TelegramProxyCatalog
+import ru.muratoptimizer.smartdns.telegram.TelegramProxyMode
+import ru.muratoptimizer.smartdns.telegram.TelegramProxyTester
+import ru.muratoptimizer.smartdns.telegram.TelegramRuntimeSnapshot
+import ru.muratoptimizer.smartdns.telegram.TelegramSocksProxy
+import ru.muratoptimizer.smartdns.telegram.TelegramStateBus
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -64,12 +73,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabBtnAi: TextView
     private lateinit var tabBtnWeb: TextView
     private lateinit var tabBtnDpi: TextView
+    private lateinit var tabBtnTelegram: TextView
     private lateinit var tabBtnSettings: TextView
 
     private lateinit var panelHome: LinearLayout
     private lateinit var panelAi: LinearLayout
     private lateinit var panelWeb: LinearLayout
     private lateinit var panelDpi: LinearLayout
+    private lateinit var panelTelegram: LinearLayout
     private lateinit var panelSettings: LinearLayout
 
     // --- Tab 1: Home ---
@@ -138,6 +149,25 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvDpiActiveCmd: TextView
     private lateinit var tvDpiSitesDetail: TextView
 
+    // --- Tab 5: Telegram Auto-Proxy ---
+    private lateinit var tvTgLiveStatus: TextView
+    private lateinit var btnTgModeVpn: TextView
+    private lateinit var btnTgModeBridge: TextView
+    private lateinit var btnTgModeOff: TextView
+    private lateinit var btnTgOpenBridgeInApp: TextView
+    private lateinit var btnTgOnlyWhitelist: TextView
+    private lateinit var btnTgScanSocks: TextView
+    private lateinit var btnTgCheckNow: TextView
+    private lateinit var pbTgScan: ProgressBar
+    private lateinit var tvTgScanStatus: TextView
+    private lateinit var tvTgSocksPoolList: TextView
+    private lateinit var btnTgScanMtproto: TextView
+    private lateinit var btnTgConnectBestMtproto: TextView
+    private lateinit var spinnerTgMtproto: Spinner
+    private lateinit var tvTgBotsSummary: TextView
+    private lateinit var btnTgDiscoverBots: TextView
+    private lateinit var btnTgManageBots: TextView
+
     // --- Tab 5: Settings ---
     private lateinit var rowWhitelistToggle: LinearLayout
     private lateinit var tvWhitelistState: TextView
@@ -193,6 +223,17 @@ class MainActivity : AppCompatActivity() {
     private val dpiCancelFlag = AtomicBoolean(false)
     private var suppressDpiSpinner: Boolean = false
     private var suppressDpiPackSpinner: Boolean = false
+
+    // --- Telegram Auto-Proxy State ---
+    private var tgBots: List<TelegramBotSource> = emptyList()
+    private var tgSocksPool: List<TelegramSocksProxy> = emptyList()
+    private var tgMtprotoPool: List<TelegramMtprotoProxy> = emptyList()
+    private var tgScanRunning: Boolean = false
+    private val tgCancelFlag = AtomicBoolean(false)
+
+    private val tgStateListener: (TelegramRuntimeSnapshot) -> Unit = { snap ->
+        runOnUiThread { renderTelegramRuntime(snap) }
+    }
 
     // --- Traffic Speed Telemetry ---
     private var lastSampleRx: Long = -1L
@@ -258,6 +299,9 @@ class MainActivity : AppCompatActivity() {
         aiResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.AI), aiSortMode)
         webResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.WEB), webSortMode)
         dpiResults = DpiStrategyTester.sortDpiResults(AppSettings.loadDpiScanResults(this), dpiSortMode)
+        tgBots = AppSettings.loadTelegramBots(this)
+        tgSocksPool = AppSettings.loadTelegramSocksPool(this)
+        tgMtprotoPool = AppSettings.loadTelegramMtprotoPool(this)
 
         DiagLogger.i(
             "APP",
@@ -274,6 +318,7 @@ class MainActivity : AppCompatActivity() {
         renderDnsScanTab(StrategyScope.AI, selectActive = true)
         renderDnsScanTab(StrategyScope.WEB, selectActive = true)
         renderDpiScanTab(selectActive = true)
+        renderTelegramTab()
         renderRuntime(VpnStateBus.snapshot())
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -295,6 +340,7 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         VpnStateBus.addListener(stateListener)
         DiagLogger.addListener(diagListener)
+        TelegramStateBus.addListener(tgStateListener)
         lastSampleRx = TrafficStats.getTotalRxBytes()
         lastSampleTx = TrafficStats.getTotalTxBytes()
         lastSampleTimeMs = System.currentTimeMillis()
@@ -307,12 +353,14 @@ class MainActivity : AppCompatActivity() {
         speedHandler.removeCallbacks(speedTickRunnable)
         VpnStateBus.removeListener(stateListener)
         DiagLogger.removeListener(diagListener)
+        TelegramStateBus.removeListener(tgStateListener)
     }
 
     override fun onDestroy() {
         aiCancelFlag.set(true)
         webCancelFlag.set(true)
         dpiCancelFlag.set(true)
+        tgCancelFlag.set(true)
         uiScope.cancel()
         super.onDestroy()
     }
@@ -330,12 +378,14 @@ class MainActivity : AppCompatActivity() {
         tabBtnAi = findViewById(R.id.tabBtnAi)
         tabBtnWeb = findViewById(R.id.tabBtnWeb)
         tabBtnDpi = findViewById(R.id.tabBtnDpi)
+        tabBtnTelegram = findViewById(R.id.tabBtnTelegram)
         tabBtnSettings = findViewById(R.id.tabBtnSettings)
 
         panelHome = findViewById(R.id.panelHome)
         panelAi = findViewById(R.id.panelAi)
         panelWeb = findViewById(R.id.panelWeb)
         panelDpi = findViewById(R.id.panelDpi)
+        panelTelegram = findViewById(R.id.panelTelegram)
         panelSettings = findViewById(R.id.panelSettings)
 
         // Home
@@ -403,6 +453,25 @@ class MainActivity : AppCompatActivity() {
         spinnerDpiStrategies = findViewById(R.id.spinnerDpiStrategies)
         tvDpiActiveCmd = findViewById(R.id.tvDpiActiveCmd)
         tvDpiSitesDetail = findViewById(R.id.tvDpiSitesDetail)
+
+        // Telegram
+        tvTgLiveStatus = findViewById(R.id.tvTgLiveStatus)
+        btnTgModeVpn = findViewById(R.id.btnTgModeVpn)
+        btnTgModeBridge = findViewById(R.id.btnTgModeBridge)
+        btnTgModeOff = findViewById(R.id.btnTgModeOff)
+        btnTgOpenBridgeInApp = findViewById(R.id.btnTgOpenBridgeInApp)
+        btnTgOnlyWhitelist = findViewById(R.id.btnTgOnlyWhitelist)
+        btnTgScanSocks = findViewById(R.id.btnTgScanSocks)
+        btnTgCheckNow = findViewById(R.id.btnTgCheckNow)
+        pbTgScan = findViewById(R.id.pbTgScan)
+        tvTgScanStatus = findViewById(R.id.tvTgScanStatus)
+        tvTgSocksPoolList = findViewById(R.id.tvTgSocksPoolList)
+        btnTgScanMtproto = findViewById(R.id.btnTgScanMtproto)
+        btnTgConnectBestMtproto = findViewById(R.id.btnTgConnectBestMtproto)
+        spinnerTgMtproto = findViewById(R.id.spinnerTgMtproto)
+        tvTgBotsSummary = findViewById(R.id.tvTgBotsSummary)
+        btnTgDiscoverBots = findViewById(R.id.btnTgDiscoverBots)
+        btnTgManageBots = findViewById(R.id.btnTgManageBots)
 
         // Settings
         rowWhitelistToggle = findViewById(R.id.rowWhitelistToggle)
@@ -556,6 +625,9 @@ class MainActivity : AppCompatActivity() {
         aiResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.AI), aiSortMode)
         webResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.WEB), webSortMode)
         dpiResults = DpiStrategyTester.sortDpiResults(AppSettings.loadDpiScanResults(this), dpiSortMode)
+        tgBots = AppSettings.loadTelegramBots(this)
+        tgSocksPool = AppSettings.loadTelegramSocksPool(this)
+        tgMtprotoPool = AppSettings.loadTelegramMtprotoPool(this)
 
         val curPackIdx = DpiCatalog.SITE_PACKS.indexOfFirst { it.id == settings.dpiSitePackId }.coerceAtLeast(0)
         suppressDpiPackSpinner = true
@@ -567,6 +639,7 @@ class MainActivity : AppCompatActivity() {
         renderDnsScanTab(StrategyScope.AI, selectActive = true)
         renderDnsScanTab(StrategyScope.WEB, selectActive = true)
         renderDpiScanTab(selectActive = true)
+        renderTelegramTab()
         SmartDnsVpnService.reloadConfig(this)
 
         val profName = profiles.firstOrNull { it.id == settings.activeProfileId }?.name ?: profileId
@@ -638,7 +711,46 @@ class MainActivity : AppCompatActivity() {
         tabBtnAi.setOnClickListener { selectTab(1) }
         tabBtnWeb.setOnClickListener { selectTab(2) }
         tabBtnDpi.setOnClickListener { selectTab(3) }
-        tabBtnSettings.setOnClickListener { selectTab(4) }
+        tabBtnTelegram.setOnClickListener { selectTab(4) }
+        tabBtnSettings.setOnClickListener { selectTab(5) }
+
+        btnTgModeVpn.setOnClickListener {
+            updateSettings(settings.copy(tgProxyMode = TelegramProxyMode.AUTO_VPN_TRANSPARENT.code), reloadVpn = true)
+            renderTelegramTab()
+        }
+        btnTgModeBridge.setOnClickListener {
+            updateSettings(settings.copy(tgProxyMode = TelegramProxyMode.LOCAL_BRIDGE.code), reloadVpn = true)
+            renderTelegramTab()
+        }
+        btnTgModeOff.setOnClickListener {
+            updateSettings(settings.copy(tgProxyMode = TelegramProxyMode.OFF.code), reloadVpn = true)
+            renderTelegramTab()
+        }
+        btnTgOpenBridgeInApp.setOnClickListener {
+            openTelegramUri("tg://socks?server=127.0.0.1&port=${TelegramProxyCatalog.LOCAL_SOCKS5_BRIDGE_PORT}")
+        }
+        btnTgOnlyWhitelist.setOnClickListener { applyOnlyTelegramWhitelist() }
+        btnTgScanSocks.setOnClickListener { toggleTgSocksScan() }
+        btnTgCheckNow.setOnClickListener {
+            if (VpnStateBus.isRunning()) {
+                SmartDnsVpnService.triggerTelegramCheckNow(this)
+                Toast.makeText(this, "Запущена проверка активного прокси Telegram…", Toast.LENGTH_SHORT).show()
+            } else {
+                toggleTgSocksScan()
+            }
+        }
+        btnTgScanMtproto.setOnClickListener { runTgMtprotoScan() }
+        btnTgConnectBestMtproto.setOnClickListener {
+            val idx = spinnerTgMtproto.selectedItemPosition
+            val chosen = tgMtprotoPool.getOrNull(idx) ?: tgMtprotoPool.firstOrNull()
+            if (chosen == null) {
+                Toast.makeText(this, "Сначала нажмите «Подобрать MTProto»", Toast.LENGTH_SHORT).show()
+            } else {
+                openTelegramUri(chosen.toTgUri())
+            }
+        }
+        btnTgDiscoverBots.setOnClickListener { runDiscoverTgBots() }
+        btnTgManageBots.setOnClickListener { showManageTgBotsDialog() }
 
         btnPower.setOnClickListener {
             if (VpnStateBus.isRunning()) {
@@ -667,7 +779,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         tvWhitelistBadge.setOnClickListener {
-            selectTab(4)
+            selectTab(5)
             showAppWhitelistPickerDialog()
         }
 
@@ -794,8 +906,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun selectTab(idx: Int) {
         activeTabIndex = idx
-        val tabs = listOf(tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnSettings)
-        val panels = listOf(panelHome, panelAi, panelWeb, panelDpi, panelSettings)
+        val tabs = listOf(tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnSettings)
+        val panels = listOf(panelHome, panelAi, panelWeb, panelDpi, panelTelegram, panelSettings)
         for (i in tabs.indices) {
             tabs[i].setBackgroundResource(if (i == idx) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
             panels[i].visibility = if (i == idx) View.VISIBLE else View.GONE
@@ -926,14 +1038,19 @@ class MainActivity : AppCompatActivity() {
             webResults.firstOrNull { it.strategy.id == settings.activeStrategyId && it.targetResults.isNotEmpty() }
         } else null
 
-        val hasAnyTest = activeDpi != null || activeWeb != null
+        val tgSnap = TelegramStateBus.snapshot()
+        val tgViaAutoProxy = settings.tgProxyModeEnum() != TelegramProxyMode.OFF &&
+            (tgSnap.activeSocks != null || tgSocksPool.isNotEmpty())
+
+        val hasAnyTest = activeDpi != null || activeWeb != null || tgViaAutoProxy
         if (!hasAnyTest) {
-            tvTgYtAccessBadge.text = "Telegram: — · YouTube: — (запустите подбор DPI)"
+            tvTgYtAccessBadge.text = "Telegram: — · YouTube: — (запустите подбор)"
             tvTgYtAccessBadge.setTextColor(Color.parseColor("#93A7C6"))
             return
         }
 
-        val tgOk = (activeDpi?.hasTelegramAccess() == true) ||
+        val tgOk = tgViaAutoProxy ||
+            (activeDpi?.hasTelegramAccess() == true) ||
             (activeWeb?.targetResults?.any { it.ok && (it.host.contains("telegram.org") || it.host.contains("t.me")) } == true)
         val ytOk = (activeDpi?.hasYoutubeAccess() == true) ||
             (activeWeb?.targetResults?.any { it.ok && (it.host.contains("youtube.com") || it.host.contains("youtu.be")) } == true)
@@ -1827,5 +1944,306 @@ class MainActivity : AppCompatActivity() {
             .setMessage("1. Свайпните верхнюю шторку вниз дважды.\n2. Нажмите ✎ («Изменить»).\n3. Перетащите плитку «SmartDNS» наверх.")
             .setPositiveButton("Понятно", null)
             .show()
+    }
+
+    // ==================== ВКЛАДКА TELEGRAM АВТО-ПРОКСИ ====================
+
+    private fun renderTelegramTab() {
+        val mode = settings.tgProxyModeEnum()
+        btnTgModeVpn.setBackgroundResource(if (mode == TelegramProxyMode.AUTO_VPN_TRANSPARENT) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnTgModeBridge.setBackgroundResource(if (mode == TelegramProxyMode.LOCAL_BRIDGE) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnTgModeOff.setBackgroundResource(if (mode == TelegramProxyMode.OFF) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+
+        val socksBots = tgBots.count { it.enabled && it.kind == TelegramBotKind.SOCKS5 }
+        val mtBots = tgBots.count { it.enabled && it.kind == TelegramBotKind.MTPROTO }
+        tvTgBotsSummary.text = "Активных ботов: $socksBots SOCKS5 · $mtBots MTProto (всего ${tgBots.size})"
+
+        if (tgSocksPool.isEmpty()) {
+            tvTgSocksPoolList.text = "Горячий резерв пуст. Нажмите «Подобрать SOCKS5»."
+        } else {
+            val sb = StringBuilder()
+            sb.append("Горячий резерв (${tgSocksPool.size} рабочих к Telegram):\n")
+            for ((idx, p) in tgSocksPool.take(10).withIndex()) {
+                sb.append(" ${idx + 1}. ${p.displayLabel()}\n")
+            }
+            tvTgSocksPoolList.text = sb.toString().trimEnd()
+        }
+
+        val mtLabels = if (tgMtprotoPool.isEmpty()) {
+            listOf("— Нажмите «Подобрать MTProto» выше —")
+        } else {
+            tgMtprotoPool.map { it.displayLabel() }
+        }
+        val mtAdapter = ArrayAdapter(this, R.layout.item_spinner_dark, mtLabels).apply {
+            setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
+        }
+        spinnerTgMtproto.adapter = mtAdapter
+
+        renderTelegramRuntime(TelegramStateBus.snapshot())
+        updateTgYtAccessBadge()
+    }
+
+    private fun renderTelegramRuntime(snap: TelegramRuntimeSnapshot) {
+        val active = snap.activeSocks
+        val mode = settings.tgProxyModeEnum()
+        val text = when {
+            mode == TelegramProxyMode.OFF -> "Режим: Выключен"
+            snap.relayRunning && active != null ->
+                "✓ Активен [${mode.label}]\nПрокси: ${active.displayLabel()} · Резерв: ${snap.poolSize} · Переключений: ${snap.totalSwitches}"
+            snap.relayRunning ->
+                "⟳ ${snap.statusText} (резерв: ${snap.poolSize})"
+            tgSocksPool.isNotEmpty() ->
+                "Готов к работе (${tgSocksPool.size} прокси в резерве). Включите VPN на Главной."
+            else ->
+                "Режим: ${mode.label}. Нажмите «Подобрать SOCKS5» и включите VPN."
+        }
+        tvTgLiveStatus.text = text
+        val color = when {
+            mode == TelegramProxyMode.OFF -> "#93A7C6"
+            snap.relayRunning && active != null -> "#34D399"
+            snap.isChecking -> "#FBBF24"
+            else -> "#38BDF8"
+        }
+        tvTgLiveStatus.setTextColor(Color.parseColor(color))
+        updateTgYtAccessBadge()
+    }
+
+    private fun toggleTgSocksScan() {
+        if (tgScanRunning) {
+            tgCancelFlag.set(true)
+            tvTgScanStatus.text = "Останавливаю подбор…"
+            return
+        }
+        tgScanRunning = true
+        tgCancelFlag.set(false)
+        btnTgScanSocks.text = "■ Остановить"
+        pbTgScan.progress = 0
+        tvTgScanStatus.text = "Загрузка SOCKS5 со всех ботов…"
+
+        val botsSnap = tgBots
+        uiScope.launch {
+            val found = withContext(Dispatchers.IO) {
+                TelegramProxyTester.scanSocks5FromBots(
+                    bots = botsSnap,
+                    cancelFlag = tgCancelFlag,
+                    maxCandidates = 220,
+                    targetWorkingCount = 15,
+                    onProgress = { done, total, msg ->
+                        runOnUiThread {
+                            pbTgScan.progress = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
+                            tvTgScanStatus.text = msg
+                        }
+                    }
+                )
+            }
+            tgScanRunning = false
+            btnTgScanSocks.text = "▶ Подобрать SOCKS5"
+            pbTgScan.progress = 100
+
+            if (found.isNotEmpty()) {
+                tgSocksPool = found
+                AppSettings.saveTelegramSocksPool(this@MainActivity, found)
+                SmartDnsVpnService.notifyTelegramPoolUpdated(this@MainActivity)
+                tvTgScanStatus.text = "✓ Найдено ${found.size} рабочих SOCKS5 к Telegram (лучший: ${found.first().pingMs} мс)"
+                Toast.makeText(this@MainActivity, "✓ Найдено ${found.size} прокси для Telegram!", Toast.LENGTH_SHORT).show()
+            } else {
+                tvTgScanStatus.text = "✖ Рабочих SOCKS5 не найдено — попробуйте «Найти новых ботов» или MTProto"
+            }
+            renderTelegramTab()
+        }
+    }
+
+    private fun runTgMtprotoScan() {
+        if (tgScanRunning) {
+            Toast.makeText(this, "Дождитесь завершения текущего подбора", Toast.LENGTH_SHORT).show()
+            return
+        }
+        tgScanRunning = true
+        tgCancelFlag.set(false)
+        btnTgScanMtproto.text = "Поиск…"
+        pbTgScan.progress = 0
+        tvTgScanStatus.text = "Загрузка MTProto со всех ботов…"
+
+        val botsSnap = tgBots
+        uiScope.launch {
+            val found = withContext(Dispatchers.IO) {
+                TelegramProxyTester.scanMtprotoFromBots(
+                    bots = botsSnap,
+                    cancelFlag = tgCancelFlag,
+                    onProgress = { done, total, msg ->
+                        runOnUiThread {
+                            pbTgScan.progress = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
+                            tvTgScanStatus.text = msg
+                        }
+                    }
+                )
+            }
+            tgScanRunning = false
+            btnTgScanMtproto.text = "▶ Подобрать MTProto"
+            pbTgScan.progress = 100
+
+            if (found.isNotEmpty()) {
+                tgMtprotoPool = found
+                AppSettings.saveTelegramMtprotoPool(this@MainActivity, found)
+                tvTgScanStatus.text = "✓ Найдено ${found.size} живых MTProto-прокси (лучший: ${found.first().pingMs} мс)"
+                Toast.makeText(this@MainActivity, "✓ Найдено ${found.size} MTProto-прокси!", Toast.LENGTH_SHORT).show()
+            } else {
+                tvTgScanStatus.text = "✖ Живых MTProto-прокси не найдено"
+            }
+            renderTelegramTab()
+        }
+    }
+
+    private fun runDiscoverTgBots() {
+        if (tgScanRunning) {
+            Toast.makeText(this, "Дождитесь завершения текущего подбора", Toast.LENGTH_SHORT).show()
+            return
+        }
+        tgScanRunning = true
+        btnTgDiscoverBots.text = "Поиск ботов…"
+        tvTgScanStatus.text = "Поиск свежих репозиториев ботов на GitHub…"
+
+        val currentBots = tgBots
+        uiScope.launch {
+            val discovered = withContext(Dispatchers.IO) {
+                TelegramProxyCatalog.discoverFreshBotsFromInternet(currentBots) { msg ->
+                    runOnUiThread { tvTgScanStatus.text = msg }
+                }
+            }
+            tgScanRunning = false
+            btnTgDiscoverBots.text = "🔎 Найти новых ботов"
+
+            if (discovered.isNotEmpty()) {
+                val merged = (currentBots + discovered).distinctBy { it.url.lowercase() }
+                tgBots = merged
+                AppSettings.saveTelegramBots(this@MainActivity, merged)
+                tvTgScanStatus.text = "✓ Добавлено новых ботов из интернета: ${discovered.size}"
+                Toast.makeText(this@MainActivity, "✓ Найдено новых ботов: ${discovered.size}", Toast.LENGTH_LONG).show()
+            } else {
+                tvTgScanStatus.text = "Новых ботов не найдено (все актуальные уже добавлены)"
+                Toast.makeText(this@MainActivity, "Все актуальные боты уже в списке", Toast.LENGTH_SHORT).show()
+            }
+            renderTelegramTab()
+        }
+    }
+
+    private fun showManageTgBotsDialog() {
+        val list = tgBots.toMutableList()
+        val labels = list.map { "[${it.kind.label}] ${it.name}" }.toTypedArray()
+        val checked = BooleanArray(list.size) { list[it].enabled }
+
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Источники ботов (${list.size})")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                list[which] = list[which].copy(enabled = isChecked)
+            }
+            .setPositiveButton("Сохранить") { _, _ ->
+                tgBots = list
+                AppSettings.saveTelegramBots(this, list)
+                renderTelegramTab()
+            }
+            .setNeutralButton("＋ Свой URL") { _, _ ->
+                showAddCustomTgBotDialog()
+            }
+            .setNegativeButton("Сбросить") { _, _ ->
+                tgBots = TelegramProxyCatalog.DEFAULT_BOT_SOURCES
+                AppSettings.saveTelegramBots(this, tgBots)
+                renderTelegramTab()
+                Toast.makeText(this, "Список ботов сброшен на стандартный", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
+    private fun showAddCustomTgBotDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 20, 40, 10)
+        }
+        val etName = EditText(this).apply {
+            hint = "Название бота (например: Мой SOCKS5)"
+            setSingleLine(true)
+        }
+        val etUrl = EditText(this).apply {
+            hint = "https://raw.githubusercontent.com/.../socks5.txt"
+            setSingleLine(true)
+        }
+        val cbMtproto = CheckBox(this).apply {
+            text = "Это MTProto-список (иначе SOCKS5)"
+        }
+        box.addView(etName)
+        box.addView(etUrl)
+        box.addView(cbMtproto)
+
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Добавить источник бота")
+            .setView(box)
+            .setPositiveButton("Добавить") { _, _ ->
+                val url = etUrl.text.toString().trim()
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    Toast.makeText(this, "Укажите корректный http(s):// URL", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val kind = if (cbMtproto.isChecked) TelegramBotKind.MTPROTO else TelegramBotKind.SOCKS5
+                val name = etName.text.toString().trim().ifEmpty { "Свой ${kind.label}" }
+                val bot = TelegramBotSource(
+                    id = "custom_${System.currentTimeMillis()}",
+                    name = name,
+                    url = url,
+                    kind = kind,
+                    enabled = true,
+                    isCustom = true
+                )
+                tgBots = tgBots + bot
+                AppSettings.saveTelegramBots(this, tgBots)
+                renderTelegramTab()
+                Toast.makeText(this, "✓ Добавлен бот: $name", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun applyOnlyTelegramWhitelist() {
+        val installedTg = TelegramProxyCatalog.KNOWN_TELEGRAM_PACKAGES.filter { pkg ->
+            try {
+                packageManager.getPackageInfo(pkg, 0)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }.toSet()
+
+        if (installedTg.isEmpty()) {
+            Toast.makeText(this, "Telegram не найден автоматически — выберите приложение вручную", Toast.LENGTH_LONG).show()
+            showAppWhitelistPickerDialog()
+            return
+        }
+
+        val alreadyOnlyTg = settings.useAppWhitelist && settings.whitelistedApps == installedTg
+        if (alreadyOnlyTg) {
+            updateSettings(settings.copy(useAppWhitelist = false), reloadVpn = true)
+            Toast.makeText(this, "Белый список выключен (через VPN идёт весь трафик)", Toast.LENGTH_SHORT).show()
+        } else {
+            updateSettings(
+                settings.copy(
+                    useAppWhitelist = true,
+                    whitelistedApps = installedTg,
+                    tgProxyMode = TelegramProxyMode.AUTO_VPN_TRANSPARENT.code
+                ),
+                reloadVpn = true
+            )
+            Toast.makeText(this, "✓ Через VPN идёт только Telegram (${installedTg.size} прил.)", Toast.LENGTH_LONG).show()
+        }
+        renderTelegramTab()
+    }
+
+    private fun openTelegramUri(uriStr: String) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Не удалось открыть Telegram. Скопируйте вручную: $uriStr", Toast.LENGTH_LONG).show()
+        }
     }
 }

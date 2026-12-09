@@ -15,6 +15,7 @@ object DpiProtocol {
     const val KEY_PORT = "port"
     const val KEY_DNS_REDIRECT_PORT = "dns_redirect_port"
     const val KEY_BLOCK_QUIC = "block_quic"
+    const val KEY_TG_RELAY_PORT = "tg_relay_port"
     const val KEY_TUN_FD = "tun_fd"
     const val KEY_ERROR = "error"
 

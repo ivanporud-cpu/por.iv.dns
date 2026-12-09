@@ -15,12 +15,17 @@ class ByeDpiProxy {
         jniSetBlockQuic(enabled)
     }
 
+    fun setTelegramRelayPort(port: Int) {
+        jniSetTelegramRelayPort(port)
+    }
+
     fun startProxy(args: Array<String>): Int = jniStartProxy(args)
 
     fun stopProxy(): Int = jniStopProxy()
 
     private external fun jniSetLocalDnsPort(port: Int)
     private external fun jniSetBlockQuic(enabled: Boolean)
+    private external fun jniSetTelegramRelayPort(port: Int)
     private external fun jniStartProxy(args: Array<String>): Int
     private external fun jniStopProxy(): Int
 }

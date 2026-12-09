@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -22,6 +23,8 @@ static int proxy_running = 0;
 static volatile int g_local_dns_port = 0;
 /* Drop outbound UDP:443 (QUIC) so YouTube / Chrome fall back to TCP:443 where ByeDPI TLS desync works */
 static volatile int g_block_quic = 0;
+/* Local transparent Telegram SOCKS5 router port (0 = disabled, 1083 when AUTO_VPN_TRANSPARENT is active) */
+static volatile int g_tg_relay_port = 0;
 
 #define MAX_TRACKED_FDS 4096
 static volatile uint8_t g_fd_dns_octet[MAX_TRACKED_FDS];
@@ -161,10 +164,110 @@ ssize_t __wrap_recvfrom(int fd, void *buf, size_t n, int flags,
     return r;
 }
 
+static int is_telegram_ipv4_bytes(const uint8_t *b) {
+    /* 149.154.160.0/20 */
+    if (b[0] == 149 && b[1] == 154 && (b[2] & 0xF0) == 160) return 1;
+    /* 91.108.4.0/22, .8.0/22, .12.0/22, .16.0/22, .20.0/22, .56.0/22 */
+    if (b[0] == 91 && b[1] == 108) {
+        uint8_t c = b[2] & 0xFC;
+        if (c == 4 || c == 8 || c == 12 || c == 16 || c == 20 || c == 56) return 1;
+    }
+    /* 95.161.64.0/20 */
+    if (b[0] == 95 && b[1] == 161 && (b[2] & 0xF0) == 64) return 1;
+    /* 185.76.151.0/24 */
+    if (b[0] == 185 && b[1] == 76 && b[2] == 151) return 1;
+    return 0;
+}
+
+static int try_connect_via_tg_relay(int fd, const struct sockaddr *addr, socklen_t addr_len) {
+    int relay_port = g_tg_relay_port;
+    if (relay_port <= 0 || !addr) return -2;
+
+    uint8_t orig_ip[4];
+    uint16_t orig_port = 0;
+    int is_v6 = 0;
+
+    if (addr->sa_family == AF_INET && addr_len >= (socklen_t) sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *in4 = (const struct sockaddr_in *) addr;
+        const uint8_t *b = (const uint8_t *) &in4->sin_addr.s_addr;
+        if (!is_telegram_ipv4_bytes(b)) return -2;
+        memcpy(orig_ip, b, 4);
+        orig_port = ntohs(in4->sin_port);
+    } else if (addr->sa_family == AF_INET6 && addr_len >= (socklen_t) sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *) addr;
+        if (!is_v4_mapped_v6(&in6->sin6_addr)) return -2;
+        const uint8_t *b = in6->sin6_addr.s6_addr + 12;
+        if (!is_telegram_ipv4_bytes(b)) return -2;
+        memcpy(orig_ip, b, 4);
+        orig_port = ntohs(in6->sin6_port);
+        is_v6 = 1;
+    } else {
+        return -2;
+    }
+
+    int stype = 0;
+    socklen_t slen = (socklen_t) sizeof(stype);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0 || stype != SOCK_STREAM) {
+        return -2;
+    }
+
+    struct sockaddr_storage lo;
+    socklen_t lo_len = 0;
+    memset(&lo, 0, sizeof(lo));
+    if (!is_v6) {
+        struct sockaddr_in *lo4 = (struct sockaddr_in *) &lo;
+        lo4->sin_family = AF_INET;
+        lo4->sin_port = htons((uint16_t) relay_port);
+        lo4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        lo_len = (socklen_t) sizeof(struct sockaddr_in);
+    } else {
+        struct sockaddr_in6 *lo6 = (struct sockaddr_in6 *) &lo;
+        lo6->sin6_family = AF_INET6;
+        lo6->sin6_port = htons((uint16_t) relay_port);
+        lo6->sin6_addr.s6_addr[10] = 0xff;
+        lo6->sin6_addr.s6_addr[11] = 0xff;
+        lo6->sin6_addr.s6_addr[12] = 127;
+        lo6->sin6_addr.s6_addr[15] = 1;
+        lo_len = (socklen_t) sizeof(struct sockaddr_in6);
+    }
+
+    int old_flags = fcntl(fd, F_GETFL, 0);
+    if (old_flags >= 0 && (old_flags & O_NONBLOCK)) {
+        fcntl(fd, F_SETFL, old_flags & ~O_NONBLOCK);
+    }
+
+    int rc = __real_connect(fd, (const struct sockaddr *) &lo, lo_len);
+    if (rc == 0) {
+        uint8_t hdr[6];
+        hdr[0] = orig_ip[0];
+        hdr[1] = orig_ip[1];
+        hdr[2] = orig_ip[2];
+        hdr[3] = orig_ip[3];
+        hdr[4] = (uint8_t) ((orig_port >> 8) & 0xFF);
+        hdr[5] = (uint8_t) (orig_port & 0xFF);
+        ssize_t sent = __real_sendto(fd, hdr, 6, MSG_NOSIGNAL, NULL, 0);
+        if (sent != 6) {
+            rc = -1;
+            errno = ECONNRESET;
+        }
+    }
+
+    if (old_flags >= 0 && (old_flags & O_NONBLOCK)) {
+        int saved_err = errno;
+        fcntl(fd, F_SETFL, old_flags);
+        errno = saved_err;
+    }
+    return rc;
+}
+
 int __wrap_connect(int fd, const struct sockaddr *addr, socklen_t addr_len) {
     if (is_udp_quic_443(fd, addr, addr_len)) {
         errno = ECONNREFUSED;
         return -1;
+    }
+    int tg_rc = try_connect_via_tg_relay(fd, addr, addr_len);
+    if (tg_rc != -2) {
+        return tg_rc;
     }
     struct sockaddr_storage ss;
     socklen_t new_len = 0;
@@ -196,6 +299,15 @@ Java_ru_muratoptimizer_smartdns_dpi_ByeDpiProxy_jniSetBlockQuic(
         jboolean enabled) {
     g_block_quic = enabled ? 1 : 0;
     LOG(LOG_S, "QUIC (UDP:443) block set to %d", (int) g_block_quic);
+}
+
+JNIEXPORT void JNICALL
+Java_ru_muratoptimizer_smartdns_dpi_ByeDpiProxy_jniSetTelegramRelayPort(
+        __attribute__((unused)) JNIEnv *env,
+        __attribute__((unused)) jobject thiz,
+        jint port) {
+    g_tg_relay_port = (port > 0 && port <= 65535) ? (int) port : 0;
+    LOG(LOG_S, "Telegram transparent relay port set to %d", (int) g_tg_relay_port);
 }
 
 JNIEXPORT jint JNICALL

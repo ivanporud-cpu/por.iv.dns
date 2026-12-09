@@ -97,6 +97,7 @@ class DpiNativeClient(
         port: Int,
         dnsRedirectPort: Int = 0,
         blockQuic: Boolean = false,
+        tgRelayPort: Int = 0,
         tunFd: ParcelFileDescriptor? = null,
         timeoutMs: Long = 10_000L
     ): Pair<Boolean, String> {
@@ -128,6 +129,7 @@ class DpiNativeClient(
             putInt(DpiProtocol.KEY_PORT, port)
             putInt(DpiProtocol.KEY_DNS_REDIRECT_PORT, dnsRedirectPort)
             putBoolean(DpiProtocol.KEY_BLOCK_QUIC, blockQuic)
+            putInt(DpiProtocol.KEY_TG_RELAY_PORT, tgRelayPort)
             if (tunFd != null) {
                 putParcelable(DpiProtocol.KEY_TUN_FD, tunFd)
             }
