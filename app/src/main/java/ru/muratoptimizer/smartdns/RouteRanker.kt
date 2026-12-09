@@ -60,12 +60,49 @@ object RouteRanker {
             "=== Старт полного подбора [${scope.title}]: стратегий=${allStrategies.size}, целей=${fullTargets.size} ==="
         )
 
+        val directIpsByHost = ConcurrentHashMap<String, Set<String>>()
+        val directSlash24ByHost = ConcurrentHashMap<String, Set<String>>()
+        val knownRelayIps = DnsCatalog.DIRECT_RELAY_SEEDS.map { it.first }.toHashSet()
+
+        // Быстрый базовый снимок прямых (неподменённых) IP через прямой DNS, чтобы отличать реальный SmartDNS-релей от прямых IP
+        val baselinePool = Executors.newFixedThreadPool(minOf(10, maxOf(1, fullTargets.size)))
+        try {
+            val baseTasks = fullTargets.map { target ->
+                Callable {
+                    if (cancelFlag.get()) return@Callable
+                    val ips = LinkedHashSet<String>()
+                    val primary = settings.directUpstreamDns.trim().ifEmpty { "77.88.8.8" }
+                    ips.addAll(resolver.queryDirectIpv4(primary, target.host, 1500))
+                    if (ips.isEmpty() && primary != "8.8.8.8") {
+                        ips.addAll(resolver.queryDirectIpv4("8.8.8.8", target.host, 1500))
+                    }
+                    if (ips.isNotEmpty()) {
+                        directIpsByHost[target.host] = ips.toSet()
+                        directSlash24ByHost[target.host] = ips.mapNotNull { ipToSlash24(it) }.toSet()
+                    }
+                }
+            }
+            baselinePool.invokeAll(baseTasks)
+        } finally {
+            baselinePool.shutdownNow()
+        }
+
+        fun isDirectOriginIp(host: String, ip: String): Boolean {
+            if (ip.isBlank()) return true
+            if (knownRelayIps.contains(ip)) return false
+            if (SmartDnsResolver.isKnownDirectGeoBlockedIp(host, ip)) return true
+            if (directIpsByHost[host]?.contains(ip) == true) return true
+            val p24 = ipToSlash24(ip)
+            if (p24 != null && directSlash24ByHost[host]?.contains(p24) == true) return true
+            return false
+        }
+
         val probeCache = ConcurrentHashMap<String, IpHostProbeOutcome>()
         val probeInflight = ConcurrentHashMap<String, Any>()
 
         fun cachedProbe(target: ProbeTarget, ip: String): IpHostProbeOutcome {
-            if (target.requireSubstituted && SmartDnsResolver.looksGoogle(ip)) {
-                return IpHostProbeOutcome(false, 0, 0, FailureStage.REGION_BLOCK, "прямой IP Google (геоблок РФ)")
+            if (target.requireSubstituted && isDirectOriginIp(target.host, ip)) {
+                return IpHostProbeOutcome(false, 0, 0, FailureStage.REGION_BLOCK, "прямой IP сервиса (геоблок РФ, нужен SmartDNS)")
             }
             val key = "${target.host}|$ip"
             probeCache[key]?.let { return it }
@@ -105,7 +142,7 @@ object RouteRanker {
                             )
                             continue
                         }
-                        val tr = testStrategyOnTarget(strat, target, resolver, { t, ip -> cachedProbe(t, ip) })
+                        val tr = testStrategyOnTarget(strat, target, resolver, { h, ip -> isDirectOriginIp(h, ip) }, { t, ip -> cachedProbe(t, ip) })
                         resMap[target.host] = tr
                         if (tr.ip.isNotEmpty()) {
                             anyDnsOk = true
@@ -175,13 +212,13 @@ object RouteRanker {
                                     FailureStage.NO_ADDRESSES, "таймаут DNS"
                                 )
                             } else {
-                                val fresh = testStrategyOnTarget(strat, target, resolver, { t, ip -> cachedProbe(t, ip) })
+                                val fresh = testStrategyOnTarget(strat, target, resolver, { h, ip -> isDirectOriginIp(h, ip) }, { t, ip -> cachedProbe(t, ip) })
                                 if (fresh.ip.isEmpty()) consecutiveDnsFails++ else consecutiveDnsFails = 0
                                 fresh
                             }
                             tResults.add(tr)
                             if (tr.ok && tr.ip.isNotEmpty()) {
-                                val pinOk = !target.requireSubstituted || !SmartDnsResolver.looksGoogle(tr.ip)
+                                val pinOk = !target.requireSubstituted || !isDirectOriginIp(target.host, tr.ip)
                                 if (pinOk) {
                                     hostPins.add(RankedHost(target.host, listOf(RankedIp(tr.ip, tr.tlsMs.coerceAtLeast(1), strat.name))))
                                 }
@@ -212,7 +249,7 @@ object RouteRanker {
             finalResults.addAll(deepEvaluated)
         }
 
-        buildComboStrategyResult(scope, fullTargets, finalResults)?.let { finalResults.add(it) }
+        buildComboStrategyResult(scope, fullTargets, finalResults, { h, ip -> isDirectOriginIp(h, ip) })?.let { finalResults.add(it) }
 
         val sorted = sortResults(finalResults, StrategySortMode.BY_COVERAGE)
         val elapsedMs = ((System.nanoTime() - tStart) / 1_000_000L).toInt()
@@ -257,7 +294,8 @@ object RouteRanker {
     private fun buildComboStrategyResult(
         scope: StrategyScope,
         targets: List<ProbeTarget>,
-        evaluated: List<StrategyEvalResult>
+        evaluated: List<StrategyEvalResult>,
+        isDirectOriginIp: (String, String) -> Boolean
     ): StrategyEvalResult? {
         val workingNonCombo = evaluated.filter { it.passedCount > 0 && it.strategy.transport != StrategyTransport.MULTI_AUTO }
         if (workingNonCombo.isEmpty()) return null
@@ -285,27 +323,36 @@ object RouteRanker {
                 val tr = ev.targetResults.firstOrNull { it.host == t.host && it.ok && it.ip.isNotEmpty() } ?: continue
                 candidatesForHost.add(Triple(tr, ev.strategy.name, ev.strategy.category))
             }
-            if (candidatesForHost.isNotEmpty()) {
-                val preferSmartRelay = scope == StrategyScope.AI || t.requireSubstituted || isGeoBlockedAiOrMedia(t.host)
-                candidatesForHost.sortWith(
+            val preferSmartRelay = scope == StrategyScope.AI || t.requireSubstituted || isGeoBlockedAiOrMedia(t.host)
+            val filteredCandidates = if (t.requireSubstituted) {
+                candidatesForHost.filter { !isDirectOriginIp(t.host, it.first.ip) }
+            } else {
+                candidatesForHost
+            }
+            if (filteredCandidates.isNotEmpty()) {
+                val rankedCandidates = filteredCandidates.sortedWith(
                     compareBy<Triple<TargetProbeResult, String, String>>(
+                        { if (preferSmartRelay && !isDirectOriginIp(t.host, it.first.ip)) 0 else if (preferSmartRelay) 1 else 0 },
                         { if (preferSmartRelay && isSmartDnsCategory(it.third)) 0 else if (preferSmartRelay) 1 else 0 },
                         { if (it.first.substituted) 0 else 1 },
                         { if (it.first.detail.contains("CF 403", ignoreCase = true)) 1 else 0 },
                         { it.first.tlsMs }
                     )
                 )
-                val best = candidatesForHost.first()
+                val best = rankedCandidates.first()
                 comboTargets.add(best.first.copy(detail = "${best.first.detail} [${best.second}]"))
 
                 val uniqueIps = LinkedHashMap<String, RankedIp>()
-                for ((tr, provName, _) in candidatesForHost) {
+                for ((tr, provName, _) in rankedCandidates) {
+                    if (t.requireSubstituted && isDirectOriginIp(t.host, tr.ip)) continue
                     if (!uniqueIps.containsKey(tr.ip)) {
                         uniqueIps[tr.ip] = RankedIp(tr.ip, tr.tlsMs.coerceAtLeast(1), provName)
                     }
                     if (uniqueIps.size >= 3) break
                 }
-                comboPins.add(RankedHost(t.host, uniqueIps.values.toList()))
+                if (uniqueIps.isNotEmpty()) {
+                    comboPins.add(RankedHost(t.host, uniqueIps.values.toList()))
+                }
             } else {
                 comboTargets.add(
                     TargetProbeResult(t.host, t.label, t.group, false, false, "", 0, 0, 0, FailureStage.TLS, "ни одна стратегия не прошла")
@@ -344,10 +391,17 @@ object RouteRanker {
             h.contains("notion") || h.contains("miro") || h.contains("netflix")
     }
 
+    private fun ipToSlash24(ip: String): String? {
+        val parts = ip.trim().split('.')
+        if (parts.size != 4) return null
+        return "${parts[0]}.${parts[1]}.${parts[2]}"
+    }
+
     private fun testStrategyOnTarget(
         strategy: StrategyCandidate,
         target: ProbeTarget,
         resolver: SmartDnsResolver,
+        isDirectOriginIp: (String, String) -> Boolean,
         cachedProbe: (ProbeTarget, String) -> IpHostProbeOutcome
     ): TargetProbeResult {
         val (ips, dnsMs, dnsErr) = resolver.queryStrategyIpv4(strategy, target.host, DNS_SCAN_TIMEOUT_MS)
@@ -358,7 +412,7 @@ object RouteRanker {
             )
         }
 
-        val ordered = ips.sortedBy { if (!SmartDnsResolver.looksGoogle(it)) 0 else 1 }.take(2)
+        val ordered = ips.sortedBy { if (!isDirectOriginIp(target.host, it)) 0 else 1 }.take(2)
         var bestOutcome: IpHostProbeOutcome? = null
         var bestIp = ordered.first()
 
@@ -366,7 +420,7 @@ object RouteRanker {
             val out = cachedProbe(target, ip)
             if (out.ok) {
                 return TargetProbeResult(
-                    target.host, target.label, target.group, true, !SmartDnsResolver.looksGoogle(ip),
+                    target.host, target.label, target.group, true, !isDirectOriginIp(target.host, ip),
                     ip, dnsMs, out.rttMs, out.httpCode, null, out.detail
                 )
             }
@@ -377,7 +431,7 @@ object RouteRanker {
         }
 
         return TargetProbeResult(
-            target.host, target.label, target.group, false, !SmartDnsResolver.looksGoogle(bestIp),
+            target.host, target.label, target.group, false, !isDirectOriginIp(target.host, bestIp),
             bestIp, dnsMs, bestOutcome?.rttMs ?: 0, bestOutcome?.httpCode ?: 0,
             bestOutcome?.stage ?: FailureStage.TCP, bestOutcome?.detail ?: "недоступен"
         )
@@ -447,6 +501,8 @@ object RouteRanker {
                 return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.REGION_BLOCK, detail = "HTTP 451 (геоблок)")
             }
             if (location.contains("/available-regions") || location.contains("/sorry") ||
+                location.contains("/unavailable") || location.contains("/unsupported") ||
+                location.contains("/not-available") || location.contains("/blocked") ||
                 location.contains("blockpage") || location.contains("rkn") || location.contains("forbidden")
             ) {
                 return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.REGION_BLOCK, detail = "редирект ${location.substringBefore('?').take(40)}")

@@ -4,13 +4,19 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import ru.muratoptimizer.smartdns.dpi.DpiCatalog
 import ru.muratoptimizer.smartdns.dpi.DpiNativeClient
 import ru.muratoptimizer.smartdns.dpi.DpiNativeService
@@ -37,6 +43,10 @@ class SmartDnsVpnService : VpnService() {
     private val running = AtomicBoolean(false)
     private val vpnGeneration = AtomicInteger(0)
     private val writeLock = Any()
+    private var wakeReceiver: BroadcastReceiver? = null
+    private var defaultNetCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var lastWakeRefreshMs: Long = 0L
 
     @Volatile
     private var currentSettings: SettingsSnapshot? = null
@@ -95,10 +105,13 @@ class SmartDnsVpnService : VpnService() {
                 return START_STICKY
             }
             ACTION_TG_CHECK_NOW -> {
-                telegramRelay?.triggerImmediateCheck()
+                telegramRelay?.triggerImmediateCheck(bypassCooldown = true)
                 return START_STICKY
             }
             else -> {
+                if (intent == null || intent.action == VpnService.SERVICE_INTERFACE) {
+                    DiagLogger.i("VPN", "Старт VPN от системы (Always-on VPN / перезапуск сервиса)")
+                }
                 val cfg = AppSettings.load(this)
                 val pins = AppSettings.loadRankedRoutes(this)
                 currentSettings = cfg
@@ -158,12 +171,76 @@ class SmartDnsVpnService : VpnService() {
         val cfg = currentSettings ?: AppSettings.load(this)
         val gen = vpnGeneration.incrementAndGet()
         startForegroundSafe()
+        registerWakeAndNetworkWatchers()
 
         if (cfg.dpiEnabled) {
             startSimultaneousDpiAndDns(cfg, gen)
         } else {
             startDnsOnlyVpn(cfg, gen)
         }
+    }
+
+    private fun registerWakeAndNetworkWatchers() {
+        if (wakeReceiver == null) {
+            val r = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    val act = intent?.action ?: return
+                    if (act == Intent.ACTION_SCREEN_ON || act == Intent.ACTION_USER_PRESENT) {
+                        onDeviceWakeOrNetworkReturn(act)
+                    }
+                }
+            }
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            try {
+                ContextCompat.registerReceiver(this, r, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+                wakeReceiver = r
+            } catch (_: Exception) {
+            }
+        }
+        if (defaultNetCallback == null) {
+            try {
+                val cm = getSystemService(ConnectivityManager::class.java)
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        val caps = try { cm?.getNetworkCapabilities(network) } catch (_: Exception) { null }
+                        if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            onDeviceWakeOrNetworkReturn("NETWORK_AVAILABLE")
+                        }
+                    }
+                }
+                cm?.registerDefaultNetworkCallback(cb)
+                defaultNetCallback = cb
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun unregisterWakeAndNetworkWatchers() {
+        wakeReceiver?.let {
+            try { unregisterReceiver(it) } catch (_: Exception) {}
+        }
+        wakeReceiver = null
+        defaultNetCallback?.let { cb ->
+            try {
+                val cm = getSystemService(ConnectivityManager::class.java)
+                cm?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        defaultNetCallback = null
+    }
+
+    private fun onDeviceWakeOrNetworkReturn(reason: String) {
+        if (!running.get()) return
+        val now = System.currentTimeMillis()
+        if (now - lastWakeRefreshMs < 10_000L) return
+        lastWakeRefreshMs = now
+        DiagLogger.i("VPN", "Пробуждение/сеть ($reason) — обновляю DNS-кэш и проверяю Telegram-прокси")
+        resolver.clearCache()
+        telegramRelay?.triggerImmediateCheck(bypassCooldown = false)
     }
 
     /**
@@ -386,6 +463,7 @@ class SmartDnsVpnService : VpnService() {
         vpnGeneration.incrementAndGet()
         running.set(false)
         activeTunnelFingerprint = ""
+        unregisterWakeAndNetworkWatchers()
 
         val c = dpiClient
         dpiClient = null

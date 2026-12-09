@@ -749,7 +749,7 @@ object AppSettings {
                     val rtt = ipObj.optInt("rttMs", 0)
                     val prov = ipObj.optString("provider", "ranked")
                     if (ip.isNotEmpty()) {
-                        if (SmartDnsResolver.isGoogleAiRelayHost(host) && SmartDnsResolver.looksGoogle(ip)) {
+                        if (SmartDnsResolver.isKnownDirectGeoBlockedIp(host, ip)) {
                             continue
                         }
                         ips.add(RankedIp(ip, rtt, prov))

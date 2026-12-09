@@ -248,6 +248,13 @@ class MainActivity : AppCompatActivity() {
     private var pendingInstallApk: File? = null
     private var updateBusy: Boolean = false
 
+    // --- TV Auto-Start & Permission Wizard ---
+    private var pendingAutoMinimize: Boolean = false
+    private var autoStartWizardActive: Boolean = false
+    private var autoStartVpnStepDone: Boolean = false
+    private var autoStartBatteryStepDone: Boolean = false
+    private var autoStartOverlayStepDone: Boolean = false
+
     private val speedTickRunnable = object : Runnable {
         override fun run() {
             updateTrafficTelemetry()
@@ -268,6 +275,27 @@ class MainActivity : AppCompatActivity() {
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
+
+    private val autoStartVpnPermLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK && !VpnStateBus.isRunning()) {
+            SmartDnsVpnService.startService(this)
+        }
+        renderSettings()
+        if (autoStartWizardActive) {
+            continueAutoStartPermissionWizard()
+        }
+    }
+
+    private val autoStartSettingsLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        renderSettings()
+        if (autoStartWizardActive) {
+            continueAutoStartPermissionWizard()
+        }
+    }
 
     private val unknownSourcesLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -330,11 +358,37 @@ class MainActivity : AppCompatActivity() {
 
         btnPower.post { btnPower.requestFocus() }
 
-        if (intent?.getBooleanExtra("auto_start_vpn", false) == true && !VpnStateBus.isRunning()) {
-            requestStartVpn()
-        }
+        handleAutoStartIntent(intent, allowFromSetting = true)
 
         maybeAutoCheckGithubUpdate()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAutoStartIntent(intent, allowFromSetting = false)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        renderSettings()
+    }
+
+    private fun handleAutoStartIntent(launchIntent: Intent?, allowFromSetting: Boolean) {
+        val explicitAutoStart = launchIntent?.getBooleanExtra("auto_start_vpn", false) == true
+        if (launchIntent?.getBooleanExtra("auto_minimize", false) == true) {
+            pendingAutoMinimize = true
+        }
+        val shouldConnect = explicitAutoStart || (allowFromSetting && settings.autoStartOnBoot)
+        if (shouldConnect && !VpnStateBus.isRunning()) {
+            DiagLogger.i("APP", "Автоподключение при запуске (explicit=$explicitAutoStart, tv=${isTelevision()}, minimize=$pendingAutoMinimize)")
+            requestStartVpn()
+        } else if (pendingAutoMinimize && VpnStateBus.isRunning()) {
+            pendingAutoMinimize = false
+            btnPower.postDelayed({
+                if (!isFinishing && !isDestroyed) moveTaskToBack(true)
+            }, 400L)
+        }
     }
 
     override fun onStart() {
@@ -897,7 +951,7 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "DNS-стратегия и пины сброшены на авто-DoH", Toast.LENGTH_SHORT).show()
         }
         rowCustomDomains.setOnClickListener { showDomainsAndPacksDialog() }
-        rowAutoBoot.setOnClickListener { updateSettings(settings.copy(autoStartOnBoot = !settings.autoStartOnBoot)) }
+        rowAutoBoot.setOnClickListener { onAutoBootRowClicked() }
         rowIpv6Block.setOnClickListener { updateSettings(settings.copy(blockIpv6OnSmartDns = !settings.blockIpv6OnSmartDns)) }
         rowQuickTile.setOnClickListener { onQuickTileRowClicked() }
         rowUpdates.setOnClickListener { showUpdateMenuDialog() }
@@ -1001,7 +1055,19 @@ class MainActivity : AppCompatActivity() {
         setToggleLabel(tvGeohideState, settings.useGeohide)
         setToggleLabel(tvBezmezhauState, settings.useBezmezhau)
         setToggleLabel(tvDnsAiState, settings.useDnsAi)
-        setToggleLabel(tvAutoBootState, settings.autoStartOnBoot)
+        if (!settings.autoStartOnBoot) {
+            tvAutoBootState.text = "ВЫКЛ"
+            tvAutoBootState.setTextColor(Color.parseColor("#667B9C"))
+        } else {
+            val perm = AutoStartHelper.checkPermissions(this)
+            if (perm.isFullyReady()) {
+                tvAutoBootState.text = "ВКЛ · ГОТОВО"
+                tvAutoBootState.setTextColor(Color.parseColor("#34D399"))
+            } else {
+                tvAutoBootState.text = "ВКЛ · НУЖНЫ ПРАВА"
+                tvAutoBootState.setTextColor(Color.parseColor("#FBBF24"))
+            }
+        }
         setToggleLabel(tvIpv6State, settings.blockIpv6OnSmartDns)
 
         tvCustomDohVal.text = settings.customDohUrl.ifBlank { "Не задан (нажмите, чтобы указать)" }
@@ -1114,6 +1180,14 @@ class MainActivity : AppCompatActivity() {
                 wasVpnRunningForTraffic = true
                 sessionBaseRx = TrafficStats.getTotalRxBytes()
                 sessionBaseTx = TrafficStats.getTotalTxBytes()
+            }
+            if (pendingAutoMinimize) {
+                pendingAutoMinimize = false
+                btnPower.postDelayed({
+                    if (!isFinishing && !isDestroyed && VpnStateBus.isRunning()) {
+                        moveTaskToBack(true)
+                    }
+                }, 600L)
             }
             btnPower.setBackgroundResource(R.drawable.bg_power_on)
             tvPowerTitle.text = "${snap.activeModeBanner.uppercase(Locale.ROOT)} АКТИВЕН"
@@ -1951,6 +2025,177 @@ class MainActivity : AppCompatActivity() {
                 InstallLaunchStatus.FAILED -> showNotice("✖ Ошибка запуска установщика: $launchErr", "#F87171")
             }
         }
+    }
+
+    private fun onAutoBootRowClicked() {
+        if (settings.autoStartOnBoot) {
+            val perm = AutoStartHelper.checkPermissions(this)
+            if (!perm.isFullyReady()) {
+                showAutoStartPermissionsDialog(allowDisable = true)
+            } else {
+                autoStartWizardActive = false
+                AutoStartHelper.cancelBootNetworkRetryJob(this)
+                updateSettings(settings.copy(autoStartOnBoot = false), reloadVpn = false)
+                Toast.makeText(this, "Автозапуск и автоподключение выключены", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        // Включаем автозапуск и сразу переводим пользователя на нужные экраны разрешений
+        updateSettings(settings.copy(autoStartOnBoot = true), reloadVpn = false)
+        startAutoStartPermissionWizard()
+    }
+
+    private fun startAutoStartPermissionWizard() {
+        autoStartWizardActive = true
+        autoStartVpnStepDone = false
+        autoStartBatteryStepDone = false
+        autoStartOverlayStepDone = false
+        continueAutoStartPermissionWizard()
+    }
+
+    private fun continueAutoStartPermissionWizard() {
+        val perm = AutoStartHelper.checkPermissions(this)
+
+        // Шаг 1: системное разрешение VPN (без него фоновый запуск после включения ТВ невозможен)
+        if (!perm.vpnGranted && !autoStartVpnStepDone) {
+            autoStartVpnStepDone = true
+            val prep = try { VpnService.prepare(this) } catch (_: Exception) { null }
+            if (prep != null) {
+                Toast.makeText(
+                    this,
+                    "Разрешите создание VPN — нужно для автоподключения при включении ТВ",
+                    Toast.LENGTH_LONG
+                ).show()
+                try {
+                    autoStartVpnPermLauncher.launch(prep)
+                    return
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        // Шаг 2: отключение оптимизации батареи (чтобы Android TV не блокировал автостарт в фоне)
+        if (!perm.batteryIgnored && !autoStartBatteryStepDone) {
+            autoStartBatteryStepDone = true
+            Toast.makeText(
+                this,
+                "Разрешите работу без ограничений батареи для SmartDNS",
+                Toast.LENGTH_LONG
+            ).show()
+            try {
+                autoStartSettingsLauncher.launch(AutoStartHelper.buildBatterySettingsIntent(this))
+                return
+            } catch (_: Exception) {
+                try {
+                    autoStartSettingsLauncher.launch(AutoStartHelper.buildAppDetailsIntent(this))
+                    return
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        // Шаг 3: разрешение «Поверх других окон» (на Android TV 10+ гарантирует запуск из фона при старте ТВ)
+        if (perm.needsOverlayForBackground() && !perm.overlayGranted && !autoStartOverlayStepDone) {
+            autoStartOverlayStepDone = true
+            Toast.makeText(
+                this,
+                "Включите «Поверх других окон» для SmartDNS (гарантирует автостарт на ТВ)",
+                Toast.LENGTH_LONG
+            ).show()
+            try {
+                autoStartSettingsLauncher.launch(AutoStartHelper.buildOverlayIntent(this))
+                return
+            } catch (_: Exception) {
+            }
+        }
+
+        autoStartWizardActive = false
+        renderSettings()
+
+        val finalPerm = AutoStartHelper.checkPermissions(this)
+        if (finalPerm.isFullyReady()) {
+            val msg = "✓ Автозапуск настроен! При включении ТВ подключение стартует автоматически."
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            showNotice(msg, "#34D399")
+            if (!VpnStateBus.isRunning()) {
+                requestStartVpn()
+            }
+        } else {
+            showAutoStartPermissionsDialog(allowDisable = true)
+        }
+    }
+
+    private fun showAutoStartPermissionsDialog(allowDisable: Boolean) {
+        val perm = AutoStartHelper.checkPermissions(this)
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+
+        if (perm.vpnGranted) {
+            items.add("✓ Разрешение VPN выдано" to {
+                Toast.makeText(this, "Разрешение VPN уже активно", Toast.LENGTH_SHORT).show()
+            })
+        } else {
+            items.add("✖ Разрешение VPN — нажать и выдать" to {
+                val prep = try { VpnService.prepare(this) } catch (_: Exception) { null }
+                if (prep != null) {
+                    try { autoStartVpnPermLauncher.launch(prep) } catch (_: Exception) {}
+                }
+            })
+        }
+
+        if (perm.batteryIgnored) {
+            items.add("✓ Работа в фоне (батарея) разрешена" to {
+                Toast.makeText(this, "Ограничения батареи уже сняты", Toast.LENGTH_SHORT).show()
+            })
+        } else {
+            items.add("✖ Батарея / фон — открыть настройки" to {
+                try { autoStartSettingsLauncher.launch(AutoStartHelper.buildBatterySettingsIntent(this)) } catch (_: Exception) {}
+            })
+        }
+
+        if (perm.needsOverlayForBackground()) {
+            if (perm.overlayGranted) {
+                items.add("✓ Поверх других окон разрешено" to {
+                    Toast.makeText(this, "Разрешение «Поверх других окон» уже выдано", Toast.LENGTH_SHORT).show()
+                })
+            } else {
+                items.add("✖ Поверх других окон — открыть настройки" to {
+                    try { autoStartSettingsLauncher.launch(AutoStartHelper.buildOverlayIntent(this)) } catch (_: Exception) {}
+                })
+            }
+        }
+
+        if (perm.hasVpnSettingsScreen) {
+            items.add("🛡 Настройки VPN Android (Постоянный VPN)" to {
+                try { autoStartSettingsLauncher.launch(AutoStartHelper.buildVpnSettingsIntent(this)) } catch (_: Exception) {}
+            })
+        }
+        items.add("⚙ Настройки приложения (Автозапуск / Питание)" to {
+            try { autoStartSettingsLauncher.launch(AutoStartHelper.buildAppDetailsIntent(this)) } catch (_: Exception) {}
+        })
+
+        val title = if (perm.isFullyReady()) {
+            "Автозапуск ТВ: все права выданы ✓"
+        } else {
+            "Разрешения для автозапуска ТВ"
+        }
+
+        val b = AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle(title)
+            .setItems(items.map { it.first }.toTypedArray()) { _, which ->
+                items.getOrNull(which)?.second?.invoke()
+            }
+            .setPositiveButton("Готово", null)
+
+        if (allowDisable) {
+            b.setNegativeButton("Выключить автозапуск") { _, _ ->
+                autoStartWizardActive = false
+                AutoStartHelper.cancelBootNetworkRetryJob(this)
+                updateSettings(settings.copy(autoStartOnBoot = false), reloadVpn = false)
+                Toast.makeText(this, "Автозапуск выключен", Toast.LENGTH_SHORT).show()
+            }
+        }
+        b.show()
     }
 
     private fun onQuickTileRowClicked() {

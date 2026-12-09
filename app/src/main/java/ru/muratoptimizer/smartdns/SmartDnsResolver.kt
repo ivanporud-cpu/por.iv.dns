@@ -223,6 +223,17 @@ class SmartDnsResolver(
         }
     }
 
+    fun queryDirectIpv4(
+        dnsServerIp: String,
+        host: String,
+        timeoutMs: Int = 1800
+    ): List<String> {
+        val targetDns = dnsServerIp.trim().ifEmpty { "77.88.8.8" }
+        val qWire = DnsCodec.buildQueryPacket(host, DnsCodec.TYPE_A)
+        val (resp, _) = queryUdpRaw(targetDns, qWire, timeoutMs)
+        return if (resp != null) DnsCodec.parseAnswerIpv4s(resp) else emptyList()
+    }
+
     fun resolvePacket(queryWire: ByteArray, settings: SettingsSnapshot): ByteArray {
         val q = DnsCodec.parseQuestion(queryWire) ?: return DnsCodec.buildServFailResponse(queryWire)
         val host = q.qName
@@ -398,8 +409,10 @@ class SmartDnsResolver(
     private fun tryResolveFromPins(host: String, queryWire: ByteArray): ByteArray? {
         val exact = pinnedRoutes[host]
         if (exact != null && exact.ips.isNotEmpty()) {
-            val aliveIps = exact.ips.map { it.ip }.filter { isIpAlive(it) }
-            val chosen = if (aliveIps.isNotEmpty()) aliveIps else exact.ips.map { it.ip }
+            val safeIps = exact.ips.map { it.ip }.filter { !isKnownDirectGeoBlockedIp(host, it) }
+            if (safeIps.isEmpty()) return null
+            val aliveIps = safeIps.filter { isIpAlive(it) }
+            val chosen = if (aliveIps.isNotEmpty()) aliveIps else safeIps
             val wire = DnsCodec.buildSyntheticAResponse(queryWire, chosen, ttlSec = 90)
             VpnStateBus.recordEvent(host, DnsCodec.TYPE_A, "PIN", chosen.first(), 0, true, fromCache = true)
             return DnsCodec.rewriteTxId(wire, queryWire)
@@ -636,11 +649,50 @@ class SmartDnsResolver(
                 (parts[3].toLongOrNull() ?: 0L)
         }
 
-        fun looksGoogle(ip: String): Boolean {
+        private val ANTHROPIC_V4_CIDRS: List<Pair<Long, Long>> = listOf(
+            "160.79.104.0" to 23
+        ).map { (ip, prefix) ->
+            val mask = if (prefix == 0) 0L else (-1L shl (32 - prefix)) and 0xFFFFFFFFL
+            (ipv4ToLong(ip) and mask) to mask
+        }
+
+        private val CLOUDFLARE_V4_CIDRS: List<Pair<Long, Long>> = listOf(
+            "104.16.0.0" to 12,
+            "162.158.0.0" to 15,
+            "172.64.0.0" to 13,
+            "188.114.96.0" to 22
+        ).map { (ip, prefix) ->
+            val mask = if (prefix == 0) 0L else (-1L shl (32 - prefix)) and 0xFFFFFFFFL
+            (ipv4ToLong(ip) and mask) to mask
+        }
+
+        private fun matchesCidrs(ip: String, cidrs: List<Pair<Long, Long>>): Boolean {
             val v = ipv4ToLong(ip)
             if (v == 0L) return false
-            for ((net, mask) in GOOGLE_V4_CIDRS) {
+            for ((net, mask) in cidrs) {
                 if ((v and mask) == net) return true
+            }
+            return false
+        }
+
+        fun looksGoogle(ip: String): Boolean = matchesCidrs(ip, GOOGLE_V4_CIDRS)
+
+        fun looksAnthropicDirect(ip: String): Boolean = matchesCidrs(ip, ANTHROPIC_V4_CIDRS)
+
+        fun looksCloudflare(ip: String): Boolean = matchesCidrs(ip, CLOUDFLARE_V4_CIDRS)
+
+        fun isKnownDirectGeoBlockedIp(host: String, ip: String): Boolean {
+            val h = host.lowercase().trimEnd('.')
+            if (isGoogleAiRelayHost(h) && looksGoogle(ip)) return true
+            if (SettingsSnapshot.matchesAny(h, AppSettings.PACK_CLAUDE)) {
+                if (looksAnthropicDirect(ip) || looksCloudflare(ip)) return true
+            }
+            if (SettingsSnapshot.matchesAny(h, AppSettings.PACK_OPENAI) ||
+                h == "grok.com" || h.endsWith(".grok.com") ||
+                h == "x.ai" || h.endsWith(".x.ai") ||
+                h == "perplexity.ai" || h.endsWith(".perplexity.ai")
+            ) {
+                if (looksCloudflare(ip)) return true
             }
             return false
         }

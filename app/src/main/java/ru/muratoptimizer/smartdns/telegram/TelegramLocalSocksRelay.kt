@@ -39,18 +39,24 @@ class TelegramLocalSocksRelay(
     companion object {
         private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
         private const val WATCHDOG_INTERVAL_SEC = 30L
+        private const val WATCHDOG_MAX_OK_PING_MS = 5_500
+        private const val IMMEDIATE_CHECK_COOLDOWN_MS = 5_000L
         private const val FIRST_RESPONSE_TIMEOUT_MS = 6_000L
         private const val MID_SESSION_STALL_MS = 12_000L
         private const val PROXY_BAN_MS = 120_000L
         private const val RECENT_DATA_GRACE_MS = 20_000L
         private const val MAX_CONSECUTIVE_DATA_FAILS = 2
+        private const val MAX_CONSECUTIVE_CONNECT_FAILS = 2
     }
 
     private val running = AtomicBoolean(false)
     private val refreshing = AtomicBoolean(false)
+    private val checkQueued = AtomicBoolean(false)
     private val switchCounter = AtomicInteger(0)
     private val consecutiveDataFails = AtomicInteger(0)
+    private val consecutiveConnectFails = AtomicInteger(0)
     private val lastRealDataOkMs = AtomicLong(0L)
+    private val lastWatchdogDoneMs = AtomicLong(0L)
     private val activeConfirmed = AtomicBoolean(false)
 
     private val switchLock = Any()
@@ -189,8 +195,25 @@ class TelegramLocalSocksRelay(
         }
     }
 
-    fun triggerImmediateCheck() {
-        watchdog?.execute { runWatchdogTick(forceRefreshIfEmpty = true, forceProbe = true) }
+    fun triggerImmediateCheck(bypassCooldown: Boolean = false) {
+        if (!running.get()) return
+        val now = System.currentTimeMillis()
+        if (!bypassCooldown && activeProxy != null && activeConfirmed.get() &&
+            (now - lastWatchdogDoneMs.get()) < IMMEDIATE_CHECK_COOLDOWN_MS
+        ) {
+            return
+        }
+        if (!checkQueued.compareAndSet(false, true)) return
+        try {
+            watchdog?.execute {
+                checkQueued.set(false)
+                if (running.get()) {
+                    runWatchdogTick(forceRefreshIfEmpty = true, forceProbe = true)
+                }
+            } ?: checkQueued.set(false)
+        } catch (_: Exception) {
+            checkQueued.set(false)
+        }
     }
 
     private fun isBanned(proxy: TelegramSocksProxy, now: Long = System.currentTimeMillis()): Boolean {
@@ -235,6 +258,7 @@ class TelegramLocalSocksRelay(
             if (activeProxy?.key() == failed.key()) {
                 activeProxy = null
                 consecutiveDataFails.set(0)
+                consecutiveConnectFails.set(0)
                 activeConfirmed.set(false)
                 wasActive = true
             }
@@ -248,15 +272,27 @@ class TelegramLocalSocksRelay(
         return wasActive
     }
 
-    private fun promoteActiveProxy(proxy: TelegramSocksProxy, reason: String, confirmed: Boolean = false) {
+    private fun promoteActiveProxy(
+        proxy: TelegramSocksProxy,
+        reason: String,
+        confirmed: Boolean = false,
+        bypassBan: Boolean = false
+    ) {
         var oldKey: String? = null
         var changed = false
         synchronized(switchLock) {
+            if (!bypassBan && isBanned(proxy)) {
+                return
+            }
+            if (bypassBan) {
+                bannedUntilMs.remove(proxy.key())
+            }
             val prev = activeProxy
             if (prev?.key() != proxy.key()) {
                 oldKey = prev?.key()
                 activeProxy = proxy
                 consecutiveDataFails.set(0)
+                consecutiveConnectFails.set(0)
                 activeConfirmed.set(confirmed)
                 switchCounter.incrementAndGet()
                 changed = true
@@ -277,6 +313,7 @@ class TelegramLocalSocksRelay(
     private fun onDataPlaneSuccess(usedProxy: TelegramSocksProxy) {
         if (activeProxy?.key() == usedProxy.key()) {
             consecutiveDataFails.set(0)
+            consecutiveConnectFails.set(0)
             lastRealDataOkMs.set(System.currentTimeMillis())
             if (activeConfirmed.compareAndSet(false, true)) {
                 pushState("Активен: ${usedProxy.displayLabel()}")
@@ -326,13 +363,15 @@ class TelegramLocalSocksRelay(
             }
 
             if (cur != null) {
-                val ping = TelegramProxyTester.probeSocks5ToTelegram(cur, protectSocket, timeoutMs = 2800)
-                if (ping in 1..3000) {
+                val ping = TelegramProxyTester.probeSocks5ToTelegram(cur, protectSocket, timeoutMs = 3500)
+                if (ping in 1..WATCHDOG_MAX_OK_PING_MS) {
                     val updated = cur.copy(pingMs = ping, lastCheckedMs = System.currentTimeMillis(), ok = true)
                     synchronized(switchLock) {
                         if (activeProxy?.key() == cur.key()) {
                             activeProxy = updated
                             activeConfirmed.set(true)
+                            consecutiveDataFails.set(0)
+                            consecutiveConnectFails.set(0)
                         }
                     }
                     DiagLogger.d("TG_RELAY", "Watchdog TLS OK: ${cur.host}:${cur.port} (${ping}мс)")
@@ -347,7 +386,7 @@ class TelegramLocalSocksRelay(
             if (activeProxy == null) {
                 val promoted = promoteNextWorkingFromPool()
                 if (promoted != null) {
-                    promoteActiveProxy(promoted, "Watchdog", confirmed = true)
+                    promoteActiveProxy(promoted, "Watchdog", confirmed = true, bypassBan = true)
                     persistHotPoolSafe()
                     if (hotPool.size >= 3) return
                 }
@@ -373,8 +412,10 @@ class TelegramLocalSocksRelay(
         } catch (e: Exception) {
             DiagLogger.w("TG_RELAY", "Watchdog error: ${e.message}")
         } finally {
+            val doneMs = System.currentTimeMillis()
+            lastWatchdogDoneMs.set(doneMs)
             refreshing.set(false)
-            TelegramStateBus.update { it.copy(isChecking = false, lastCheckMs = System.currentTimeMillis()) }
+            TelegramStateBus.update { it.copy(isChecking = false, lastCheckMs = doneMs) }
         }
     }
 
@@ -430,7 +471,7 @@ class TelegramLocalSocksRelay(
             if (dstPort !in 1..65535) return
 
             val opened = openUpstreamViaSocks5(dstIp, dstPort) ?: return
-            pipeBidirectional(client, opened.first, opened.second, "$dstIp:$dstPort")
+            pipeBidirectional(client, opened.first, opened.second, "$dstIp:$dstPort", dstPort)
         } catch (_: Exception) {
         } finally {
             try { client.close() } catch (_: Exception) {}
@@ -493,7 +534,7 @@ class TelegramLocalSocksRelay(
 
             out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             out.flush()
-            pipeBidirectional(client, opened.first, opened.second, "$dstHost:$dstPort")
+            pipeBidirectional(client, opened.first, opened.second, "$dstHost:$dstPort", dstPort)
         } catch (_: Exception) {
         } finally {
             try { client.close() } catch (_: Exception) {}
@@ -517,10 +558,26 @@ class TelegramLocalSocksRelay(
 
             val s = connectThroughSocks5(candidate, dstHost, dstPort)
             if (s != null) {
-                promoteActiveProxy(candidate, "failover", confirmed = false)
+                if (activeProxy?.key() == candidate.key()) {
+                    consecutiveConnectFails.set(0)
+                }
+                promoteActiveProxy(candidate, "failover", confirmed = false, bypassBan = false)
                 return s to candidate
             } else {
-                markProxyFailed(candidate, "SOCKS5 CONNECT")
+                val isPrimaryPort = (dstPort == 443 || dstPort == 80)
+                val isConfirmedActive = activeProxy?.key() == candidate.key() && activeConfirmed.get()
+                if (!isPrimaryPort && isConfirmedActive) {
+                    // Многие SOCKS5 режут порт 5222, но отлично держат 443 — не убиваем рабочий прокси из-за 5222
+                    return null
+                }
+                if (isConfirmedActive) {
+                    val fails = consecutiveConnectFails.incrementAndGet()
+                    if (fails >= MAX_CONSECUTIVE_CONNECT_FAILS) {
+                        markProxyFailed(candidate, "SOCKS5 CONNECT:$dstPort")
+                    }
+                } else {
+                    markProxyFailed(candidate, "SOCKS5 CONNECT:$dstPort")
+                }
             }
         }
         triggerImmediateCheck()
@@ -623,7 +680,8 @@ class TelegramLocalSocksRelay(
         client: Socket,
         upstream: Socket,
         usedProxy: TelegramSocksProxy,
-        dstLabel: String
+        dstLabel: String,
+        dstPort: Int = 443
     ) {
         val pool = ioPool ?: return
         val proxyKey = usedProxy.key()
@@ -669,7 +727,7 @@ class TelegramLocalSocksRelay(
                 try {
                     val n = inp.read(buf)
                     if (n <= 0) {
-                        if (bytesUp.get() > 0L && bytesDown.get() == 0L) {
+                        if (bytesUp.get() > 0L && bytesDown.get() == 0L && (dstPort == 443 || dstPort == 80 || !activeConfirmed.get())) {
                             onDataPlaneFailure(usedProxy, "разрыв без ответа (0 Б к $dstLabel)")
                         }
                         break
@@ -737,6 +795,7 @@ class TelegramLocalSocksRelay(
     fun stop() {
         running.set(false)
         activeConfirmed.set(false)
+        checkQueued.set(false)
         closeAllActiveSockets()
         try { bridgeServer?.close() } catch (_: Exception) {}
         try { transparentServer?.close() } catch (_: Exception) {}
