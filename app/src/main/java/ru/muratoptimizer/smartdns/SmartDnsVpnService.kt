@@ -292,18 +292,22 @@ class SmartDnsVpnService : VpnService() {
     private fun handleBackgroundNetworkChange(caps: NetworkCapabilities, reason: String) {
         if (!running.get()) return
         try {
-            val id = WifiProfileMonitor.extractIdentity(this, caps)
-            val matched = when (id.kind) {
-                ActiveNetKind.WIFI -> if (id.wifiSsid.isNotBlank()) AppSettings.findProfileForWifi(this, id.wifiSsid) else null
-                ActiveNetKind.MOBILE -> AppSettings.findMobileProfile(this)
-                else -> null
-            }
-            val curId = currentSettings?.activeProfileId ?: AppSettings.getActiveProfileId(this)
-            if (matched != null && matched.id != curId) {
-                AppSettings.logI("WIFI", "Автопереключение профиля в фоне (${id.displayLabel()}) → ${matched.name}")
-                AppSettings.switchProfile(this, matched.id)
-                reloadConfig(this)
-                return
+            val queried = WifiProfileMonitor.queryCurrentNetwork(this, null)
+            val id = if (queried.kind != ActiveNetKind.NONE) queried else WifiProfileMonitor.extractIdentity(this, caps)
+            val netKey = id.networkKey()
+            if (netKey.isNotEmpty() && !AppSettings.isAutoSwitchBlockedForNetwork(this, netKey)) {
+                val matched = when (id.kind) {
+                    ActiveNetKind.WIFI -> if (id.wifiSsid.isNotBlank()) AppSettings.findProfileForWifi(this, id.wifiSsid) else null
+                    ActiveNetKind.MOBILE -> AppSettings.findMobileProfile(this)
+                    else -> null
+                }
+                val curId = currentSettings?.activeProfileId ?: AppSettings.getActiveProfileId(this)
+                if (matched != null && matched.id != curId) {
+                    AppSettings.logI("WIFI", "Автопереключение профиля в фоне (${id.displayLabel()}) → ${matched.name}")
+                    AppSettings.switchProfile(this, matched.id)
+                    reloadConfig(this)
+                    return
+                }
             }
         } catch (_: Exception) {
         }

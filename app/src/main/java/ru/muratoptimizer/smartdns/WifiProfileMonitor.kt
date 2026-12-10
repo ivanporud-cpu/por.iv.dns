@@ -29,6 +29,13 @@ data class ActiveNetworkIdentity(
         ActiveNetKind.ETHERNET -> "Ethernet (кабель)"
         ActiveNetKind.NONE -> "Нет сети"
     }
+
+    fun networkKey(): String = when (kind) {
+        ActiveNetKind.WIFI -> if (wifiSsid.isNotBlank()) "WIFI:${wifiSsid.trim().lowercase()}" else ""
+        ActiveNetKind.MOBILE -> "MOBILE"
+        ActiveNetKind.ETHERNET -> "ETHERNET"
+        ActiveNetKind.NONE -> ""
+    }
 }
 
 class WifiProfileMonitor(private val context: Context) {

@@ -12,6 +12,8 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -68,6 +70,171 @@ object YoutubeVideoProber {
             .followSslRedirects(true)
             .retryOnConnectionFailure(false)
             .build()
+    }
+
+    /**
+     * Полная проверка ОДНОЙ выбранной стратегии DPI через изолированный процесс :native_test (порт 1085):
+     * 1) Прогоняет все сайты из выбранного набора (с проверкой обрыва на 16 КБ и замером пинга).
+     * 2) Качает реальный фрагмент видео YouTube 256 КБ (googlevideo.com/videoplayback).
+     * Не прерывает и не сбрасывает текущий активный VPN!
+     */
+    fun testSingleDpiStrategyFull(
+        context: Context,
+        command: String,
+        packId: String,
+        sni: String,
+        presetIndex: Int,
+        cancelFlag: AtomicBoolean,
+        onStatus: ((String) -> Unit)? = null
+    ): DpiStrategyResult {
+        val sites = DpiCatalog.loadSitesForPack(context, packId)
+        val argv = DpiCatalog.buildByeDpiArgv(
+            command = command,
+            host = TEST_HOST,
+            port = TEST_PORT,
+            sni = sni
+        )
+        val client = DpiNativeClient(context, DpiTestProxyService::class.java, ":native_test")
+        try {
+            onStatus?.invoke("Запуск изолированного теста ByeDPI для выбранной стратегии…")
+            val (started, startErr) = client.startBlocking(
+                args = argv,
+                host = TEST_HOST,
+                port = TEST_PORT,
+                dnsRedirectPort = 0,
+                blockQuic = false,
+                tgRelayPort = 0,
+                tunFd = null,
+                timeoutMs = 5_000L
+            )
+            if (!started || cancelFlag.get()) {
+                val errMsg = if (cancelFlag.get()) "отменено" else "старт ByeDPI: $startErr"
+                return DpiStrategyResult(
+                    index = presetIndex,
+                    command = command,
+                    passedCount = 0,
+                    totalCount = sites.size,
+                    avgPingMs = 9999,
+                    bestPingMs = 9999,
+                    siteResults = emptyList(),
+                    ytVideoStatus = -1,
+                    ytVideoSpeedKbps = 0,
+                    ytVideoDetail = errMsg
+                )
+            }
+
+            val http = buildSocksClient(TEST_PORT, readTimeoutSec = 4L)
+            onStatus?.invoke("Проверка ${sites.size} сайтов выбранной стратегией…")
+
+            val siteOutcomes = arrayOfNulls<DpiSiteResult>(sites.size)
+            val exec = Executors.newFixedThreadPool(minOf(6, maxOf(1, sites.size)))
+            try {
+                val tasks = sites.mapIndexed { idx, host ->
+                    Callable {
+                        if (cancelFlag.get()) return@Callable
+                        siteOutcomes[idx] = probeSingleSiteViaSocks(http, host, cancelFlag)
+                    }
+                }
+                exec.invokeAll(tasks, 14, TimeUnit.SECONDS)
+            } finally {
+                exec.shutdownNow()
+            }
+
+            val siteResults = sites.mapIndexed { idx, host ->
+                siteOutcomes[idx] ?: DpiSiteResult(host, false, 0, 0, "таймаут")
+            }
+            val okSites = siteResults.filter { it.ok }
+            val avgPing = if (okSites.isNotEmpty()) okSites.map { it.pingMs }.average().toInt() else 9999
+            val bestPing = okSites.minOfOrNull { it.pingMs } ?: 9999
+
+            var ytStatus = 0
+            var ytSpeed = 0
+            var ytDetail = ""
+            if (!cancelFlag.get()) {
+                onStatus?.invoke("Сайты: ${okSites.size}/${sites.size} · проверяю загрузку видео YouTube (256 КБ)…")
+                val stream = fetchLiveYoutubeVideoUrl(http, cancelFlag)
+                val vidRes = if (stream != null) {
+                    downloadVideoChunk(http, stream, cancelFlag)
+                } else {
+                    YtVideoCheckOutcome(false, 0, 0, 0, "нет доступа к YouTube API")
+                }
+                ytStatus = if (vidRes.ok) 1 else -1
+                ytSpeed = if (vidRes.ok) vidRes.speedKbps else 0
+                ytDetail = vidRes.detail
+            }
+
+            AppSettings.logI(
+                "DPI_SINGLE",
+                "Проверка выбранной стратегии ($command): сайты=${okSites.size}/${sites.size}, ping=${avgPing}мс, видео=${if (ytStatus == 1) "OK ($ytSpeed КБ/с)" else ytDetail}"
+            )
+
+            return DpiStrategyResult(
+                index = presetIndex,
+                command = command,
+                passedCount = okSites.size,
+                totalCount = sites.size,
+                avgPingMs = avgPing,
+                bestPingMs = bestPing,
+                siteResults = siteResults,
+                evaluatedAtMs = System.currentTimeMillis(),
+                ytVideoStatus = ytStatus,
+                ytVideoSpeedKbps = ytSpeed,
+                ytVideoDetail = ytDetail
+            )
+        } catch (e: Exception) {
+            return DpiStrategyResult(
+                index = presetIndex,
+                command = command,
+                passedCount = 0,
+                totalCount = sites.size,
+                avgPingMs = 9999,
+                bestPingMs = 9999,
+                siteResults = emptyList(),
+                ytVideoStatus = -1,
+                ytVideoSpeedKbps = 0,
+                ytVideoDetail = "${e.javaClass.simpleName}: ${e.message?.take(36)}"
+            )
+        } finally {
+            try { client.stopBlocking() } catch (_: Exception) {}
+        }
+    }
+
+    private fun probeSingleSiteViaSocks(
+        http: OkHttpClient,
+        host: String,
+        cancelFlag: AtomicBoolean
+    ): DpiSiteResult {
+        val t0 = System.nanoTime()
+        return try {
+            val req = Request.Builder()
+                .url("https://$host/")
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+                .header("Accept", "*/*")
+                .header("Connection", "close")
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                val code = resp.code
+                val stream = resp.body?.byteStream()
+                var readBytes = 0
+                if (stream != null) {
+                    val buf = ByteArray(4096)
+                    val target = 24_576
+                    while (readBytes < target && !cancelFlag.get()) {
+                        val n = try { stream.read(buf) } catch (_: Exception) { break }
+                        if (n <= 0) break
+                        readBytes += n
+                    }
+                }
+                val ms = maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
+                val kb = maxOf(1, readBytes / 1024)
+                val ok = code in 200..499
+                DpiSiteResult(host, ok, ms, code, "HTTP $code ($kb КБ)")
+            }
+        } catch (e: Exception) {
+            val msg = (e.message ?: e.javaClass.simpleName).take(42)
+            DpiSiteResult(host, false, 0, 0, msg)
+        }
     }
 
     /**

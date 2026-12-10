@@ -319,6 +319,8 @@ object AppSettings {
     private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id_v1"
     private const val KEY_PROFILES_JSON = "provider_profiles_v1"
     private const val KEY_INITIAL_AUTO_SETUP_DONE = "initial_auto_setup_done_v1"
+    private const val KEY_PROMPTED_UNKNOWN_WIFI_SSIDS = "prompted_unknown_wifi_ssids_v1"
+    private const val KEY_MANUAL_OVERRIDE_NET_KEY = "manual_override_net_key_v1"
 
     private const val KEY_TG_PROXY_MODE = "tg_proxy_mode_v1"
     private const val KEY_TG_BOTS_JSON = "tg_bots_v1"
@@ -725,6 +727,60 @@ object AppSettings {
             .edit()
             .putBoolean(KEY_INITIAL_AUTO_SETUP_DONE, done)
             .apply()
+    }
+
+    fun hasPromptedUnknownWifi(context: Context, ssid: String): Boolean {
+        val key = normalizeSsid(ssid).lowercase()
+        if (key.isEmpty()) return true
+        val set = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_PROMPTED_UNKNOWN_WIFI_SSIDS, emptySet()) ?: emptySet()
+        return set.contains(key)
+    }
+
+    fun markUnknownWifiPrompted(context: Context, ssid: String) {
+        val key = normalizeSsid(ssid).lowercase()
+        if (key.isEmpty()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val updated = HashSet<String>(prefs.getStringSet(KEY_PROMPTED_UNKNOWN_WIFI_SSIDS, emptySet()) ?: emptySet())
+        if (updated.add(key)) {
+            prefs.edit().putStringSet(KEY_PROMPTED_UNKNOWN_WIFI_SSIDS, updated).apply()
+        }
+    }
+
+    fun getManualOverrideNetworkKey(context: Context): String {
+        return (context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_MANUAL_OVERRIDE_NET_KEY, "") ?: "").trim()
+    }
+
+    fun setManualOverrideNetworkKey(context: Context, netKey: String) {
+        val clean = netKey.trim()
+        if (clean.isEmpty()) return
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_MANUAL_OVERRIDE_NET_KEY, clean)
+            .apply()
+    }
+
+    fun clearManualOverride(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_MANUAL_OVERRIDE_NET_KEY)
+            .apply()
+    }
+
+    /**
+     * Возвращает true, если для текущей сети пользователь уже вручную переключил профиль
+     * (в этом случае автопереключение НЕ возвращает профиль обратно на привязанный).
+     * Как только устройство переходит в ДРУГУЮ сеть — ручная блокировка автоматически сбрасывается.
+     */
+    fun isAutoSwitchBlockedForNetwork(context: Context, netKey: String): Boolean {
+        val clean = netKey.trim()
+        if (clean.isEmpty()) return true
+        val overrideKey = getManualOverrideNetworkKey(context)
+        if (overrideKey.isEmpty()) return false
+        if (overrideKey == clean) return true
+        clearManualOverride(context)
+        return false
     }
 
     fun addProfile(context: Context, name: String, initialWifiSsid: String = ""): ProviderProfile {

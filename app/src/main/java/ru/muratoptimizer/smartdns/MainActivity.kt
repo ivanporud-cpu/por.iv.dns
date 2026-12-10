@@ -6,7 +6,10 @@ import android.app.UiModeManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.content.DialogInterface
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.net.TrafficStats
 import android.net.Uri
 import android.net.VpnService
@@ -19,6 +22,7 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.CheckBox
@@ -161,6 +165,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnDpiEditSni: TextView
     private lateinit var btnDpiStartScan: TextView
     private lateinit var btnDpiDownloadLog: TextView
+    private lateinit var btnDpiTestSelected: TextView
     private lateinit var btnDpiCheckYtVideo: TextView
     private lateinit var pbDpiScan: ProgressBar
     private lateinit var tvDpiScanStatus: TextView
@@ -642,6 +647,7 @@ class MainActivity : AppCompatActivity() {
         btnDpiEditSni = findViewById(R.id.btnDpiEditSni)
         btnDpiStartScan = findViewById(R.id.btnDpiStartScan)
         btnDpiDownloadLog = findViewById(R.id.btnDpiDownloadLog)
+        btnDpiTestSelected = findViewById(R.id.btnDpiTestSelected)
         btnDpiCheckYtVideo = findViewById(R.id.btnDpiCheckYtVideo)
         pbDpiScan = findViewById(R.id.pbDpiScan)
         tvDpiScanStatus = findViewById(R.id.tvDpiScanStatus)
@@ -725,7 +731,7 @@ class MainActivity : AppCompatActivity() {
                 btnRefreshAllTiles, btnClearCache,
                 btnAiStartScan, btnAiDownloadLog, btnAiSortPing, btnAiSortCoverage,
                 btnWebStartScan, btnWebDownloadLog, btnWebSortPing, btnWebSortCoverage,
-                btnDpiEditSni, btnDpiStartScan, btnDpiDownloadLog, btnDpiCheckYtVideo, btnDpiSortPing, btnDpiSortCoverage, tvDpiActiveCmd,
+                btnDpiEditSni, btnDpiStartScan, btnDpiDownloadLog, btnDpiTestSelected, btnDpiCheckYtVideo, btnDpiSortPing, btnDpiSortCoverage, tvDpiActiveCmd,
                 rowWifiProfileBind, rowRunFullAutoSetup,
                 rowWhitelistToggle, rowWhitelistApps, rowGeohide, rowBezmezhau, rowDnsAi, rowCustomDoh,
                 btnResetStrategy, rowCustomDomains, rowAutoBoot, rowIpv6Block, rowTgMediaGuard, rowQuickTile, rowUpdates,
@@ -757,7 +763,7 @@ class MainActivity : AppCompatActivity() {
                 if (suppressProfileSpinner) return
                 val chosen = profiles.getOrNull(position) ?: return
                 if (chosen.id != settings.activeProfileId) {
-                    switchToProfile(chosen.id)
+                    switchToProfile(chosen.id, silentToast = false, isManual = true)
                 }
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -837,11 +843,19 @@ class MainActivity : AppCompatActivity() {
         renderWifiStatusLine()
     }
 
-    private fun switchToProfile(profileId: String, silentToast: Boolean = false) {
+    private fun switchToProfile(profileId: String, silentToast: Boolean = false, isManual: Boolean = false) {
         if (aiScanRunning || webScanRunning || dpiScanRunning || dpiVideoScanRunning || fullAutoSetupRunning) {
             Toast.makeText(this, "Сначала остановите текущий подбор стратегий", Toast.LENGTH_SHORT).show()
             renderProfileSpinner()
             return
+        }
+        if (isManual) {
+            val curNetKey = currentNetworkIdentity.networkKey()
+                .ifEmpty { WifiProfileMonitor.queryCurrentNetwork(this).networkKey() }
+            if (curNetKey.isNotEmpty()) {
+                AppSettings.setManualOverrideNetworkKey(this, curNetKey)
+                AppSettings.logI("WIFI", "Ручной выбор профиля (удержание на сети $curNetKey)")
+            }
         }
         settings = AppSettings.switchProfile(this, profileId)
         profiles = AppSettings.loadProfiles(this)
@@ -888,7 +902,7 @@ class MainActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this, R.style.TvDarkDialog)
             .setTitle("Управление профилями")
-            .setItems(items.toTypedArray()) { _, which ->
+            .setTvItems(items.toTypedArray()) { which ->
                 when (which) {
                     0 -> showAddOrRenameProfileDialog(editProfile = null)
                     1 -> showWifiBindingDialog()
@@ -903,21 +917,24 @@ class MainActivity : AppCompatActivity() {
                                 switchToProfile(settings.activeProfileId)
                             }
                             .setNegativeButton("Отмена", null)
-                            .show()
+                            .showTv()
                     }
                 }
             }
             .setNegativeButton("Закрыть", null)
-            .show()
+            .showTv()
     }
 
     private fun showAddOrRenameProfileDialog(editProfile: ProviderProfile?) {
         val input = EditText(this).apply {
             hint = "Например: Дом (Ростелеком), Работа, МТС"
             setText(editProfile?.name ?: "")
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            setPadding(36, 28, 36, 28)
             setSingleLine(true)
         }
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
             .setTitle(if (editProfile == null) "Новая группа провайдера" else "Переименовать группу")
             .setView(input)
             .setPositiveButton("Сохранить") { _, _ ->
@@ -933,7 +950,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton("Отмена", null)
-            .show()
+            .showTv()
     }
 
     private fun setupClicks() {
@@ -986,10 +1003,6 @@ class MainActivity : AppCompatActivity() {
         for ((key, tile) in serviceTiles) {
             tile.box.setOnClickListener {
                 probeSingleTileAsync(key, isManualTap = true)
-            }
-            tile.box.setOnLongClickListener {
-                selectTab(tile.targetTab, animated = true)
-                true
             }
         }
         btnRefreshAllTiles.setOnClickListener {
@@ -1114,6 +1127,7 @@ class MainActivity : AppCompatActivity() {
         btnDpiEditSni.setOnClickListener { showEditDpiSniDialog() }
         btnDpiStartScan.setOnClickListener { toggleDpiScan() }
         btnDpiDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDpiDownloadLog, origLabel = "⬇ Лог") }
+        btnDpiTestSelected.setOnClickListener { toggleTestSelectedDpiStrategy() }
         btnDpiCheckYtVideo.setOnClickListener { toggleDpiYoutubeVideoCheck() }
         btnDpiSortPing.setOnClickListener {
             dpiSortMode = StrategySortMode.BY_PING
@@ -1190,7 +1204,7 @@ class MainActivity : AppCompatActivity() {
                 if (next) "✓ Контроль медиа Telegram включён (смена SOCKS5 при зависании 10с)"
                 else "Контроль медиа Telegram выключен",
                 Toast.LENGTH_SHORT
-            ).show()
+            ).showTv()
         }
         rowQuickTile.setOnClickListener { onQuickTileRowClicked() }
         rowUpdates.setOnClickListener { showUpdateMenuDialog() }
@@ -1705,32 +1719,39 @@ class MainActivity : AppCompatActivity() {
         currentNetworkIdentity = netId
         renderWifiStatusLine()
 
+        val netKey = netId.networkKey()
+        if (netKey.isEmpty()) return
+
+        // Если пользователь вручную переключил профиль на текущей сети — оставляем его до смены сети!
+        val autoSwitchBlocked = AppSettings.isAutoSwitchBlockedForNetwork(this, netKey)
+
         if (netId.kind == ActiveNetKind.WIFI && netId.wifiSsid.isNotBlank()) {
             val ssid = netId.wifiSsid
             val matched = AppSettings.findProfileForWifi(this, ssid)
             if (matched != null) {
-                if (matched.id != settings.activeProfileId && !fullAutoSetupRunning &&
-                    !aiScanRunning && !webScanRunning && !dpiScanRunning
+                if (!autoSwitchBlocked && matched.id != settings.activeProfileId &&
+                    !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning && !dpiVideoScanRunning
                 ) {
                     AppSettings.logI("WIFI", "Обнаружен Wi-Fi «$ssid» — автопереключение на профиль «${matched.name}»")
-                    switchToProfile(matched.id, silentToast = true)
+                    switchToProfile(matched.id, silentToast = true, isManual = false)
                     Toast.makeText(this, "📶 Wi-Fi «$ssid» → профиль «${matched.name}»", Toast.LENGTH_LONG).show()
                 }
-            } else if (!fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning &&
+            } else if (!fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning && !dpiVideoScanRunning &&
                 !unknownWifiDialogShowing && AppSettings.isInitialAutoSetupDone(this)
             ) {
+                // Показываем предложение о создании нового профиля СТРОГО ОДИН РАЗ для данной сети (сохраняется между перезапусками!)
                 val key = ssid.lowercase(Locale.ROOT)
-                if (fromUserAction || promptedUnknownSsids.add(key)) {
+                if (!AppSettings.hasPromptedUnknownWifi(this, ssid) && promptedUnknownSsids.add(key)) {
                     showNewWifiProfileDialog(ssid)
                 }
             }
         } else if (netId.kind == ActiveNetKind.MOBILE) {
             val mob = AppSettings.findMobileProfile(this)
-            if (mob != null && mob.id != settings.activeProfileId &&
-                !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning
+            if (!autoSwitchBlocked && mob != null && mob.id != settings.activeProfileId &&
+                !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning && !dpiVideoScanRunning
             ) {
                 AppSettings.logI("WIFI", "Переход на мобильную сеть — автопереключение на профиль «${mob.name}»")
-                switchToProfile(mob.id, silentToast = true)
+                switchToProfile(mob.id, silentToast = true, isManual = false)
                 Toast.makeText(this, "📱 Мобильная сеть → профиль «${mob.name}»", Toast.LENGTH_SHORT).show()
             }
         }
@@ -1739,28 +1760,32 @@ class MainActivity : AppCompatActivity() {
     private fun showNewWifiProfileDialog(ssid: String) {
         if (isFinishing || isDestroyed || unknownWifiDialogShowing) return
         unknownWifiDialogShowing = true
+        AppSettings.markUnknownWifiPrompted(this, ssid)
         val curName = profiles.firstOrNull { it.id == settings.activeProfileId }?.name ?: "текущий"
-        AlertDialog.Builder(this, R.style.TvDarkDialog)
-            .setTitle("Новая сеть Wi-Fi: «$ssid»")
-            .setMessage("Эта сеть Wi-Fi ещё не привязана ни к одному профилю.\n\nСоздать новый профиль для «$ssid» и автоматически проверить все стратегии (Нейросети, Интернет, DPI, Telegram)?")
-            .setPositiveButton("Создать и подобрать") { _, _ ->
-                unknownWifiDialogShowing = false
-                val created = AppSettings.addProfile(this, "📶 $ssid", initialWifiSsid = ssid)
-                switchToProfile(created.id, silentToast = true)
-                Toast.makeText(this, "Создан профиль «${created.name}» — запускаю подбор…", Toast.LENGTH_SHORT).show()
-                startFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = true)
-            }
-            .setNeutralButton("Привязать к «$curName»") { _, _ ->
-                unknownWifiDialogShowing = false
-                AppSettings.bindWifiToProfile(this, settings.activeProfileId, ssid)
-                renderProfileSpinner()
-                Toast.makeText(this, "✓ Wi-Fi «$ssid» привязан к «$curName»", Toast.LENGTH_LONG).show()
-            }
-            .setNegativeButton("Позже") { _, _ ->
-                unknownWifiDialogShowing = false
-            }
-            .setOnDismissListener { unknownWifiDialogShowing = false }
-            .show()
+        showTvDialog(
+            AlertDialog.Builder(this, R.style.TvDarkDialog)
+                .setTitle("Новая сеть Wi-Fi: «$ssid»")
+                .setMessage("Эта сеть Wi-Fi ещё не привязана ни к одному профилю.\n\nСоздать новый профиль для «$ssid» и автоматически проверить все стратегии (Нейросети, Интернет, DPI, Telegram)?")
+                .setPositiveButton("Создать и подобрать") { _, _ ->
+                    unknownWifiDialogShowing = false
+                    AppSettings.clearManualOverride(this)
+                    val created = AppSettings.addProfile(this, "📶 $ssid", initialWifiSsid = ssid)
+                    switchToProfile(created.id, silentToast = true, isManual = false)
+                    Toast.makeText(this, "Создан профиль «${created.name}» — запускаю подбор…", Toast.LENGTH_SHORT).show()
+                    startFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = true)
+                }
+                .setNeutralButton("Привязать к «$curName»") { _, _ ->
+                    unknownWifiDialogShowing = false
+                    AppSettings.bindWifiToProfile(this, settings.activeProfileId, ssid)
+                    AppSettings.clearManualOverride(this)
+                    renderProfileSpinner()
+                    Toast.makeText(this, "✓ Wi-Fi «$ssid» привязан к «$curName»", Toast.LENGTH_LONG).show()
+                }
+                .setNegativeButton("Не создавать") { _, _ ->
+                    unknownWifiDialogShowing = false
+                }
+                .setOnDismissListener { unknownWifiDialogShowing = false }
+        )
     }
 
     private fun showWifiBindingDialog() {
@@ -1779,6 +1804,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 items.add("✓ Привязать текущий Wi-Fi «$curSsid» к «${curProfile.name}»" to {
                     AppSettings.bindWifiToProfile(this, curProfile.id, curSsid)
+                    AppSettings.clearManualOverride(this)
                     renderProfileSpinner()
                     Toast.makeText(this, "✓ «$curSsid» → «${curProfile.name}»", Toast.LENGTH_LONG).show()
                 })
@@ -1814,12 +1840,13 @@ class MainActivity : AppCompatActivity() {
                     val s = AppSettings.normalizeSsid(input.text.toString())
                     if (s.isNotEmpty()) {
                         AppSettings.bindWifiToProfile(this, curProfile.id, s)
+                        AppSettings.clearManualOverride(this)
                         renderProfileSpinner()
                         Toast.makeText(this, "✓ Wi-Fi «$s» привязан к «${curProfile.name}»", Toast.LENGTH_LONG).show()
                     }
                 }
                 .setNegativeButton("Отмена", null)
-                .show()
+                .showTv()
         })
 
         for (savedSsid in curProfile.wifiSsids) {
@@ -1834,11 +1861,11 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this, R.style.TvDarkDialog)
             .setTitle("Wi-Fi привязка · ${curProfile.name}")
-            .setItems(items.map { it.first }.toTypedArray()) { _, which ->
+            .setTvItems(items.map { it.first }.toTypedArray()) { which ->
                 items.getOrNull(which)?.second?.invoke()
             }
             .setNegativeButton("Закрыть", null)
-            .show()
+            .showTv()
     }
 
     // ==================== ПОЛНАЯ АВТОНАСТРОЙКА ВСЕХ ВКЛАДОК ====================
@@ -2397,6 +2424,95 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun toggleTestSelectedDpiStrategy() {
+        if (dpiScanRunning || fullAutoSetupRunning) {
+            Toast.makeText(this, "Дождитесь завершения текущего подбора DPI", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (dpiVideoScanRunning) {
+            dpiVideoCancelFlag.set(true)
+            tvDpiScanStatus.text = "Останавливаю проверку выбранной стратегии…"
+            return
+        }
+        if (dpiResults.isEmpty()) {
+            renderDpiScanTab(selectActive = true)
+        }
+
+        val selPos = spinnerDpiStrategies.selectedItemPosition.coerceIn(0, (dpiResults.size - 1).coerceAtLeast(0))
+        val targetEv = dpiResults.getOrNull(selPos)
+        val cmdToTest = targetEv?.command?.ifBlank { settings.dpiCommand } ?: settings.dpiCommand
+        val presetIdx = targetEv?.index ?: (selPos + 1)
+        val rankNum = selPos + 1
+        val packId = settings.dpiSitePackId
+        val sni = settings.dpiSni
+
+        dpiVideoScanRunning = true
+        dpiVideoCancelFlag.set(false)
+        btnDpiTestSelected.text = "■ Стоп"
+        btnDpiTestSelected.setTextColor(Color.parseColor("#F87171"))
+        pbDpiScan.progress = 15
+        tvDpiScanStatus.text = "▶ Проверяю выбранную стратегию №$rankNum (сайты + видео YouTube)…"
+
+        uiScope.launch {
+            val tested = withContext(Dispatchers.IO) {
+                YoutubeVideoProber.testSingleDpiStrategyFull(
+                    context = this@MainActivity,
+                    command = cmdToTest,
+                    packId = packId,
+                    sni = sni,
+                    presetIndex = presetIdx,
+                    cancelFlag = dpiVideoCancelFlag,
+                    onStatus = { st ->
+                        runOnUiThread {
+                            pbDpiScan.progress = if (st.contains("видео")) 70 else 40
+                            tvDpiScanStatus.text = "№$rankNum · $st"
+                        }
+                    }
+                )
+            }
+
+            dpiVideoScanRunning = false
+            btnDpiTestSelected.text = "▶ Проверить стратегию"
+            btnDpiTestSelected.setTextColor(Color.parseColor("#38BDF8"))
+            pbDpiScan.progress = 100
+
+            if (!dpiVideoCancelFlag.get()) {
+                val updated = dpiResults.toMutableList()
+                val matchIdx = updated.indexOfFirst { it.command == cmdToTest }
+                if (matchIdx >= 0) {
+                    updated[matchIdx] = tested
+                } else {
+                    updated.add(0, tested)
+                }
+                dpiResults = updated
+                AppSettings.saveDpiScanResults(this@MainActivity, dpiResults)
+
+                val vidTxt = when (tested.ytVideoStatus) {
+                    1 -> "🎬 Видео OK (${tested.ytVideoSpeedKbps} КБ/с)"
+                    -1 -> "✖ Видео: ${tested.ytVideoDetail}"
+                    else -> ""
+                }
+                val pingTxt = if (tested.avgPingMs in 1..8999) "${tested.avgPingMs} мс" else "—"
+                val msg = "✓ №$rankNum: сайты ${tested.passedCount}/${tested.totalCount} ($pingTxt) · $vidTxt"
+                tvDpiScanStatus.text = msg
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+
+                if (settings.dpiCommand == cmdToTest) {
+                    updateSettings(
+                        settings.copy(dpiActivePingMs = if (tested.avgPingMs < 9000) tested.avgPingMs else 0),
+                        reloadVpn = false
+                    )
+                }
+                renderDpiScanTab(selectActive = true)
+                val newSel = dpiResults.indexOfFirst { it.command == cmdToTest }.coerceAtLeast(0)
+                renderDpiDetail(tested, rankNumber = newSel + 1)
+                updateServiceStatusTiles()
+            } else {
+                tvDpiScanStatus.text = "Проверка выбранной стратегии остановлена."
+            }
+        }
+    }
+
     private fun toggleDpiYoutubeVideoCheck() {
         if (dpiScanRunning || fullAutoSetupRunning) {
             Toast.makeText(this, "Дождитесь завершения текущего подбора DPI", Toast.LENGTH_SHORT).show()
@@ -2441,7 +2557,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             dpiVideoScanRunning = false
-            btnDpiCheckYtVideo.text = "🎬 Проверить видео YouTube (по отсортированным)"
+            btnDpiCheckYtVideo.text = "🎬 Видео YouTube (список)"
             btnDpiCheckYtVideo.setTextColor(Color.parseColor("#34D399"))
             pbDpiScan.progress = 100
 
@@ -2558,7 +2674,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Белый список приложений")
             .setMessage("Загрузка списка установленных приложений…")
             .setCancelable(false)
-            .show()
+            .showTv()
 
         uiScope.launch {
             val allApps = withContext(Dispatchers.IO) {
@@ -2593,6 +2709,9 @@ class MainActivity : AppCompatActivity() {
             }
             val listView = ListView(this@MainActivity).apply {
                 choiceMode = ListView.CHOICE_MODE_MULTIPLE
+                selector = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_tv_dialog_item)
+                divider = ColorDrawable(Color.parseColor("#1E293B"))
+                dividerHeight = 1
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     (resources.displayMetrics.heightPixels * 0.48).toInt().coerceAtLeast(360)
@@ -2601,7 +2720,7 @@ class MainActivity : AppCompatActivity() {
 
             fun refreshAdapter() {
                 val labels = filtered.map { "${it.name}\n${it.pkg}" }
-                val ad = ArrayAdapter(this@MainActivity, android.R.layout.simple_list_item_multiple_choice, labels)
+                val ad = ArrayAdapter(this@MainActivity, R.layout.item_tv_dialog_multichoice, labels)
                 listView.adapter = ad
                 for (i in filtered.indices) {
                     listView.setItemChecked(i, selected.contains(filtered[i].pkg))
@@ -2646,13 +2765,13 @@ class MainActivity : AppCompatActivity() {
                         if (settings.useAppWhitelist) "✓ Белый список обновлён (${selected.size} прил.)"
                         else "✓ Сохранено (${selected.size} прил.). Включите переключатель «Белый список» для активации.",
                         Toast.LENGTH_LONG
-                    ).show()
+                    ).showTv()
                 }
                 .setNeutralButton("Очистить все") { _, _ ->
                     updateSettings(settings.copy(whitelistedApps = emptySet()))
                 }
                 .setNegativeButton("Отмена", null)
-                .show()
+                .showTv()
         }
     }
 
@@ -2674,7 +2793,7 @@ class MainActivity : AppCompatActivity() {
                 updateSettings(settings.copy(dpiSni = v))
             }
             .setNegativeButton("Отмена", null)
-            .show()
+            .showTv()
     }
 
     private fun showEditDpiCommandDialog() {
@@ -2694,7 +2813,7 @@ class MainActivity : AppCompatActivity() {
                 updateSettings(settings.copy(dpiEnabled = true, dpiCommand = cmd))
             }
             .setNegativeButton("Отмена", null)
-            .show()
+            .showTv()
     }
 
     private fun showCustomDohDialog() {
@@ -2716,7 +2835,7 @@ class MainActivity : AppCompatActivity() {
                 updateSettings(settings.copy(customDohUrl = ""))
             }
             .setNegativeButton("Отмена", null)
-            .show()
+            .showTv()
     }
 
     private fun showDomainsAndPacksDialog() {
@@ -2736,7 +2855,7 @@ class MainActivity : AppCompatActivity() {
         )
         AlertDialog.Builder(this, R.style.TvDarkDialog)
             .setTitle("Наборы доменов (для режима «По списку»)")
-            .setMultiChoiceItems(items, checked) { _, which, isChecked ->
+            .setTvMultiChoiceItems(items, checked) { which, isChecked ->
                 checked[which] = isChecked
             }
             .setPositiveButton("Применить") { _, _ ->
@@ -2752,7 +2871,7 @@ class MainActivity : AppCompatActivity() {
             }
             .setNeutralButton("+ Свой домен") { _, _ -> showAddCustomDomainDialog() }
             .setNegativeButton("Отмена", null)
-            .show()
+            .showTv()
     }
 
     private fun showAddCustomDomainDialog() {
@@ -2779,7 +2898,7 @@ class MainActivity : AppCompatActivity() {
                 updateSettings(settings.copy(customDomains = emptySet()))
             }
             .setNegativeButton("Отмена", null)
-            .show()
+            .showTv()
     }
 
     // ==================== ЭКСПОРТ ЛОГОВ ====================
@@ -2821,7 +2940,7 @@ class MainActivity : AppCompatActivity() {
                             LogExporter.shareFile(this@MainActivity, res.shareFile, title)
                         }
                         .setNegativeButton("ОК", null)
-                        .show()
+                        .showTv()
                 }
             } else {
                 showNotice("✖ Не удалось сохранить файл: ${res.error}", "#F87171")
@@ -2852,7 +2971,7 @@ class MainActivity : AppCompatActivity() {
         )
         AlertDialog.Builder(this, R.style.TvDarkDialog)
             .setTitle("Обновления через GitHub · v${BuildConfig.VERSION_NAME}")
-            .setItems(items) { _, which ->
+            .setTvItems(items) { which ->
                 when (which) {
                     0 -> {
                         if (settings.githubRepo.isBlank()) showEditGithubRepoDialog(checkAfterSave = true)
@@ -2865,7 +2984,7 @@ class MainActivity : AppCompatActivity() {
                             this,
                             if (nextAuto) "✓ Автоскачивание обновлений включено" else "Автоскачивание обновлений выключено",
                             Toast.LENGTH_SHORT
-                        ).show()
+                        ).showTv()
                         if (nextAuto && settings.githubRepo.isNotBlank()) {
                             checkGithubUpdates(silent = true)
                         }
@@ -2874,7 +2993,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton("Закрыть", null)
-            .show()
+            .showTv()
     }
 
     private fun showEditGithubRepoDialog(checkAfterSave: Boolean) {
@@ -2896,7 +3015,7 @@ class MainActivity : AppCompatActivity() {
             }
             .setNeutralButton("Очистить") { _, _ -> updateSettings(settings.copy(githubRepo = ""), reloadVpn = false) }
             .setNegativeButton("Отмена", null)
-            .show()
+            .showTv()
     }
 
     private fun checkGithubUpdates(silent: Boolean) {
@@ -2965,7 +3084,7 @@ class MainActivity : AppCompatActivity() {
                 try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rel.htmlUrl))) } catch (_: Exception) {}
             }
         }
-        builder.show()
+        builder.showTv()
     }
 
     private fun downloadAndInstallUpdate(rel: ReleaseInfo) {
@@ -3017,7 +3136,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         .setNegativeButton("Отмена", null)
-                        .show()
+                        .showTv()
                 }
                 InstallLaunchStatus.FAILED -> showNotice("✖ Ошибка запуска установщика: $launchErr", "#F87171")
             }
@@ -3063,7 +3182,7 @@ class MainActivity : AppCompatActivity() {
                     this,
                     "Разрешите создание VPN — нужно для автоподключения при включении ТВ",
                     Toast.LENGTH_LONG
-                ).show()
+                ).showTv()
                 try {
                     autoStartVpnPermLauncher.launch(prep)
                     return
@@ -3079,7 +3198,7 @@ class MainActivity : AppCompatActivity() {
                 this,
                 "Разрешите работу без ограничений батареи для SmartDNS",
                 Toast.LENGTH_LONG
-            ).show()
+            ).showTv()
             try {
                 autoStartSettingsLauncher.launch(AutoStartHelper.buildBatterySettingsIntent(this))
                 return
@@ -3099,7 +3218,7 @@ class MainActivity : AppCompatActivity() {
                 this,
                 "Включите «Поверх других окон» для SmartDNS (гарантирует автостарт на ТВ)",
                 Toast.LENGTH_LONG
-            ).show()
+            ).showTv()
             try {
                 autoStartSettingsLauncher.launch(AutoStartHelper.buildOverlayIntent(this))
                 return
@@ -3179,7 +3298,7 @@ class MainActivity : AppCompatActivity() {
 
         val b = AlertDialog.Builder(this, R.style.TvDarkDialog)
             .setTitle(title)
-            .setItems(items.map { it.first }.toTypedArray()) { _, which ->
+            .setTvItems(items.map { it.first }.toTypedArray()) { which ->
                 items.getOrNull(which)?.second?.invoke()
             }
             .setPositiveButton("Готово", null)
@@ -3192,7 +3311,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Автозапуск выключен", Toast.LENGTH_SHORT).show()
             }
         }
-        b.show()
+        b.showTv()
     }
 
     private fun onQuickTileRowClicked() {
@@ -3212,7 +3331,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Значок SmartDNS в шторке")
             .setMessage("1. Свайпните верхнюю шторку вниз дважды.\n2. Нажмите ✎ («Изменить»).\n3. Перетащите плитку «SmartDNS» наверх.")
             .setPositiveButton("Понятно", null)
-            .show()
+            .showTv()
     }
 
     // ==================== ВКЛАДКА TELEGRAM АВТО-ПРОКСИ ====================
@@ -3417,7 +3536,7 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this, R.style.TvDarkDialog)
             .setTitle("Источники ботов (${list.size})")
-            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+            .setTvMultiChoiceItems(labels, checked) { which, isChecked ->
                 list[which] = list[which].copy(enabled = isChecked)
             }
             .setPositiveButton("Сохранить") { _, _ ->
@@ -3434,7 +3553,7 @@ class MainActivity : AppCompatActivity() {
                 renderTelegramTab()
                 Toast.makeText(this, "Список ботов сброшен на стандартный", Toast.LENGTH_SHORT).show()
             }
-            .show()
+            .showTv()
     }
 
     private fun showAddCustomTgBotDialog() {
@@ -3482,7 +3601,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "✓ Добавлен бот: $name", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Отмена", null)
-            .show()
+            .showTv()
     }
 
     private fun applyOnlyTelegramWhitelist() {
@@ -3527,6 +3646,141 @@ class MainActivity : AppCompatActivity() {
             startActivity(intent)
         } catch (_: Exception) {
             Toast.makeText(this, "Не удалось открыть Telegram. Скопируйте вручную: $uriStr", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // ==================== СТИЛИЗАЦИЯ ДИАЛОГОВ ДЛЯ ANDROID TV (ЧИТАЕМЫЙ ШРИФТ + КУРСОР ПУЛЬТА) ====================
+
+    private fun AlertDialog.Builder.setTvItems(
+        items: Array<String>,
+        onClick: (Int) -> Unit
+    ): AlertDialog.Builder {
+        val adapter = ArrayAdapter(this@MainActivity, R.layout.item_tv_dialog_choice, items)
+        return setAdapter(adapter) { _, which -> onClick(which) }
+    }
+
+    private fun AlertDialog.Builder.setTvMultiChoiceItems(
+        items: Array<String>,
+        checked: BooleanArray,
+        onToggle: (Int, Boolean) -> Unit
+    ): AlertDialog.Builder {
+        val lv = ListView(this@MainActivity).apply {
+            choiceMode = ListView.CHOICE_MODE_MULTIPLE
+            selector = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_tv_dialog_item)
+            divider = ColorDrawable(Color.parseColor("#1E293B"))
+            dividerHeight = 1
+            isFocusable = true
+            isFocusableInTouchMode = false
+            setPadding(12, 8, 12, 8)
+            adapter = ArrayAdapter(this@MainActivity, R.layout.item_tv_dialog_multichoice, items)
+            for (i in items.indices) {
+                setItemChecked(i, checked.getOrElse(i) { false })
+            }
+            setOnItemClickListener { _, _, position, _ ->
+                val next = isItemChecked(position)
+                if (position in checked.indices) checked[position] = next
+                onToggle(position, next)
+            }
+        }
+        return setView(lv)
+    }
+
+    private fun AlertDialog.Builder.showTv(): AlertDialog = showTvDialog(this)
+
+    private fun showTvDialog(builder: AlertDialog.Builder): AlertDialog {
+        val dialog = builder.create()
+        dialog.show()
+        applyTvDialogStyling(dialog)
+        return dialog
+    }
+
+    private fun applyTvDialogStyling(dialog: AlertDialog) {
+        try {
+            dialog.window?.setBackgroundDrawableResource(R.drawable.bg_tv_dialog_panel)
+
+            val titleView = dialog.findViewById<TextView>(androidx.appcompat.R.id.alertTitle)
+            titleView?.setTextColor(Color.parseColor("#FFFFFF"))
+            titleView?.textSize = 17f
+
+            val msgView = dialog.findViewById<TextView>(android.R.id.message)
+            msgView?.setTextColor(Color.parseColor("#E2E8F0"))
+            msgView?.textSize = 14.5f
+
+            val lv = dialog.listView
+            if (lv != null) {
+                lv.selector = ContextCompat.getDrawable(this, R.drawable.bg_tv_dialog_item)
+                lv.divider = ColorDrawable(Color.parseColor("#1E293B"))
+                lv.dividerHeight = 1
+                lv.isFocusable = true
+                lv.isFocusableInTouchMode = false
+                lv.setDrawSelectorOnTop(false)
+            }
+
+            val decor = dialog.window?.decorView
+            if (decor is ViewGroup) {
+                enforceLightTextInDialogTree(decor)
+            }
+
+            val dp = resources.displayMetrics.density
+            val btnConfigs = listOf(
+                DialogInterface.BUTTON_POSITIVE to "#FFFFFF",
+                DialogInterface.BUTTON_NEUTRAL to "#7DD3FC",
+                DialogInterface.BUTTON_NEGATIVE to "#E2E8F0"
+            )
+            var firstVisibleBtn: View? = null
+            for ((which, hexColor) in btnConfigs) {
+                val btn = dialog.getButton(which) ?: continue
+                if (btn.visibility != View.VISIBLE) continue
+                if (firstVisibleBtn == null) firstVisibleBtn = btn
+                val baseColor = Color.parseColor(hexColor)
+                btn.setTextColor(baseColor)
+                btn.isAllCaps = false
+                btn.textSize = 13.5f
+                btn.isFocusable = true
+                btn.setBackgroundResource(R.drawable.bg_tv_dialog_btn)
+                btn.setPadding((14 * dp).toInt(), (9 * dp).toInt(), (14 * dp).toInt(), (9 * dp).toInt())
+                (btn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                    lp.marginStart = (6 * dp).toInt()
+                    lp.marginEnd = (4 * dp).toInt()
+                    btn.layoutParams = lp
+                }
+                btn.setOnFocusChangeListener { v, hasFocus ->
+                    (v as? TextView)?.setTextColor(if (hasFocus) Color.WHITE else baseColor)
+                    v.animate().scaleX(if (hasFocus) 1.04f else 1.0f).scaleY(if (hasFocus) 1.04f else 1.0f).setDuration(90).start()
+                }
+            }
+
+            decor?.post {
+                if (lv != null && lv.count > 0) {
+                    lv.requestFocus()
+                    lv.setSelection(0)
+                } else {
+                    firstVisibleBtn?.requestFocus()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun enforceLightTextInDialogTree(group: ViewGroup) {
+        for (i in 0 until group.childCount) {
+            val child = group.getChildAt(i)
+            when (child) {
+                is EditText -> {
+                    child.setTextColor(Color.WHITE)
+                    child.setHintTextColor(Color.parseColor("#94A3B8"))
+                    child.setBackgroundResource(R.drawable.bg_tv_dialog_input)
+                    child.setPadding(28, 22, 28, 22)
+                    child.isFocusable = true
+                }
+                is CheckBox -> {
+                    child.setTextColor(Color.parseColor("#F8FAFC"))
+                    child.buttonTintList = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
+                    child.setBackgroundResource(R.drawable.bg_tv_dialog_item)
+                    child.isFocusable = true
+                }
+                is ViewGroup -> enforceLightTextInDialogTree(child)
+            }
         }
     }
 }
