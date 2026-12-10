@@ -267,8 +267,8 @@ object YoutubeVideoProber {
                     val m = HTML_ESCAPED_URL_REGEX.find(html) ?: HTML_PLAIN_URL_REGEX.find(html)
                     if (m != null) {
                         val cleaned = m.groupValues[1]
-                            .replace("\u0026", "&")
-                            .replace("\/", "/")
+                            .replace("\\u0026", "&")
+                            .replace("\\/", "/")
                         if (cleaned.startsWith("https://")) {
                             return CachedVideoStream(cleaned, webUa, System.currentTimeMillis())
                         }
