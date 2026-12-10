@@ -68,6 +68,7 @@ data class SettingsSnapshot(
     val autoInstallUpdates: Boolean = true,
     val loggingEnabled: Boolean = false,
     val tgMediaGuardEnabled: Boolean = true,
+    val autoCloseGuiOnMinimize: Boolean = true,
     val excludeGeminiInAllMode: Boolean = true,
     val activeStrategyId: String = "",
     val activeStrategyName: String = "",
@@ -263,6 +264,7 @@ object AppSettings {
     private const val KEY_AUTO_INSTALL_UPDATES = "auto_install_updates_v1"
     private const val KEY_LOGGING_ENABLED = "logging_enabled_v1"
     private const val KEY_TG_MEDIA_GUARD = "tg_media_guard_v1"
+    private const val KEY_AUTO_CLOSE_GUI_MINIMIZE = "auto_close_gui_minimize_v1"
 
     @Volatile
     var isTgMediaGuardEnabled: Boolean = true
@@ -474,6 +476,7 @@ object AppSettings {
             autoInstallUpdates = p.getBoolean(KEY_AUTO_INSTALL_UPDATES, true),
             loggingEnabled = p.getBoolean(KEY_LOGGING_ENABLED, false).also { isLoggingEnabled = it },
             tgMediaGuardEnabled = p.getBoolean(KEY_TG_MEDIA_GUARD, true).also { isTgMediaGuardEnabled = it },
+            autoCloseGuiOnMinimize = p.getBoolean(KEY_AUTO_CLOSE_GUI_MINIMIZE, true),
             excludeGeminiInAllMode = p.getBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, true),
             activeStrategyId = (p.getString(KEY_ACTIVE_STRAT_ID, "") ?: "").trim(),
             activeStrategyName = (p.getString(KEY_ACTIVE_STRAT_NAME, "") ?: "").trim(),
@@ -519,6 +522,7 @@ object AppSettings {
             .putBoolean(KEY_AUTO_INSTALL_UPDATES, s.autoInstallUpdates)
             .putBoolean(KEY_LOGGING_ENABLED, s.loggingEnabled)
             .putBoolean(KEY_TG_MEDIA_GUARD, s.tgMediaGuardEnabled)
+            .putBoolean(KEY_AUTO_CLOSE_GUI_MINIMIZE, s.autoCloseGuiOnMinimize)
             .putBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, s.excludeGeminiInAllMode)
             .putString(KEY_ACTIVE_STRAT_ID, s.activeStrategyId.trim())
             .putString(KEY_ACTIVE_STRAT_NAME, s.activeStrategyName.trim())

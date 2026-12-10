@@ -13,16 +13,19 @@ import android.graphics.drawable.ColorDrawable
 import android.net.TrafficStats
 import android.net.Uri
 import android.net.VpnService
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.CheckBox
@@ -218,6 +221,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvDomainsSummary: TextView
     private lateinit var rowAutoBoot: LinearLayout
     private lateinit var tvAutoBootState: TextView
+    private lateinit var rowAutoCloseGui: LinearLayout
+    private lateinit var tvAutoCloseGuiSub: TextView
+    private lateinit var tvAutoCloseGuiState: TextView
     private lateinit var rowIpv6Block: LinearLayout
     private lateinit var tvIpv6State: TextView
     private lateinit var rowTgMediaGuard: LinearLayout
@@ -299,6 +305,20 @@ class MainActivity : AppCompatActivity() {
 
     // --- Full Auto-Setup & Wi-Fi Auto-Profile ---
     private var fullAutoSetupRunning: Boolean = false
+    private var isActivityVisible: Boolean = false
+    private var awaitingExternalResult: Boolean = false
+    private var scanWakeLock: PowerManager.WakeLock? = null
+    private var scanWifiLock: WifiManager.WifiLock? = null
+    private val guiCloseHandler = Handler(Looper.getMainLooper())
+    private val autoCloseGuiRunnable = Runnable {
+        if (!isActivityVisible && !isFinishing && !isDestroyed &&
+            settings.autoCloseGuiOnMinimize && VpnStateBus.isRunning() &&
+            !isAnyScanRunning() && !updateBusy && !awaitingExternalResult
+        ) {
+            AppSettings.logI("APP", "Свёрнуто при активном VPN — выгружаю интерфейс (GUI) для экономии ОЗУ и батареи")
+            finish()
+        }
+    }
     private val fullAutoSetupCancelFlag = AtomicBoolean(false)
     private var wifiMonitor: WifiProfileMonitor? = null
     private var currentNetworkIdentity: ActiveNetworkIdentity = ActiveNetworkIdentity(ActiveNetKind.NONE)
@@ -391,6 +411,7 @@ class MainActivity : AppCompatActivity() {
     ) { _ ->
         val apk = pendingInstallApk
         if (apk != null && apk.exists()) {
+            awaitingExternalResult = true
             val (status, err) = GithubUpdater.launchApkInstall(this, apk)
             if (status == InstallLaunchStatus.LAUNCHED) {
                 pendingInstallApk = null
@@ -454,13 +475,13 @@ class MainActivity : AppCompatActivity() {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                awaitingExternalResult = true; notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
         if (!WifiProfileMonitor.hasLocationPermission(this) && !locationPermAskedThisSession) {
             locationPermAskedThisSession = true
             try {
-                wifiLocationPermLauncher.launch(
+                awaitingExternalResult = true; wifiLocationPermLauncher.launch(
                     arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
                 )
             } catch (_: Exception) {
@@ -515,6 +536,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        isActivityVisible = true
+        awaitingExternalResult = false
+        guiCloseHandler.removeCallbacks(autoCloseGuiRunnable)
         VpnStateBus.addListener(stateListener)
         if (settings.loggingEnabled) {
             DiagLogger.addListener(diagListener)
@@ -532,19 +556,24 @@ class MainActivity : AppCompatActivity() {
         speedHandler.removeCallbacks(speedTickRunnable)
         speedHandler.postDelayed(speedTickRunnable, 1000L)
         startTileCarousel()
+        updateScanWakeLockState()
     }
 
     override fun onStop() {
         super.onStop()
+        isActivityVisible = false
         stopTileCarousel()
         speedHandler.removeCallbacks(speedTickRunnable)
         wifiMonitor?.stop()
         VpnStateBus.removeListener(stateListener)
         DiagLogger.removeListener(diagListener)
         TelegramStateBus.removeListener(tgStateListener)
+        scheduleAutoCloseGuiIfNeeded()
     }
 
     override fun onDestroy() {
+        guiCloseHandler.removeCallbacks(autoCloseGuiRunnable)
+        releaseScanWakeLocks()
         fullAutoSetupCancelFlag.set(true)
         aiCancelFlag.set(true)
         webCancelFlag.set(true)
@@ -554,6 +583,85 @@ class MainActivity : AppCompatActivity() {
         wifiMonitor?.stop()
         uiScope.cancel()
         super.onDestroy()
+    }
+
+    private fun isAnyScanRunning(): Boolean =
+        fullAutoSetupRunning || aiScanRunning || webScanRunning ||
+            dpiScanRunning || dpiVideoScanRunning || tgScanRunning
+
+    private fun scheduleAutoCloseGuiIfNeeded() {
+        guiCloseHandler.removeCallbacks(autoCloseGuiRunnable)
+        if (!settings.autoCloseGuiOnMinimize) return
+        if (isChangingConfigurations || isFinishing || isDestroyed) return
+        if (isAnyScanRunning() || updateBusy || awaitingExternalResult) return
+        if (!VpnStateBus.isRunning()) return
+        guiCloseHandler.postDelayed(autoCloseGuiRunnable, 5_000L)
+    }
+
+    private fun updateScanWakeLockState() {
+        val active = isAnyScanRunning()
+        if (active) {
+            guiCloseHandler.removeCallbacks(autoCloseGuiRunnable)
+            try {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } catch (_: Exception) {
+            }
+            acquireScanWakeLocks()
+        } else {
+            try {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } catch (_: Exception) {
+            }
+            releaseScanWakeLocks()
+            if (!isActivityVisible) {
+                scheduleAutoCloseGuiIfNeeded()
+            }
+        }
+    }
+
+    private fun acquireScanWakeLocks() {
+        try {
+            if (scanWakeLock == null) {
+                val pm = getSystemService(PowerManager::class.java)
+                scanWakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SmartDNS:StrategyScan")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (scanWakeLock?.isHeld != true) {
+                // Страховочный таймаут 15 минут, чтобы WakeLock никогда не завис навсегда
+                scanWakeLock?.acquire(15L * 60L * 1000L)
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            if (scanWifiLock == null) {
+                val wm = applicationContext.getSystemService(WifiManager::class.java)
+                @Suppress("DEPRECATION")
+                val lockType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                scanWifiLock = wm?.createWifiLock(lockType, "SmartDNS:ScanWifiLock")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (scanWifiLock?.isHeld != true) {
+                scanWifiLock?.acquire()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseScanWakeLocks() {
+        try {
+            if (scanWakeLock?.isHeld == true) scanWakeLock?.release()
+        } catch (_: Exception) {
+        }
+        try {
+            if (scanWifiLock?.isHeld == true) scanWifiLock?.release()
+        } catch (_: Exception) {
+        }
     }
 
     private fun isTelevision(): Boolean {
@@ -709,6 +817,9 @@ class MainActivity : AppCompatActivity() {
         tvDomainsSummary = findViewById(R.id.tvDomainsSummary)
         rowAutoBoot = findViewById(R.id.rowAutoBoot)
         tvAutoBootState = findViewById(R.id.tvAutoBootState)
+        rowAutoCloseGui = findViewById(R.id.rowAutoCloseGui)
+        tvAutoCloseGuiSub = findViewById(R.id.tvAutoCloseGuiSub)
+        tvAutoCloseGuiState = findViewById(R.id.tvAutoCloseGuiState)
         rowIpv6Block = findViewById(R.id.rowIpv6Block)
         tvIpv6State = findViewById(R.id.tvIpv6State)
         rowTgMediaGuard = findViewById(R.id.rowTgMediaGuard)
@@ -744,7 +855,7 @@ class MainActivity : AppCompatActivity() {
                 btnDpiEditSni, btnDpiStartScan, btnDpiDownloadLog, btnDpiTestSelected, btnDpiCheckYtVideo, btnDpiImportStrategies, btnDpiSortPing, btnDpiSortCoverage, tvDpiActiveCmd,
                 rowWifiProfileBind, rowRunFullAutoSetup,
                 rowWhitelistToggle, rowWhitelistApps, rowGeohide, rowBezmezhau, rowDnsAi, rowCustomDoh,
-                btnResetStrategy, rowCustomDomains, rowAutoBoot, rowIpv6Block, rowTgMediaGuard, rowQuickTile, rowUpdates,
+                btnResetStrategy, rowCustomDomains, rowAutoBoot, rowAutoCloseGui, rowIpv6Block, rowTgMediaGuard, rowQuickTile, rowUpdates,
                 rowLoggingToggle, btnDownloadJournal, btnDownloadLog
             ))
             addAll(serviceTiles.values.map { it.box })
@@ -985,7 +1096,7 @@ class MainActivity : AppCompatActivity() {
                 !WifiProfileMonitor.hasLocationPermission(this)
             ) {
                 try {
-                    wifiLocationPermLauncher.launch(
+                    awaitingExternalResult = true; wifiLocationPermLauncher.launch(
                         arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
                     )
                 } catch (_: Exception) {
@@ -1206,6 +1317,16 @@ class MainActivity : AppCompatActivity() {
         }
         rowCustomDomains.setOnClickListener { showDomainsAndPacksDialog() }
         rowAutoBoot.setOnClickListener { onAutoBootRowClicked() }
+        rowAutoCloseGui.setOnClickListener {
+            val next = !settings.autoCloseGuiOnMinimize
+            updateSettings(settings.copy(autoCloseGuiOnMinimize = next), reloadVpn = false)
+            Toast.makeText(
+                this,
+                if (next) "✓ Интерфейс будет выгружаться через 5с после сворачивания (VPN и Telegram работают)"
+                else "Выгрузка интерфейса при сворачивании выключена",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
         rowIpv6Block.setOnClickListener { updateSettings(settings.copy(blockIpv6OnSmartDns = !settings.blockIpv6OnSmartDns)) }
         rowTgMediaGuard.setOnClickListener {
             val next = !settings.tgMediaGuardEnabled
@@ -1276,7 +1397,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (prepareIntent != null) {
-            vpnPermissionLauncher.launch(prepareIntent)
+            awaitingExternalResult = true; vpnPermissionLauncher.launch(prepareIntent)
         } else {
             SmartDnsVpnService.startService(this)
         }
@@ -1363,6 +1484,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
         setToggleLabel(tvIpv6State, settings.blockIpv6OnSmartDns)
+        setToggleLabel(tvAutoCloseGuiState, settings.autoCloseGuiOnMinimize)
+        tvAutoCloseGuiSub.text = if (settings.autoCloseGuiOnMinimize) {
+            "ВКЛ — через 5с после сворачивания закрывает GUI (VPN и Telegram работают в фоне)"
+        } else {
+            "ВЫКЛ — интерфейс остаётся в памяти после сворачивания"
+        }
         setToggleLabel(tvTgMediaGuardState, settings.tgMediaGuardEnabled)
         tvTgMediaGuardSub.text = if (settings.tgMediaGuardEnabled) {
             "ВКЛ — тест фото/видео при переключении и автосмена SOCKS5 при зависании 10с"
@@ -1828,7 +1955,7 @@ class MainActivity : AppCompatActivity() {
         } else if (!WifiProfileMonitor.hasLocationPermission(this)) {
             items.add("📍 Выдать доступ к геолокации (Android требует для имени Wi-Fi)" to {
                 try {
-                    wifiLocationPermLauncher.launch(
+                    awaitingExternalResult = true; wifiLocationPermLauncher.launch(
                         arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
                     )
                 } catch (_: Exception) {
@@ -1912,6 +2039,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         fullAutoSetupRunning = true
+        updateScanWakeLockState()
         fullAutoSetupCancelFlag.set(false)
         aiCancelFlag.set(false)
         webCancelFlag.set(false)
@@ -2092,6 +2220,7 @@ class MainActivity : AppCompatActivity() {
                 showNotice("✖ Ошибка автонастройки: ${e.message}", "#F87171")
             } finally {
                 fullAutoSetupRunning = false
+                updateScanWakeLockState()
                 cardAutoSetupBanner.visibility = View.GONE
                 renderSettings()
                 updateServiceStatusTiles()
@@ -2232,12 +2361,14 @@ class MainActivity : AppCompatActivity() {
 
         if (isAi) {
             aiScanRunning = true
+            updateScanWakeLockState()
             aiCancelFlag.set(false)
             btnAiStartScan.text = "■ Остановить"
             pbAiScan.progress = 0
             tvAiScanStatus.text = "Запуск полного перебора всех DNS (Нейросети)…"
         } else {
             webScanRunning = true
+            updateScanWakeLockState()
             webCancelFlag.set(false)
             btnWebStartScan.text = "■ Остановить"
             pbWebScan.progress = 0
@@ -2272,12 +2403,14 @@ class MainActivity : AppCompatActivity() {
 
             if (isAi) {
                 aiScanRunning = false
+                updateScanWakeLockState()
                 btnAiStartScan.text = "▶ Подобрать все DNS"
                 pbAiScan.progress = 100
                 aiResults = RouteRanker.sortResults(report.results, aiSortMode)
                 AppSettings.saveScanResults(this@MainActivity, StrategyScope.AI, aiResults)
             } else {
                 webScanRunning = false
+                updateScanWakeLockState()
                 btnWebStartScan.text = "▶ Подобрать для интернета"
                 pbWebScan.progress = 100
                 webResults = RouteRanker.sortResults(report.results, webSortMode)
@@ -2425,6 +2558,7 @@ class MainActivity : AppCompatActivity() {
     private fun startDpiScanConfirmed(totalCnt: Int) {
         if (dpiScanRunning || dpiVideoScanRunning) return
         dpiScanRunning = true
+        updateScanWakeLockState()
         dpiCancelFlag.set(false)
         btnDpiStartScan.text = "■ Остановить"
         pbDpiScan.progress = 0
@@ -2454,6 +2588,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             dpiScanRunning = false
+            updateScanWakeLockState()
             btnDpiStartScan.text = "▶ Подбор DPI (${DpiCatalog.loadAllStrategies(this@MainActivity, settings.dpiSni).size} стратегий)"
             pbDpiScan.progress = 100
             dpiResults = DpiCatalog.sortDpiResults(report.results, dpiSortMode == StrategySortMode.BY_PING)
@@ -2495,6 +2630,7 @@ class MainActivity : AppCompatActivity() {
         val sni = settings.dpiSni
 
         dpiVideoScanRunning = true
+        updateScanWakeLockState()
         dpiVideoCancelFlag.set(false)
         btnDpiTestSelected.text = "■ Стоп"
         btnDpiTestSelected.setTextColor(Color.parseColor("#F87171"))
@@ -2520,6 +2656,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             dpiVideoScanRunning = false
+            updateScanWakeLockState()
             btnDpiTestSelected.text = "▶ Проверить стратегию"
             btnDpiTestSelected.setTextColor(Color.parseColor("#38BDF8"))
             pbDpiScan.progress = 100
@@ -2589,6 +2726,7 @@ class MainActivity : AppCompatActivity() {
     private fun startDpiYoutubeVideoCheckConfirmed() {
         if (dpiVideoScanRunning || dpiScanRunning || fullAutoSetupRunning) return
         dpiVideoScanRunning = true
+        updateScanWakeLockState()
         dpiVideoCancelFlag.set(false)
         btnDpiCheckYtVideo.text = "■ Остановить проверку видео"
         btnDpiCheckYtVideo.setTextColor(Color.parseColor("#F87171"))
@@ -2618,6 +2756,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             dpiVideoScanRunning = false
+            updateScanWakeLockState()
             btnDpiCheckYtVideo.text = "🎬 Видео YouTube (список)"
             btnDpiCheckYtVideo.setTextColor(Color.parseColor("#34D399"))
             pbDpiScan.progress = 100
@@ -2669,7 +2808,7 @@ class MainActivity : AppCompatActivity() {
             },
             "📂 Загрузить из файла (.txt / .list) с устройства" to {
                 try {
-                    importDpiFileLauncher.launch(arrayOf("text/*", "*/*"))
+                    awaitingExternalResult = true; importDpiFileLauncher.launch(arrayOf("text/*", "*/*"))
                 } catch (_: Exception) {
                     Toast.makeText(this, "На этом ТВ нет системного выбора файлов — используйте загрузку с GitHub!", Toast.LENGTH_LONG).show()
                 }
@@ -3158,7 +3297,7 @@ class MainActivity : AppCompatActivity() {
                         .setTitle(title)
                         .setMessage("Файл ($kb) сохранён:\n${res.displayPath}\n\nХотите сразу отправить его?")
                         .setPositiveButton("Поделиться") { _, _ ->
-                            LogExporter.shareFile(this@MainActivity, res.shareFile, title)
+                            awaitingExternalResult = true; LogExporter.shareFile(this@MainActivity, res.shareFile, title)
                         }
                         .setNegativeButton("ОК", null)
                         .showTv()
@@ -3337,6 +3476,7 @@ class MainActivity : AppCompatActivity() {
             tvUpdateState.setTextColor(Color.parseColor("#34D399"))
             showNotice("✓ Обновление ${rel.tagName} скачано. Открываю установщик…", "#34D399")
 
+            awaitingExternalResult = true
             val (status, launchErr) = GithubUpdater.launchApkInstall(this@MainActivity, apkFile)
             when (status) {
                 InstallLaunchStatus.LAUNCHED -> pendingInstallApk = null
@@ -3348,7 +3488,7 @@ class MainActivity : AppCompatActivity() {
                         .setPositiveButton("Открыть настройки") { _, _ ->
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                 try {
-                                    unknownSourcesLauncher.launch(
+                                    awaitingExternalResult = true; unknownSourcesLauncher.launch(
                                         Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
                                     )
                                 } catch (exc: Exception) {
@@ -3405,7 +3545,7 @@ class MainActivity : AppCompatActivity() {
                     Toast.LENGTH_LONG
                 ).show()
                 try {
-                    autoStartVpnPermLauncher.launch(prep)
+                    awaitingExternalResult = true; autoStartVpnPermLauncher.launch(prep)
                     return
                 } catch (_: Exception) {
                 }
@@ -3421,11 +3561,11 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_LONG
             ).show()
             try {
-                autoStartSettingsLauncher.launch(AutoStartHelper.buildBatterySettingsIntent(this))
+                awaitingExternalResult = true; autoStartSettingsLauncher.launch(AutoStartHelper.buildBatterySettingsIntent(this))
                 return
             } catch (_: Exception) {
                 try {
-                    autoStartSettingsLauncher.launch(AutoStartHelper.buildAppDetailsIntent(this))
+                    awaitingExternalResult = true; autoStartSettingsLauncher.launch(AutoStartHelper.buildAppDetailsIntent(this))
                     return
                 } catch (_: Exception) {
                 }
@@ -3441,7 +3581,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_LONG
             ).show()
             try {
-                autoStartSettingsLauncher.launch(AutoStartHelper.buildOverlayIntent(this))
+                awaitingExternalResult = true; autoStartSettingsLauncher.launch(AutoStartHelper.buildOverlayIntent(this))
                 return
             } catch (_: Exception) {
             }
@@ -3475,7 +3615,7 @@ class MainActivity : AppCompatActivity() {
             items.add("✖ Разрешение VPN — нажать и выдать" to {
                 val prep = try { VpnService.prepare(this) } catch (_: Exception) { null }
                 if (prep != null) {
-                    try { autoStartVpnPermLauncher.launch(prep) } catch (_: Exception) {}
+                    try { awaitingExternalResult = true; autoStartVpnPermLauncher.launch(prep) } catch (_: Exception) {}
                 }
             })
         }
@@ -3486,7 +3626,7 @@ class MainActivity : AppCompatActivity() {
             })
         } else {
             items.add("✖ Батарея / фон — открыть настройки" to {
-                try { autoStartSettingsLauncher.launch(AutoStartHelper.buildBatterySettingsIntent(this)) } catch (_: Exception) {}
+                try { awaitingExternalResult = true; autoStartSettingsLauncher.launch(AutoStartHelper.buildBatterySettingsIntent(this)) } catch (_: Exception) {}
             })
         }
 
@@ -3497,18 +3637,18 @@ class MainActivity : AppCompatActivity() {
                 })
             } else {
                 items.add("✖ Поверх других окон — открыть настройки" to {
-                    try { autoStartSettingsLauncher.launch(AutoStartHelper.buildOverlayIntent(this)) } catch (_: Exception) {}
+                    try { awaitingExternalResult = true; autoStartSettingsLauncher.launch(AutoStartHelper.buildOverlayIntent(this)) } catch (_: Exception) {}
                 })
             }
         }
 
         if (perm.hasVpnSettingsScreen) {
             items.add("🛡 Настройки VPN Android (Постоянный VPN)" to {
-                try { autoStartSettingsLauncher.launch(AutoStartHelper.buildVpnSettingsIntent(this)) } catch (_: Exception) {}
+                try { awaitingExternalResult = true; autoStartSettingsLauncher.launch(AutoStartHelper.buildVpnSettingsIntent(this)) } catch (_: Exception) {}
             })
         }
         items.add("⚙ Настройки приложения (Автозапуск / Питание)" to {
-            try { autoStartSettingsLauncher.launch(AutoStartHelper.buildAppDetailsIntent(this)) } catch (_: Exception) {}
+            try { awaitingExternalResult = true; autoStartSettingsLauncher.launch(AutoStartHelper.buildAppDetailsIntent(this)) } catch (_: Exception) {}
         })
 
         val title = if (perm.isFullyReady()) {
@@ -3638,6 +3778,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         tgScanRunning = true
+        updateScanWakeLockState()
         tgCancelFlag.set(false)
         btnTgScanSocks.text = "■ Остановить"
         pbTgScan.progress = 0
@@ -3660,6 +3801,7 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             tgScanRunning = false
+            updateScanWakeLockState()
             btnTgScanSocks.text = "▶ Подобрать SOCKS5"
             pbTgScan.progress = 100
 
@@ -3682,6 +3824,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         tgScanRunning = true
+        updateScanWakeLockState()
         tgCancelFlag.set(false)
         btnTgScanMtproto.text = "Поиск…"
         pbTgScan.progress = 0
@@ -3702,6 +3845,7 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             tgScanRunning = false
+            updateScanWakeLockState()
             btnTgScanMtproto.text = "▶ Подобрать MTProto"
             pbTgScan.progress = 100
 
@@ -3723,6 +3867,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         tgScanRunning = true
+        updateScanWakeLockState()
         btnTgDiscoverBots.text = "Поиск ботов…"
         tvTgScanStatus.text = "Поиск свежих репозиториев ботов на GitHub…"
 
@@ -3734,6 +3879,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             tgScanRunning = false
+            updateScanWakeLockState()
             btnTgDiscoverBots.text = "🔎 Найти новых ботов"
 
             if (discovered.isNotEmpty()) {
