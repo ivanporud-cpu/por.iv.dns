@@ -1,6 +1,7 @@
 package ru.muratoptimizer.smartdns.dpi
 
 import android.content.Context
+import ru.muratoptimizer.smartdns.AppSettings
 
 data class DpiSitePack(
     val id: String,
@@ -171,18 +172,147 @@ object DpiCatalog {
         }
     }
 
-    fun loadAllStrategies(context: Context, sni: String = DEFAULT_DPI_SNI): List<String> {
-        val cleanSni = sni.trim().ifEmpty { DEFAULT_DPI_SNI }
+    data class GithubStrategySource(
+        val id: String,
+        val title: String,
+        val urls: List<String>,
+        val description: String
+    )
+
+    /**
+     * Регулярно обновляемые GitHub-источники стратегий ByeDPI / ByeByeDPI (приоритет YouTube / РФ).
+     */
+    val GITHUB_STRATEGY_SOURCES: List<GithubStrategySource> = listOf(
+        GithubStrategySource(
+            id = "byebyedpi_official",
+            title = "romanvht/ByeByeDPI (официальный каталог)",
+            urls = listOf(
+                "https://raw.githubusercontent.com/romanvht/ByeByeDPI/master/app/src/main/assets/proxytest_strategies.list"
+            ),
+            description = "Основной регулярно обновляемый список стратегий ByeByeDPI (YouTube / GoogleVideo / РФ)"
+        ),
+        GithubStrategySource(
+            id = "byebyedpi_xtg",
+            title = "EwenLoy/ByeByeDPI-x-tg (свежие РФ/YouTube)",
+            urls = listOf(
+                "https://raw.githubusercontent.com/EwenLoy/ByeByeDPI-x-tg/main/app/src/main/assets/proxytest_strategies.list",
+                "https://raw.githubusercontent.com/EwenLoy/ByeByeDPI-x-tg/master/app/src/main/assets/proxytest_strategies.list"
+            ),
+            description = "Активно обновляемый форк ByeByeDPI со свежими пресетами под ТСПУ"
+        ),
+        GithubStrategySource(
+            id = "blockchecks_byedpi",
+            title = "zhoel-sherk/blockcheckS (подборка ТСПУ)",
+            urls = listOf(
+                "https://raw.githubusercontent.com/zhoel-sherk/blockcheckS/master/presets/byedpi/proxytest_strategies.list",
+                "https://raw.githubusercontent.com/zhoel-sherk/blockcheckS/main/presets/byedpi/proxytest_strategies.list"
+            ),
+            description = "Проверенные однострочники ByeDPI из проекта blockcheckS для обхода ТСПУ"
+        )
+    )
+
+    /**
+     * Свежие YouTube-приоритетные стратегии ByeDPI 2026 (мульти-фрагментация, fake/OOB, TLS-rec).
+     */
+    val YOUTUBE_CURATED_EXTRA_STRATEGIES: List<String> = listOf(
+        "-s3:5:2+sm -f-200 -Qr -a1 -At,r,s,c -d1 -s4+sm -s8+sm -d10:3:4+sm -a1",
+        "-o1 -r-5+se -a1",
+        "-o1 -r-5+se -a1 -At,r,s,c -d1 -n {sni} -Qr -f-1 -a1",
+        "-d1 -d3+s -s6+s -d9+s -s20+s -d25+s -s30+s -a1",
+        "-d1 -d3:5:3+s -r1+s -a1",
+        "-o2 -f-30 -At,r,s,c -Mh -r6+s -s2:7:2+sm -s16:6:3+sm -f-250 -a1",
+        "-d1 -s1+s -d3+s -s6+s -d9+s -s15+s -d25+s -a1",
+        "-s1+s -o1 -r1+s -a1"
+    )
+
+    fun normalizeGithubRawUrl(rawInput: String): String {
+        val s = rawInput.trim()
+        if (s.isEmpty()) return ""
+        if (s.startsWith("https://raw.githubusercontent.com/", ignoreCase = true)) return s
+        val blobRegex = Regex("""^https?://github\.com/([^/]+)/([^/]+)/blob/(.+)$""", RegexOption.IGNORE_CASE)
+        val m = blobRegex.matchEntire(s)
+        if (m != null) {
+            return "https://raw.githubusercontent.com/${m.groupValues[1]}/${m.groupValues[2]}/${m.groupValues[3]}"
+        }
+        val rawPathRegex = Regex("""^https?://github\.com/([^/]+)/([^/]+)/raw/(.+)$""", RegexOption.IGNORE_CASE)
+        val m2 = rawPathRegex.matchEntire(s)
+        if (m2 != null) {
+            return "https://raw.githubusercontent.com/${m2.groupValues[1]}/${m2.groupValues[2]}/${m2.groupValues[3]}"
+        }
+        return s
+    }
+
+    /**
+     * Парсит стратегии ByeDPI из текстового файла или GitHub (1 стратегия на строку).
+     * Отбрасывает комментарии, HTML-страницы и несовместимые строки zapret (--wf-tcp / --dpi-desync).
+     */
+    fun parseStrategiesText(raw: String): List<String> {
+        val out = LinkedHashSet<String>()
+        val validFlagRe = Regex("""(?:^|\s)-(?:[dsroOfqtSnMAQKTbEgp]|-?(?:split|disorder|oob|fake|tlsrec|auto|mod-http|hosts|ipset))""")
+        for (rawLine in raw.lines()) {
+            var line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("//") || line.startsWith(";")) continue
+            if (line.startsWith("<") || line.contains("<!DOCTYPE", ignoreCase = true)) continue
+            // Убираем маркеры списков / нумерацию / префикс ciadpi
+            line = line.replace(Regex("""^(?:\d+[.)]\s*|[-*•]\s+(?=-)|`+)"""), "").trim().trimEnd('`')
+            if (line.startsWith("ciadpi ", ignoreCase = true)) line = line.substring(7).trim()
+            if (line.startsWith("byedpi ", ignoreCase = true)) line = line.substring(7).trim()
+            if (!line.startsWith("-")) continue
+            // Пропускаем несовместимые команды от zapret/goodbyedpi
+            if (line.contains("--dpi-desync") || line.contains("--wf-tcp") || line.contains("--wf-udp") || line.contains("winws")) continue
+            if (line.length < 3 || line.length > 420) continue
+            if (!validFlagRe.containsMatchIn(line)) continue
+            out.add(line)
+        }
+        return out.toList()
+    }
+
+    /**
+     * Сортирует загруженные стратегии с приоритетом на обход YouTube / googlevideo.com в РФ:
+     * выше ставятся мульти-этапные стратегии (-At,r,s,c), TLS-record/SNI-split (+s/+sm/+se), OOB (-o) и fake (-f).
+     */
+    fun prioritizeForYoutube(strategies: List<String>): List<String> {
+        fun ytScore(cmd: String): Int {
+            var score = 0
+            if (cmd.contains("+sm") || cmd.contains("+se") || cmd.contains("+s")) score += 35
+            if (cmd.contains("-At,r,s,c") || cmd.contains("-A")) score += 25
+            if (cmd.contains("-o1") || cmd.contains("-o2") || cmd.contains("-o")) score += 20
+            if (cmd.contains("-r-") || cmd.contains("-r1") || cmd.contains("-r")) score += 18
+            if (cmd.contains("-d1") || cmd.contains("-d3") || cmd.contains("-d")) score += 16
+            if (cmd.contains("-f-") || cmd.contains("-Qr") || cmd.contains("{sni}")) score += 15
+            if (cmd.contains("-s1") || cmd.contains("-s2") || cmd.contains("-s3")) score += 12
+            if (cmd.contains("-a1")) score += 8
+            return score
+        }
+        return strategies.distinct().sortedByDescending { ytScore(it) }
+    }
+
+    fun loadBuiltinStrategiesRaw(context: Context): List<String> {
         val raw = try {
             context.assets.open("proxytest_strategies.list").bufferedReader().use { it.readText() }
         } catch (_: Exception) {
             DEFAULT_DPI_COMMAND
         }
+        return parseStrategiesText(raw).ifEmpty { listOf(DEFAULT_DPI_COMMAND) }
+    }
+
+    fun loadAllStrategies(context: Context, sni: String = DEFAULT_DPI_SNI): List<String> {
+        val cleanSni = sni.trim().ifEmpty { DEFAULT_DPI_SNI }
+        val imported = AppSettings.loadImportedDpiStrategies(context)
+        val replaceMode = AppSettings.isImportedDpiReplaceMode(context)
         val out = LinkedHashSet<String>()
-        for (line in raw.lines()) {
-            val t = line.trim()
-            if (t.isEmpty() || t.startsWith("#")) continue
-            out.add(t.replace("{sni}", cleanSni))
+
+        // Импортированные (GitHub / Файл) идут ПЕРВЫМИ (приоритет YouTube)
+        for (line in imported) {
+            out.add(line.replace("{sni}", cleanSni))
+        }
+        if (imported.isEmpty() || !replaceMode) {
+            for (line in loadBuiltinStrategiesRaw(context)) {
+                out.add(line.replace("{sni}", cleanSni))
+            }
+        }
+        if (out.isEmpty()) {
+            out.add(DEFAULT_DPI_COMMAND.replace("{sni}", cleanSni))
         }
         return out.toList()
     }

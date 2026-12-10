@@ -15,10 +15,10 @@ val signingKeyAlias = System.getenv("SIGNING_KEY_ALIAS").takeIf { !it.isNullOrBl
 val signingKeyPass = System.getenv("SIGNING_KEY_PASSWORD").takeIf { !it.isNullOrBlank() } ?: "smartdns2026"
 
 // --- Автоматический инкремент версии при каждой автосборке (CI и локально) ---
-val baseCode = 150
+val baseCode = 162
 val baseMajor = 2
 val baseMinor = 3
-val basePatch = 84
+val basePatch = 91
 
 val isCiBuild = (System.getenv("CI") ?: "").equals("true", ignoreCase = true) ||
     !System.getenv("GITHUB_RUN_NUMBER").isNullOrBlank()
@@ -61,7 +61,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = computedCode
-        versionName = if (isCiBuild) computedName else "2.3.85"
+        versionName = if (isCiBuild) computedName else "2.3.92"
 
         buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"$envGithubRepo\"")
 

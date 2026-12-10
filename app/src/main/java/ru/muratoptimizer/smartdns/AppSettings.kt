@@ -321,6 +321,9 @@ object AppSettings {
     private const val KEY_INITIAL_AUTO_SETUP_DONE = "initial_auto_setup_done_v1"
     private const val KEY_PROMPTED_UNKNOWN_WIFI_SSIDS = "prompted_unknown_wifi_ssids_v1"
     private const val KEY_MANUAL_OVERRIDE_NET_KEY = "manual_override_net_key_v1"
+    private const val KEY_IMPORTED_DPI_STRATEGIES = "imported_dpi_strategies_v1"
+    private const val KEY_IMPORTED_DPI_REPLACE = "imported_dpi_replace_v1"
+    private const val KEY_IMPORTED_DPI_SOURCE = "imported_dpi_source_v1"
 
     private const val KEY_TG_PROXY_MODE = "tg_proxy_mode_v1"
     private const val KEY_TG_BOTS_JSON = "tg_bots_v1"
@@ -765,6 +768,47 @@ object AppSettings {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(KEY_MANUAL_OVERRIDE_NET_KEY)
+            .apply()
+    }
+
+    fun loadImportedDpiStrategies(context: Context): List<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_IMPORTED_DPI_STRATEGIES, "") ?: ""
+        if (raw.isBlank()) return emptyList()
+        return raw.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.distinct()
+    }
+
+    fun isImportedDpiReplaceMode(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_IMPORTED_DPI_REPLACE, false)
+    }
+
+    fun getImportedDpiSourceLabel(context: Context): String {
+        return (context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_IMPORTED_DPI_SOURCE, "") ?: "").trim()
+    }
+
+    fun saveImportedDpiStrategies(
+        context: Context,
+        strategies: List<String>,
+        replaceBuiltin: Boolean,
+        sourceLabel: String
+    ) {
+        val cleaned = strategies.map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.distinct()
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_IMPORTED_DPI_STRATEGIES, cleaned.joinToString("\n"))
+            .putBoolean(KEY_IMPORTED_DPI_REPLACE, replaceBuiltin)
+            .putString(KEY_IMPORTED_DPI_SOURCE, sourceLabel.trim())
+            .apply()
+    }
+
+    fun clearImportedDpiStrategies(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_IMPORTED_DPI_STRATEGIES)
+            .remove(KEY_IMPORTED_DPI_REPLACE)
+            .remove(KEY_IMPORTED_DPI_SOURCE)
             .apply()
     }
 

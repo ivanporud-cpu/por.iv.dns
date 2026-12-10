@@ -167,6 +167,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnDpiDownloadLog: TextView
     private lateinit var btnDpiTestSelected: TextView
     private lateinit var btnDpiCheckYtVideo: TextView
+    private lateinit var btnDpiImportStrategies: TextView
     private lateinit var pbDpiScan: ProgressBar
     private lateinit var tvDpiScanStatus: TextView
     private lateinit var btnDpiSortPing: TextView
@@ -374,6 +375,14 @@ class MainActivity : AppCompatActivity() {
         renderSettings()
         if (autoStartWizardActive) {
             continueAutoStartPermissionWizard()
+        }
+    }
+
+    private val importDpiFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            importDpiStrategiesFromUri(uri)
         }
     }
 
@@ -649,6 +658,7 @@ class MainActivity : AppCompatActivity() {
         btnDpiDownloadLog = findViewById(R.id.btnDpiDownloadLog)
         btnDpiTestSelected = findViewById(R.id.btnDpiTestSelected)
         btnDpiCheckYtVideo = findViewById(R.id.btnDpiCheckYtVideo)
+        btnDpiImportStrategies = findViewById(R.id.btnDpiImportStrategies)
         pbDpiScan = findViewById(R.id.pbDpiScan)
         tvDpiScanStatus = findViewById(R.id.tvDpiScanStatus)
         btnDpiSortPing = findViewById(R.id.btnDpiSortPing)
@@ -731,7 +741,7 @@ class MainActivity : AppCompatActivity() {
                 btnRefreshAllTiles, btnClearCache,
                 btnAiStartScan, btnAiDownloadLog, btnAiSortPing, btnAiSortCoverage,
                 btnWebStartScan, btnWebDownloadLog, btnWebSortPing, btnWebSortCoverage,
-                btnDpiEditSni, btnDpiStartScan, btnDpiDownloadLog, btnDpiTestSelected, btnDpiCheckYtVideo, btnDpiSortPing, btnDpiSortCoverage, tvDpiActiveCmd,
+                btnDpiEditSni, btnDpiStartScan, btnDpiDownloadLog, btnDpiTestSelected, btnDpiCheckYtVideo, btnDpiImportStrategies, btnDpiSortPing, btnDpiSortCoverage, tvDpiActiveCmd,
                 rowWifiProfileBind, rowRunFullAutoSetup,
                 rowWhitelistToggle, rowWhitelistApps, rowGeohide, rowBezmezhau, rowDnsAi, rowCustomDoh,
                 btnResetStrategy, rowCustomDomains, rowAutoBoot, rowIpv6Block, rowTgMediaGuard, rowQuickTile, rowUpdates,
@@ -906,7 +916,7 @@ class MainActivity : AppCompatActivity() {
                 when (which) {
                     0 -> showAddOrRenameProfileDialog(editProfile = null)
                     1 -> showWifiBindingDialog()
-                    2 -> startFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = false)
+                    2 -> confirmAndStartFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = false)
                     3 -> if (curProfile != null) showAddOrRenameProfileDialog(editProfile = curProfile)
                     4 -> if (curProfile != null && profiles.size > 1) {
                         AlertDialog.Builder(this, R.style.TvDarkDialog)
@@ -1093,7 +1103,7 @@ class MainActivity : AppCompatActivity() {
 
         rowAiDomainsQuick.setOnClickListener { showDomainsAndPacksDialog() }
         rowWifiProfileBind.setOnClickListener { showWifiBindingDialog() }
-        rowRunFullAutoSetup.setOnClickListener { startFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = false) }
+        rowRunFullAutoSetup.setOnClickListener { confirmAndStartFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = false) }
 
         // AI tab
         btnAiStartScan.setOnClickListener { toggleDnsScan(StrategyScope.AI) }
@@ -1129,6 +1139,7 @@ class MainActivity : AppCompatActivity() {
         btnDpiDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDpiDownloadLog, origLabel = "⬇ Лог") }
         btnDpiTestSelected.setOnClickListener { toggleTestSelectedDpiStrategy() }
         btnDpiCheckYtVideo.setOnClickListener { toggleDpiYoutubeVideoCheck() }
+        btnDpiImportStrategies.setOnClickListener { showImportDpiStrategiesMenu() }
         btnDpiSortPing.setOnClickListener {
             dpiSortMode = StrategySortMode.BY_PING
             dpiResults = DpiCatalog.sortDpiResults(dpiResults, byPing = true)
@@ -1870,8 +1881,32 @@ class MainActivity : AppCompatActivity() {
 
     // ==================== ПОЛНАЯ АВТОНАСТРОЙКА ВСЕХ ВКЛАДОК ====================
 
+    private fun confirmAndStartFullAutoSetup(autoConnectAtEnd: Boolean, bindCurrentWifi: Boolean) {
+        if (fullAutoSetupRunning || aiScanRunning || webScanRunning || dpiScanRunning || dpiVideoScanRunning || tgScanRunning) {
+            Toast.makeText(this, "Подбор стратегий уже выполняется", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val curProfName = profiles.firstOrNull { it.id == settings.activeProfileId }?.name ?: "Текущий"
+        val dpiCnt = DpiCatalog.loadAllStrategies(this, settings.dpiSni).size
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Перебрать все вкладки заново?")
+            .setMessage(
+                "Для профиля «$curProfName» будет запущен полный перебор ВСЕХ вкладок:\n" +
+                    "• Нейросети (DNS)\n" +
+                    "• Интернет (DNS)\n" +
+                    "• Обход DPI (все $dpiCnt стратегий)\n" +
+                    "• Telegram (прокси)\n\n" +
+                    "Текущие выбранные стратегии и списки этого профиля будут перезаписаны. Продолжить?"
+            )
+            .setPositiveButton("Запустить перебор") { _, _ ->
+                startFullAutoSetup(autoConnectAtEnd = autoConnectAtEnd, bindCurrentWifi = bindCurrentWifi)
+            }
+            .setNegativeButton("Отмена", null)
+            .showTv()
+    }
+
     private fun startFullAutoSetup(autoConnectAtEnd: Boolean, bindCurrentWifi: Boolean) {
-        if (fullAutoSetupRunning || aiScanRunning || webScanRunning || dpiScanRunning || tgScanRunning) {
+        if (fullAutoSetupRunning || aiScanRunning || webScanRunning || dpiScanRunning || dpiVideoScanRunning || tgScanRunning) {
             Toast.makeText(this, "Подбор стратегий уже выполняется", Toast.LENGTH_SHORT).show()
             return
         }
@@ -2376,11 +2411,24 @@ class MainActivity : AppCompatActivity() {
             tvDpiScanStatus.text = "Останавливаю подбор DPI…"
             return
         }
+        val totalCnt = DpiCatalog.loadAllStrategies(this, settings.dpiSni).size
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Перебрать все стратегии DPI заново?")
+            .setMessage("Будут заново проверены все $totalCnt стратегий ByeDPI. Текущие результаты и порядок в списке обновятся.\n\nЗапустить полный перебор?")
+            .setPositiveButton("Запустить перебор") { _, _ ->
+                startDpiScanConfirmed(totalCnt)
+            }
+            .setNegativeButton("Отмена", null)
+            .showTv()
+    }
+
+    private fun startDpiScanConfirmed(totalCnt: Int) {
+        if (dpiScanRunning || dpiVideoScanRunning) return
         dpiScanRunning = true
         dpiCancelFlag.set(false)
         btnDpiStartScan.text = "■ Остановить"
         pbDpiScan.progress = 0
-        tvDpiScanStatus.text = "Запуск теста всех 60 стратегий ByeDPI…"
+        tvDpiScanStatus.text = "Запуск теста всех $totalCnt стратегий ByeDPI…"
 
         val packId = settings.dpiSitePackId
         val sni = settings.dpiSni
@@ -2406,7 +2454,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             dpiScanRunning = false
-            btnDpiStartScan.text = "▶ Подбор DPI (60 стратегий)"
+            btnDpiStartScan.text = "▶ Подбор DPI (${DpiCatalog.loadAllStrategies(this@MainActivity, settings.dpiSni).size} стратегий)"
             pbDpiScan.progress = 100
             dpiResults = DpiCatalog.sortDpiResults(report.results, dpiSortMode == StrategySortMode.BY_PING)
             AppSettings.saveDpiScanResults(this@MainActivity, dpiResults)
@@ -2526,7 +2574,20 @@ class MainActivity : AppCompatActivity() {
         if (dpiResults.isEmpty()) {
             renderDpiScanTab(selectActive = true)
         }
+        val hasScan = dpiResults.any { it.totalCount > 0 }
+        val toCheckCnt = dpiResults.count { !hasScan || it.passedCount > 0 }.coerceAtMost(25)
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Перебрать видео YouTube по списку?")
+            .setMessage("Будет проверена реальная загрузка видео YouTube для $toCheckCnt стратегий по порядку. Это займёт 1–2 минуты.\n\nЗапустить проверку?")
+            .setPositiveButton("Запустить") { _, _ ->
+                startDpiYoutubeVideoCheckConfirmed()
+            }
+            .setNegativeButton("Отмена", null)
+            .showTv()
+    }
 
+    private fun startDpiYoutubeVideoCheckConfirmed() {
+        if (dpiVideoScanRunning || dpiScanRunning || fullAutoSetupRunning) return
         dpiVideoScanRunning = true
         dpiVideoCancelFlag.set(false)
         btnDpiCheckYtVideo.text = "■ Остановить проверку видео"
@@ -2582,9 +2643,169 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ==================== ЗАГРУЗКА СТРАТЕГИЙ DPI (ФАЙЛ / GITHUB, ПРИОРИТЕТ YOUTUBE) ====================
+
+    private fun showImportDpiStrategiesMenu() {
+        if (dpiScanRunning || dpiVideoScanRunning || fullAutoSetupRunning) {
+            Toast.makeText(this, "Сначала остановите текущий подбор стратегий", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val hasImported = AppSettings.loadImportedDpiStrategies(this).isNotEmpty()
+        val items = mutableListOf<Pair<String, () -> Unit>>(
+            "🌐 GitHub: Все источники сразу (YouTube приоритет)" to {
+                downloadGithubDpiStrategies(DpiCatalog.GITHUB_STRATEGY_SOURCES, customUrl = null)
+            },
+            "🌐 GitHub: romanvht/ByeByeDPI (официальный каталог)" to {
+                downloadGithubDpiStrategies(listOf(DpiCatalog.GITHUB_STRATEGY_SOURCES[0]), customUrl = null)
+            },
+            "🌐 GitHub: EwenLoy/ByeByeDPI-x-tg (свежий форк РФ)" to {
+                downloadGithubDpiStrategies(listOf(DpiCatalog.GITHUB_STRATEGY_SOURCES[1]), customUrl = null)
+            },
+            "🌐 GitHub: zhoel-sherk/blockcheckS (обход ТСПУ)" to {
+                downloadGithubDpiStrategies(listOf(DpiCatalog.GITHUB_STRATEGY_SOURCES[2]), customUrl = null)
+            },
+            "🔗 Загрузить по своей ссылке GitHub / URL…" to {
+                showCustomGithubStrategiesUrlDialog()
+            },
+            "📂 Загрузить из файла (.txt / .list) с устройства" to {
+                try {
+                    importDpiFileLauncher.launch(arrayOf("text/*", "*/*"))
+                } catch (_: Exception) {
+                    Toast.makeText(this, "На этом ТВ нет системного выбора файлов — используйте загрузку с GitHub!", Toast.LENGTH_LONG).show()
+                }
+            }
+        )
+        if (hasImported) {
+            items.add("♻ Сбросить список на встроенные (60)" to {
+                AppSettings.clearImportedDpiStrategies(this)
+                rebuildDpiListAfterImport("Сброшено на встроенные стратегии (60)")
+            })
+        }
+
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Источники стратегий DPI (приоритет YouTube)")
+            .setTvItems(items.map { it.first }.toTypedArray()) { which ->
+                items.getOrNull(which)?.second?.invoke()
+            }
+            .setNegativeButton("Закрыть", null)
+            .showTv()
+    }
+
+    private fun showCustomGithubStrategiesUrlDialog() {
+        val input = EditText(this).apply {
+            hint = "https://github.com/.../blob/.../strategies.list"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            setPadding(36, 28, 36, 28)
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Ссылка на список стратегий (GitHub / raw)")
+            .setMessage("Вставьте ссылку на .txt / .list файл с командами ByeDPI (ссылки github.com/blob преобразуются в raw автоматически).")
+            .setView(input)
+            .setPositiveButton("Загрузить") { _, _ ->
+                val url = input.text.toString().trim()
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                    downloadGithubDpiStrategies(emptyList(), customUrl = url)
+                } else {
+                    Toast.makeText(this, "Укажите корректную http(s):// ссылку", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .showTv()
+    }
+
+    private fun downloadGithubDpiStrategies(
+        sources: List<DpiCatalog.GithubStrategySource>,
+        customUrl: String?
+    ) {
+        pbDpiScan.progress = 30
+        tvDpiScanStatus.text = "🌐 Загрузка актуальных стратегий с GitHub…"
+        btnDpiImportStrategies.isEnabled = false
+
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                YoutubeVideoProber.downloadStrategiesFromGithub(sources, customUrl)
+            }
+            btnDpiImportStrategies.isEnabled = true
+            pbDpiScan.progress = 100
+
+            if (!res.ok || res.strategies.isEmpty()) {
+                val err = res.error.ifBlank { "Не удалось скачать стратегии с GitHub" }
+                tvDpiScanStatus.text = "✖ $err"
+                Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            askHowToApplyImportedStrategies(res.strategies, res.sourceLabel)
+        }
+    }
+
+    private fun importDpiStrategiesFromUri(uri: Uri) {
+        uiScope.launch {
+            val parsedPair = withContext(Dispatchers.IO) {
+                try {
+                    val raw = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    val list = DpiCatalog.prioritizeForYoutube(DpiCatalog.parseStrategiesText(raw))
+                    val name = uri.lastPathSegment?.substringAfterLast('/')?.take(24)?.ifBlank { "файл" } ?: "файл"
+                    list to "Файл: $name (${list.size})"
+                } catch (e: Exception) {
+                    emptyList<String>() to "Ошибка чтения файла: ${e.message}"
+                }
+            }
+            val (list, label) = parsedPair
+            if (list.isEmpty()) {
+                tvDpiScanStatus.text = "✖ В файле не найдено валидных команд ByeDPI"
+                Toast.makeText(this@MainActivity, "В файле не найдено валидных стратегий ByeDPI (1 команда с флагами на строку)", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            askHowToApplyImportedStrategies(list, label)
+        }
+    }
+
+    private fun askHowToApplyImportedStrategies(strategies: List<String>, sourceLabel: String) {
+        val preview = strategies.take(3).joinToString("\n") { "• ${it.take(48)}" }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Загружено ${strategies.size} стратегий")
+            .setMessage("Источник: $sourceLabel\nОтсортированы с приоритетом под YouTube.\n\nПримеры:\n$preview\n\nКак применить список?")
+            .setPositiveButton("Добавить в начало (приоритет)") { _, _ ->
+                AppSettings.saveImportedDpiStrategies(this, strategies, replaceBuiltin = false, sourceLabel = sourceLabel)
+                rebuildDpiListAfterImport("✓ Добавлено ${strategies.size} стратегий (приоритет YouTube) · $sourceLabel")
+            }
+            .setNeutralButton("Заменить весь список") { _, _ ->
+                AppSettings.saveImportedDpiStrategies(this, strategies, replaceBuiltin = true, sourceLabel = sourceLabel)
+                rebuildDpiListAfterImport("✓ Список заменён на ${strategies.size} стратегий · $sourceLabel")
+            }
+            .setNegativeButton("Отмена", null)
+            .showTv()
+    }
+
+    private fun rebuildDpiListAfterImport(statusMsg: String) {
+        val allCmds = DpiCatalog.loadAllStrategies(this, settings.dpiSni)
+        val existingByCmd = dpiResults.associateBy { it.command }
+        dpiResults = allCmds.mapIndexed { idx, cmd ->
+            existingByCmd[cmd]?.copy(index = idx + 1)
+                ?: DpiStrategyResult(idx + 1, cmd, 0, 0, 9999, 9999, emptyList())
+        }
+        AppSettings.saveDpiScanResults(this, dpiResults)
+        tvDpiScanStatus.text = statusMsg
+        renderDpiScanTab(selectActive = true)
+        Toast.makeText(this, statusMsg, Toast.LENGTH_LONG).show()
+    }
+
     private fun renderDpiScanTab(selectActive: Boolean) {
         btnDpiSortPing.setBackgroundResource(if (dpiSortMode == StrategySortMode.BY_PING) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnDpiSortCoverage.setBackgroundResource(if (dpiSortMode == StrategySortMode.BY_COVERAGE) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+
+        val allStratsCount = DpiCatalog.loadAllStrategies(this, settings.dpiSni).size
+        if (!dpiScanRunning) {
+            btnDpiStartScan.text = "▶ Подбор DPI ($allStratsCount стратегий)"
+        }
+        val impLabel = AppSettings.getImportedDpiSourceLabel(this)
+        btnDpiImportStrategies.text = if (impLabel.isNotBlank()) {
+            "📥 Стратегии: $impLabel (изменить / обновить)"
+        } else {
+            "📥 Загрузить стратегии (Файл / GitHub · YouTube приоритет)"
+        }
 
         if (dpiResults.isEmpty()) {
             val presets = DpiCatalog.loadAllStrategies(this, settings.dpiSni)
