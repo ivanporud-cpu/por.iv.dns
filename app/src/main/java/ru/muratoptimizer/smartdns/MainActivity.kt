@@ -1204,7 +1204,7 @@ class MainActivity : AppCompatActivity() {
                 if (next) "✓ Контроль медиа Telegram включён (смена SOCKS5 при зависании 10с)"
                 else "Контроль медиа Telegram выключен",
                 Toast.LENGTH_SHORT
-            ).showTv()
+            ).show()
         }
         rowQuickTile.setOnClickListener { onQuickTileRowClicked() }
         rowUpdates.setOnClickListener { showUpdateMenuDialog() }
@@ -2765,7 +2765,7 @@ class MainActivity : AppCompatActivity() {
                         if (settings.useAppWhitelist) "✓ Белый список обновлён (${selected.size} прил.)"
                         else "✓ Сохранено (${selected.size} прил.). Включите переключатель «Белый список» для активации.",
                         Toast.LENGTH_LONG
-                    ).showTv()
+                    ).show()
                 }
                 .setNeutralButton("Очистить все") { _, _ ->
                     updateSettings(settings.copy(whitelistedApps = emptySet()))
@@ -2984,7 +2984,7 @@ class MainActivity : AppCompatActivity() {
                             this,
                             if (nextAuto) "✓ Автоскачивание обновлений включено" else "Автоскачивание обновлений выключено",
                             Toast.LENGTH_SHORT
-                        ).showTv()
+                        ).show()
                         if (nextAuto && settings.githubRepo.isNotBlank()) {
                             checkGithubUpdates(silent = true)
                         }
@@ -3182,7 +3182,7 @@ class MainActivity : AppCompatActivity() {
                     this,
                     "Разрешите создание VPN — нужно для автоподключения при включении ТВ",
                     Toast.LENGTH_LONG
-                ).showTv()
+                ).show()
                 try {
                     autoStartVpnPermLauncher.launch(prep)
                     return
@@ -3198,7 +3198,7 @@ class MainActivity : AppCompatActivity() {
                 this,
                 "Разрешите работу без ограничений батареи для SmartDNS",
                 Toast.LENGTH_LONG
-            ).showTv()
+            ).show()
             try {
                 autoStartSettingsLauncher.launch(AutoStartHelper.buildBatterySettingsIntent(this))
                 return
@@ -3218,7 +3218,7 @@ class MainActivity : AppCompatActivity() {
                 this,
                 "Включите «Поверх других окон» для SmartDNS (гарантирует автостарт на ТВ)",
                 Toast.LENGTH_LONG
-            ).showTv()
+            ).show()
             try {
                 autoStartSettingsLauncher.launch(AutoStartHelper.buildOverlayIntent(this))
                 return
