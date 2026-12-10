@@ -43,6 +43,9 @@ class SmartDnsVpnService : VpnService() {
     private var localDnsServer: SmartDnsLocalDnsServer? = null
     private var telegramRelay: TelegramLocalSocksRelay? = null
     private var dpiClient: DpiNativeClient? = null
+    private var remoteServerBridge: RemoteServerTunnelBridge? = null
+    @Volatile private var activeExtensionSession: ExtensionSession? = null
+    private var heartbeatRunnable: Runnable? = null
     private val running = AtomicBoolean(false)
     private val vpnGeneration = AtomicInteger(0)
     private val writeLock = Any()
@@ -171,6 +174,38 @@ class SmartDnsVpnService : VpnService() {
         }
     }
 
+    private fun startExtensionHeartbeatLoop(
+        endpointsCsv: String,
+        session: ExtensionSession,
+        fallbackSrv: RemoteVpnServer,
+        gen: Int
+    ) {
+        heartbeatRunnable?.let { reloadHandler.removeCallbacks(it) }
+        val r = object : Runnable {
+            override fun run() {
+                if (!running.get() || vpnGeneration.get() != gen) return
+                thread(name = "ExtHeartbeat", isDaemon = true) {
+                    val cur = activeExtensionSession ?: return@thread
+                    if (cur.sessionSecret.isBlank()) return@thread
+                    val hb = ExtensionProtocolClient.heartbeatSession(
+                        endpointsCsv = endpointsCsv,
+                        sessionId = cur.sessionId,
+                        sessionSecret = cur.sessionSecret,
+                        fallbackServer = fallbackSrv
+                    )
+                    if (hb.isSuccess) {
+                        activeExtensionSession = hb.getOrThrow()
+                    }
+                }
+                if (running.get() && vpnGeneration.get() == gen) {
+                    reloadHandler.postDelayed(this, 60_000L)
+                }
+            }
+        }
+        heartbeatRunnable = r
+        reloadHandler.postDelayed(r, 60_000L)
+    }
+
     private fun cancelPendingTunnelRestart() {
         pendingTunnelRestart?.let { reloadHandler.removeCallbacks(it) }
         pendingTunnelRestart = null
@@ -292,22 +327,18 @@ class SmartDnsVpnService : VpnService() {
     private fun handleBackgroundNetworkChange(caps: NetworkCapabilities, reason: String) {
         if (!running.get()) return
         try {
-            val queried = WifiProfileMonitor.queryCurrentNetwork(this, null)
-            val id = if (queried.kind != ActiveNetKind.NONE) queried else WifiProfileMonitor.extractIdentity(this, caps)
-            val netKey = id.networkKey()
-            if (netKey.isNotEmpty() && !AppSettings.isAutoSwitchBlockedForNetwork(this, netKey)) {
-                val matched = when (id.kind) {
-                    ActiveNetKind.WIFI -> if (id.wifiSsid.isNotBlank()) AppSettings.findProfileForWifi(this, id.wifiSsid) else null
-                    ActiveNetKind.MOBILE -> AppSettings.findMobileProfile(this)
-                    else -> null
-                }
-                val curId = currentSettings?.activeProfileId ?: AppSettings.getActiveProfileId(this)
-                if (matched != null && matched.id != curId) {
-                    AppSettings.logI("WIFI", "Автопереключение профиля в фоне (${id.displayLabel()}) → ${matched.name}")
-                    AppSettings.switchProfile(this, matched.id)
-                    reloadConfig(this)
-                    return
-                }
+            val id = WifiProfileMonitor.extractIdentity(this, caps)
+            val matched = when (id.kind) {
+                ActiveNetKind.WIFI -> if (id.wifiSsid.isNotBlank()) AppSettings.findProfileForWifi(this, id.wifiSsid) else null
+                ActiveNetKind.MOBILE -> AppSettings.findMobileProfile(this)
+                else -> null
+            }
+            val curId = currentSettings?.activeProfileId ?: AppSettings.getActiveProfileId(this)
+            if (matched != null && matched.id != curId) {
+                AppSettings.logI("WIFI", "Автопереключение профиля в фоне (${id.displayLabel()}) → ${matched.name}")
+                AppSettings.switchProfile(this, matched.id)
+                reloadConfig(this)
+                return
             }
         } catch (_: Exception) {
         }
@@ -396,6 +427,64 @@ class SmartDnsVpnService : VpnService() {
             telegramRelay = null
         }
 
+        val chosenRemoteServer = if (cfg.remoteServerVpnEnabled) {
+            AppSettings.loadRemoteServers(this).firstOrNull { it.id == cfg.activeRemoteServerId }
+        } else null
+
+        var targetProxyHost = DpiProtocol.VPN_PROXY_HOST
+        var targetProxyPort = DpiProtocol.VPN_PROXY_PORT
+        var useRemoteBridge = false
+
+        val effectiveMaxMin = cfg.sessionMaxMinutes.coerceIn(1, 1440)
+        if (chosenRemoteServer != null && chosenRemoteServer.host.isNotBlank() && chosenRemoteServer.port in 1..65535) {
+            var negotiatedServer = chosenRemoteServer
+            val sessRes = ExtensionProtocolClient.connectSession(
+                endpointsCsv = cfg.remoteApiEndpoints,
+                server = chosenRemoteServer,
+                existingSessionSecret = activeExtensionSession?.sessionSecret
+            )
+            if (sessRes.isSuccess) {
+                val sess = sessRes.getOrThrow()
+                activeExtensionSession = sess
+                negotiatedServer = sess.proxy.copy(
+                    id = chosenRemoteServer.id,
+                    name = if (chosenRemoteServer.isCustom) chosenRemoteServer.name else sess.proxy.name,
+                    isCustom = chosenRemoteServer.isCustom
+                )
+                AppSettings.logI("EXT_PROTO", "Сессия получена: id=${sess.sessionId}, узел=${negotiatedServer.host}:${negotiatedServer.port} (${negotiatedServer.transport.label}), exp=${sess.expiresAt}")
+                startExtensionHeartbeatLoop(cfg.remoteApiEndpoints, sess, negotiatedServer, gen)
+            } else {
+                AppSettings.logW("EXT_PROTO", "API сессии (${sessRes.exceptionOrNull()?.message}) — подключаюсь напрямую к ${chosenRemoteServer.host}:${chosenRemoteServer.port}")
+            }
+
+            val bridge = RemoteServerTunnelBridge(
+                server = negotiatedServer,
+                listenPort = 1091,
+                maxSessionMinutes = effectiveMaxMin,
+                protectSocket = { s -> protect(s) },
+                onSessionLimitReached = { srv ->
+                    if (running.get() && vpnGeneration.get() == gen && cfg.autoReconnectSameServer) {
+                        AppSettings.logI("SRV_VPN", "Сессия ${effectiveMaxMin} мин завершена — переподключаюсь к тому же серверу ${srv.name} (${srv.host}:${srv.port})")
+                        reloadHandler.postDelayed({
+                            if (running.get() && vpnGeneration.get() == gen) {
+                                stopVpn(stopServiceSelf = false, preserveTelegramRelay = true)
+                                startVpn()
+                            }
+                        }, 300L)
+                    }
+                }
+            )
+            if (bridge.start()) {
+                remoteServerBridge = bridge
+                targetProxyHost = "127.0.0.1"
+                targetProxyPort = 1091
+                useRemoteBridge = true
+                AppSettings.logI("SRV_VPN", "VPN-туннель направлен на сервер ${chosenRemoteServer.displayLabel()} (${chosenRemoteServer.host}:${chosenRemoteServer.port})")
+            } else {
+                AppSettings.logW("SRV_VPN", "Не удалось запустить мост к ${chosenRemoteServer.name} — fallback на локальный ByeDPI")
+            }
+        }
+
         val tgIpsetPath = if (activeTgRelayPort > 0) ensureTelegramBypassIpsetFile() else null
         val argv = DpiCatalog.buildByeDpiArgv(
             command = cfg.dpiCommand,
@@ -404,7 +493,7 @@ class SmartDnsVpnService : VpnService() {
             sni = cfg.dpiSni,
             skipDesyncIpsetPath = tgIpsetPath
         )
-        AppSettings.logI("VPN", "Запуск одновременного режима [${cfg.activeEngineSummary()}]: cmd=${cfg.dpiCommand}, dnsPort=${DpiProtocol.LOCAL_SMARTDNS_PORT}, tgRelayPort=$activeTgRelayPort")
+        AppSettings.logI("VPN", "Запуск режима [${cfg.activeEngineSummary()}]: proxy=$targetProxyHost:$targetProxyPort (remote=$useRemoteBridge), dnsPort=${DpiProtocol.LOCAL_SMARTDNS_PORT}, tgRelayPort=$activeTgRelayPort")
         AppSettings.logNet(this, "VPN_DPI_DNS_START")
 
         val client = DpiNativeClient(this, DpiNativeService::class.java, ":native")
@@ -433,8 +522,8 @@ class SmartDnsVpnService : VpnService() {
             }
             val (ok, err) = client.startBlocking(
                 args = argv,
-                host = DpiProtocol.VPN_PROXY_HOST,
-                port = DpiProtocol.VPN_PROXY_PORT,
+                host = targetProxyHost,
+                port = targetProxyPort,
                 dnsRedirectPort = DpiProtocol.LOCAL_SMARTDNS_PORT,
                 blockQuic = cfg.blockIpv6OnSmartDns,
                 tgRelayPort = activeTgRelayPort,
@@ -566,6 +655,20 @@ class SmartDnsVpnService : VpnService() {
         running.set(false)
         activeTunnelFingerprint = ""
         unregisterWakeAndNetworkWatchers()
+
+        heartbeatRunnable?.let { reloadHandler.removeCallbacks(it) }
+        heartbeatRunnable = null
+        val prevSess = activeExtensionSession
+        activeExtensionSession = null
+        val srvBridge = remoteServerBridge
+        remoteServerBridge = null
+        try { srvBridge?.stop() } catch (_: Exception) {}
+        if (prevSess != null && prevSess.sessionSecret.isNotBlank()) {
+            val ep = (currentSettings?.remoteApiEndpoints ?: ExtensionProtocolClient.PRIMARY_API_BASE)
+            thread(name = "ExtDisconnect", isDaemon = true) {
+                ExtensionProtocolClient.disconnectSession(ep, prevSess.sessionId, prevSess.sessionSecret)
+            }
+        }
 
         val c = dpiClient
         dpiClient = null

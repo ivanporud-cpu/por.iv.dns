@@ -224,6 +224,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rowAutoCloseGui: LinearLayout
     private lateinit var tvAutoCloseGuiSub: TextView
     private lateinit var tvAutoCloseGuiState: TextView
+    private lateinit var tvRemoteServerVpnState: TextView
+    private lateinit var tvRemoteServerStatus: TextView
+    private lateinit var spinnerRemoteServers: Spinner
+    private lateinit var btnRemoteServersFetch: TextView
+    private lateinit var btnRemoteServersPing: TextView
+    private lateinit var btnRemoteServerAdd: TextView
+    private lateinit var btnRemoteServerApi: TextView
+    private lateinit var btnRemoteServersImportFile: TextView
+    private lateinit var btnRemoteSessionLimit: TextView
+    private lateinit var btnRemoteAutoReconnectSame: TextView
     private lateinit var rowIpv6Block: LinearLayout
     private lateinit var tvIpv6State: TextView
     private lateinit var rowTgMediaGuard: LinearLayout
@@ -307,6 +317,9 @@ class MainActivity : AppCompatActivity() {
     private var fullAutoSetupRunning: Boolean = false
     private var isActivityVisible: Boolean = false
     private var awaitingExternalResult: Boolean = false
+    private var remoteServers: List<RemoteVpnServer> = emptyList()
+    private var suppressRemoteServerSpinner: Boolean = false
+    private var remoteServerBusy: Boolean = false
     private var scanWakeLock: PowerManager.WakeLock? = null
     private var scanWifiLock: WifiManager.WifiLock? = null
     private val guiCloseHandler = Handler(Looper.getMainLooper())
@@ -403,6 +416,14 @@ class MainActivity : AppCompatActivity() {
     ) { uri ->
         if (uri != null) {
             importDpiStrategiesFromUri(uri)
+        }
+    }
+
+    private val importServersFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            importRemoteServersFromUri(uri)
         }
     }
 
@@ -820,6 +841,16 @@ class MainActivity : AppCompatActivity() {
         rowAutoCloseGui = findViewById(R.id.rowAutoCloseGui)
         tvAutoCloseGuiSub = findViewById(R.id.tvAutoCloseGuiSub)
         tvAutoCloseGuiState = findViewById(R.id.tvAutoCloseGuiState)
+        tvRemoteServerVpnState = findViewById(R.id.tvRemoteServerVpnState)
+        tvRemoteServerStatus = findViewById(R.id.tvRemoteServerStatus)
+        spinnerRemoteServers = findViewById(R.id.spinnerRemoteServers)
+        btnRemoteServersFetch = findViewById(R.id.btnRemoteServersFetch)
+        btnRemoteServersPing = findViewById(R.id.btnRemoteServersPing)
+        btnRemoteServerAdd = findViewById(R.id.btnRemoteServerAdd)
+        btnRemoteServerApi = findViewById(R.id.btnRemoteServerApi)
+        btnRemoteServersImportFile = findViewById(R.id.btnRemoteServersImportFile)
+        btnRemoteSessionLimit = findViewById(R.id.btnRemoteSessionLimit)
+        btnRemoteAutoReconnectSame = findViewById(R.id.btnRemoteAutoReconnectSame)
         rowIpv6Block = findViewById(R.id.rowIpv6Block)
         tvIpv6State = findViewById(R.id.tvIpv6State)
         rowTgMediaGuard = findViewById(R.id.rowTgMediaGuard)
@@ -855,7 +886,7 @@ class MainActivity : AppCompatActivity() {
                 btnDpiEditSni, btnDpiStartScan, btnDpiDownloadLog, btnDpiTestSelected, btnDpiCheckYtVideo, btnDpiImportStrategies, btnDpiSortPing, btnDpiSortCoverage, tvDpiActiveCmd,
                 rowWifiProfileBind, rowRunFullAutoSetup,
                 rowWhitelistToggle, rowWhitelistApps, rowGeohide, rowBezmezhau, rowDnsAi, rowCustomDoh,
-                btnResetStrategy, rowCustomDomains, rowAutoBoot, rowAutoCloseGui, rowIpv6Block, rowTgMediaGuard, rowQuickTile, rowUpdates,
+                btnResetStrategy, rowCustomDomains, rowAutoBoot, rowAutoCloseGui, spinnerRemoteServers, btnRemoteServersFetch, btnRemoteServersPing, btnRemoteServersImportFile, btnRemoteServerAdd, btnRemoteServerApi, btnRemoteSessionLimit, btnRemoteAutoReconnectSame, rowIpv6Block, rowTgMediaGuard, rowQuickTile, rowUpdates,
                 rowLoggingToggle, btnDownloadJournal, btnDownloadLog
             ))
             addAll(serviceTiles.values.map { it.box })
@@ -1317,6 +1348,32 @@ class MainActivity : AppCompatActivity() {
         }
         rowCustomDomains.setOnClickListener { showDomainsAndPacksDialog() }
         rowAutoBoot.setOnClickListener { onAutoBootRowClicked() }
+        tvRemoteServerVpnState.setOnClickListener { toggleRemoteServerVpnMode() }
+        btnRemoteServersFetch.setOnClickListener { fetchRemoteServersFromApi() }
+        btnRemoteServersPing.setOnClickListener { pingAllRemoteServers() }
+        btnRemoteServerAdd.setOnClickListener { showAddCustomRemoteServerDialog() }
+        btnRemoteServerApi.setOnClickListener { showEditRemoteApiDialog() }
+        btnRemoteServersImportFile.setOnClickListener {
+            awaitingExternalResult = true
+            try {
+                importServersFileLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+            } catch (_: Exception) {
+                awaitingExternalResult = false
+                Toast.makeText(this, "Не удалось открыть выбор файла — используйте «➕ Свой» или «🔄 Загрузить»", Toast.LENGTH_LONG).show()
+            }
+        }
+        btnRemoteSessionLimit.setOnClickListener { showSessionLimitDialog() }
+        btnRemoteAutoReconnectSame.setOnClickListener {
+            val next = !settings.autoReconnectSameServer
+            updateSettings(settings.copy(autoReconnectSameServer = next), reloadVpn = VpnStateBus.isRunning())
+            Toast.makeText(
+                this,
+                if (next) "✓ Автопереподключение к тому же серверу после ${settings.sessionMaxMinutes} мин ВКЛ"
+                else "Автопереподключение после лимита сессии ВЫКЛ",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
         rowAutoCloseGui.setOnClickListener {
             val next = !settings.autoCloseGuiOnMinimize
             updateSettings(settings.copy(autoCloseGuiOnMinimize = next), reloadVpn = false)
@@ -1412,6 +1469,335 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ==================== УДАЛЁННЫЕ VPN-СЕРВЕРЫ (SOCKS5 / HTTP / HTTPS) ====================
+
+    private fun renderRemoteServersSection() {
+        if (remoteServers.isEmpty()) {
+            remoteServers = AppSettings.loadRemoteServers(this)
+        }
+        val activeSrv = remoteServers.firstOrNull { it.id == settings.activeRemoteServerId } ?: remoteServers.firstOrNull()
+        if (activeSrv != null && settings.activeRemoteServerId != activeSrv.id) {
+            settings = settings.copy(activeRemoteServerId = activeSrv.id)
+        }
+
+        val effectiveEnabled = settings.remoteServerVpnEnabled && activeSrv != null
+        tvRemoteServerVpnState.text = if (effectiveEnabled) "ВКЛ (ТУННЕЛЬ)" else "ВЫКЛ"
+        tvRemoteServerVpnState.setTextColor(Color.parseColor(if (effectiveEnabled) "#34D399" else "#667B9C"))
+
+        tvRemoteServerStatus.text = if (activeSrv != null) {
+            "${if (effectiveEnabled) "Активен туннель на сервер" else "Выбран узел"}: ${activeSrv.detailSummary()} · лимит ${settings.sessionMaxMinutes}м"
+        } else {
+            "Список серверов пуст — нажмите «🔄 Загрузить», «📂 Файл» или «➕ Свой»"
+        }
+        btnRemoteSessionLimit.text = "⏱ Лимит: ${settings.sessionMaxMinutes} мин"
+        btnRemoteAutoReconnectSame.text = if (settings.autoReconnectSameServer) "🔁 Авто-реконнект: ВКЛ" else "🔁 Авто-реконнект: ВЫКЛ"
+        btnRemoteAutoReconnectSame.setTextColor(Color.parseColor(if (settings.autoReconnectSameServer) "#34D399" else "#94A3B8"))
+
+        val labels = remoteServers.mapIndexed { idx, s -> s.displayLabel(idx + 1) }
+        val adapter = ArrayAdapter(this, R.layout.item_spinner_dark, labels).apply {
+            setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
+        }
+        val selIdx = remoteServers.indexOfFirst { it.id == activeSrv?.id }.coerceAtLeast(0)
+        suppressRemoteServerSpinner = true
+        spinnerRemoteServers.adapter = adapter
+        spinnerRemoteServers.setSelection(selIdx, false)
+        spinnerRemoteServers.post { suppressRemoteServerSpinner = false }
+
+        spinnerRemoteServers.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressRemoteServerSpinner) return
+                val picked = remoteServers.getOrNull(position) ?: return
+                if (picked.id != settings.activeRemoteServerId) {
+                    val enableNow = settings.remoteServerVpnEnabled || VpnStateBus.isRunning()
+                    updateSettings(
+                        settings.copy(activeRemoteServerId = picked.id, remoteServerVpnEnabled = enableNow),
+                        reloadVpn = VpnStateBus.isRunning()
+                    )
+                    if (!VpnStateBus.isRunning()) {
+                        requestVpnPermissionOrStart()
+                    }
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+    }
+
+    private fun toggleRemoteServerVpnMode() {
+        val next = !settings.remoteServerVpnEnabled
+        if (next && remoteServers.isEmpty()) {
+            remoteServers = AppSettings.loadRemoteServers(this)
+        }
+        val srv = remoteServers.firstOrNull { it.id == settings.activeRemoteServerId } ?: remoteServers.firstOrNull()
+        if (next && srv == null) {
+            Toast.makeText(this, "Сначала выберите или добавьте VPN-сервер", Toast.LENGTH_SHORT).show()
+            return
+        }
+        updateSettings(
+            settings.copy(
+                remoteServerVpnEnabled = next,
+                activeRemoteServerId = srv?.id ?: settings.activeRemoteServerId,
+                dpiEnabled = if (next) true else settings.dpiEnabled
+            ),
+            reloadVpn = VpnStateBus.isRunning()
+        )
+        if (next && !VpnStateBus.isRunning()) {
+            requestVpnPermissionOrStart()
+        } else {
+            Toast.makeText(
+                this,
+                if (next) "✓ VPN направлен на сервер ${srv?.name}" else "Режим удалённого VPN-сервера выключен",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun fetchRemoteServersFromApi() {
+        if (remoteServerBusy) return
+        remoteServerBusy = true
+        tvRemoteServerStatus.text = "🔄 Загружаю список VPN-серверов…"
+        val epCsv = settings.remoteApiEndpoints
+        val existingCustom = remoteServers.filter { it.isCustom }
+
+        uiScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                ExtensionProtocolClient.fetchServersFromExtensionApi(epCsv)
+            }
+            remoteServerBusy = false
+            if (outcome.ok && outcome.servers.isNotEmpty()) {
+                val merged = (existingCustom + outcome.servers).distinctBy { "${it.host}:${it.port}:${it.transport.wireName}" }
+                remoteServers = merged
+                AppSettings.saveRemoteServers(this@MainActivity, merged)
+                val nextId = settings.activeRemoteServerId.takeIf { id -> merged.any { it.id == id } } ?: merged.first().id
+                settings = settings.copy(activeRemoteServerId = nextId)
+                AppSettings.save(this@MainActivity, settings)
+                renderRemoteServersSection()
+                val msg = "✓ Загружено ${outcome.servers.size} серверов (${outcome.sourceUsed})"
+                tvRemoteServerStatus.text = msg
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            } else {
+                val msg = "✖ ${outcome.error} — добавьте свой сервер кнопкой «➕ Свой»"
+                tvRemoteServerStatus.text = msg
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun pingAllRemoteServers() {
+        if (remoteServerBusy) return
+        if (remoteServers.isEmpty()) remoteServers = AppSettings.loadRemoteServers(this)
+        remoteServerBusy = true
+        tvRemoteServerStatus.text = "📡 Проверяю пинг ${remoteServers.size} серверов…"
+        val snapshot = remoteServers.toList()
+
+        uiScope.launch {
+            val measured = withContext(Dispatchers.IO) {
+                snapshot.map { srv ->
+                    val ms = RemoteVpnServerCatalog.measureServerTcpPingMs(srv.host, srv.port, timeoutMs = 2200)
+                    srv.copy(pingMs = ms)
+                }.sortedWith(
+                    compareBy<RemoteVpnServer>(
+                        { if (it.pingMs in 1..15_000) 0 else 1 },
+                        { if (it.pingMs in 1..15_000) it.pingMs else Int.MAX_VALUE }
+                    )
+                )
+            }
+            remoteServerBusy = false
+            remoteServers = measured
+            AppSettings.saveRemoteServers(this@MainActivity, measured)
+            val best = measured.firstOrNull { it.pingMs in 1..15_000 }
+            if (best != null && settings.activeRemoteServerId.isBlank()) {
+                settings = settings.copy(activeRemoteServerId = best.id)
+                AppSettings.save(this@MainActivity, settings)
+            }
+            renderRemoteServersSection()
+            val aliveCount = measured.count { it.pingMs in 1..15_000 }
+            val msg = if (best != null) {
+                "✓ Доступно $aliveCount/${measured.size} серверов · лучший: ${best.name} (${best.pingMs} мс)"
+            } else {
+                "✖ Ни один сервер не ответил по TCP"
+            }
+            tvRemoteServerStatus.text = msg
+            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showAddCustomRemoteServerDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 20, 36, 10)
+        }
+        val etName = EditText(this).apply {
+            hint = "Название (например: Мой VPS Нидерланды)"
+            setSingleLine(true)
+        }
+        val etHost = EditText(this).apply {
+            hint = "IP или домен (например: 185.x.x.x или vpn.example.com)"
+            setSingleLine(true)
+        }
+        val etPort = EditText(this).apply {
+            hint = "Порт (например: 1080 или 8080)"
+            setText("1080")
+            setSingleLine(true)
+        }
+        val etUser = EditText(this).apply {
+            hint = "Логин (если требуется, иначе пусто)"
+            setSingleLine(true)
+        }
+        val etPass = EditText(this).apply {
+            hint = "Пароль (если требуется, иначе пусто)"
+            setSingleLine(true)
+        }
+        val transports = RemoteServerTransport.values()
+        var chosenTransportIdx = 0
+        val btnTr = TextView(this).apply {
+            text = "Протокол: ${transports[0].label} (нажмите для смены)"
+            textSize = 14f
+            setTextColor(Color.parseColor("#38BDF8"))
+            setPadding(16, 22, 16, 22)
+            isFocusable = true
+            isClickable = true
+            setOnClickListener {
+                chosenTransportIdx = (chosenTransportIdx + 1) % transports.size
+                text = "Протокол: ${transports[chosenTransportIdx].label} (нажмите для смены)"
+            }
+        }
+        box.addView(etName)
+        box.addView(etHost)
+        box.addView(etPort)
+        box.addView(btnTr)
+        box.addView(etUser)
+        box.addView(etPass)
+
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Добавить VPN / прокси-сервер")
+            .setView(box)
+            .setPositiveButton("Сохранить и выбрать") { _, _ ->
+                val host = etHost.text.toString().trim()
+                val port = etPort.text.toString().trim().toIntOrNull() ?: 0
+                if (host.isEmpty() || port !in 1..65535) {
+                    Toast.makeText(this, "Укажите корректный адрес и порт (1..65535)", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val tr = transports[chosenTransportIdx]
+                val title = etName.text.toString().trim().ifEmpty { "${tr.label} $host:$port" }
+                val newSrv = RemoteVpnServer(
+                    id = "custom_${System.currentTimeMillis()}",
+                    name = title,
+                    country = "Custom",
+                    countryCode = "UN",
+                    host = host,
+                    port = port,
+                    transport = tr,
+                    username = etUser.text.toString().trim(),
+                    password = etPass.text.toString(),
+                    isCustom = true
+                )
+                remoteServers = listOf(newSrv) + remoteServers
+                AppSettings.saveRemoteServers(this, remoteServers)
+                updateSettings(
+                    settings.copy(activeRemoteServerId = newSrv.id, remoteServerVpnEnabled = true),
+                    reloadVpn = VpnStateBus.isRunning()
+                )
+                if (!VpnStateBus.isRunning()) {
+                    requestVpnPermissionOrStart()
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .showTv()
+    }
+
+    private fun importRemoteServersFromUri(uri: Uri) {
+        uiScope.launch {
+            val imported = withContext(Dispatchers.IO) {
+                try {
+                    val raw = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    RemoteVpnServerCatalog.parseImportedServersFromText(raw)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+            if (imported.isEmpty()) {
+                Toast.makeText(this@MainActivity, "В файле не найдено серверов (JSON, socks5:// / http:// или host:port)", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val merged = (imported + remoteServers).distinctBy { "${it.transport.wireName}://${it.host.lowercase(Locale.ROOT)}:${it.port}" }
+            remoteServers = merged
+            AppSettings.saveRemoteServers(this@MainActivity, merged)
+            val firstNew = imported.first()
+            updateSettings(
+                settings.copy(activeRemoteServerId = firstNew.id, remoteServerVpnEnabled = true),
+                reloadVpn = VpnStateBus.isRunning()
+            )
+            renderRemoteServersSection()
+            val msg = "✓ Импортировано серверов: ${imported.size} · выбран ${firstNew.name}"
+            tvRemoteServerStatus.text = msg
+            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            if (!VpnStateBus.isRunning()) {
+                requestVpnPermissionOrStart()
+            }
+        }
+    }
+
+    private fun showSessionLimitDialog() {
+        val presets = arrayOf(
+            "59 минут (рекомендуемый лимит)",
+            "15 минут",
+            "30 минут",
+            "120 минут (2 часа)",
+            "✎ Своё количество минут"
+        )
+        val values = listOf(59, 15, 30, 120)
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Максимальное время сессии сервера")
+            .setTvItems(presets) { which ->
+                if (which < values.size) {
+                    updateSettings(settings.copy(sessionMaxMinutes = values[which]), reloadVpn = VpnStateBus.isRunning())
+                    renderRemoteServersSection()
+                } else {
+                    val et = EditText(this).apply {
+                        setText(settings.sessionMaxMinutes.toString())
+                        setSingleLine(true)
+                    }
+                    AlertDialog.Builder(this, R.style.TvDarkDialog)
+                        .setTitle("Минут до автопереподключения (1..1440)")
+                        .setView(et)
+                        .setPositiveButton("Сохранить") { _, _ ->
+                            val mins = et.text.toString().trim().toIntOrNull()?.coerceIn(1, 1440) ?: 59
+                            updateSettings(settings.copy(sessionMaxMinutes = mins), reloadVpn = VpnStateBus.isRunning())
+                            renderRemoteServersSection()
+                        }
+                        .setNegativeButton("Отмена", null)
+                        .showTv()
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .showTv()
+    }
+
+    private fun showEditRemoteApiDialog() {
+        val input = EditText(this).apply {
+            setText(settings.remoteApiEndpoints)
+            hint = RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            setPadding(36, 28, 36, 28)
+        }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("API-адреса списков серверов")
+            .setMessage("Укажите один или несколько базовых URL через запятую (запрашивается /proxy/servers):")
+            .setView(input)
+            .setPositiveButton("Сохранить и загрузить") { _, _ ->
+                val clean = input.text.toString().trim().ifEmpty { RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV }
+                updateSettings(settings.copy(remoteApiEndpoints = clean), reloadVpn = false)
+                fetchRemoteServersFromApi()
+            }
+            .setNeutralButton("По умолчанию") { _, _ ->
+                updateSettings(settings.copy(remoteApiEndpoints = RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV), reloadVpn = false)
+            }
+            .setNegativeButton("Отмена", null)
+            .showTv()
+    }
+
     private fun renderSettings() {
         btnToggleDns.setBackgroundResource(if (settings.dnsEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnToggleDns.text = if (settings.dnsEnabled) "SmartDNS: ВКЛ" else "SmartDNS: ВЫКЛ"
@@ -1490,6 +1876,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             "ВЫКЛ — интерфейс остаётся в памяти после сворачивания"
         }
+        renderRemoteServersSection()
         setToggleLabel(tvTgMediaGuardState, settings.tgMediaGuardEnabled)
         tvTgMediaGuardSub.text = if (settings.tgMediaGuardEnabled) {
             "ВКЛ — тест фото/видео при переключении и автосмена SOCKS5 при зависании 10с"
