@@ -1514,7 +1514,7 @@ class MainActivity : AppCompatActivity() {
                         reloadVpn = VpnStateBus.isRunning()
                     )
                     if (!VpnStateBus.isRunning()) {
-                        requestVpnPermissionOrStart()
+                        requestStartVpn()
                     }
                 }
             }
@@ -1541,7 +1541,7 @@ class MainActivity : AppCompatActivity() {
             reloadVpn = VpnStateBus.isRunning()
         )
         if (next && !VpnStateBus.isRunning()) {
-            requestVpnPermissionOrStart()
+            requestStartVpn()
         } else {
             Toast.makeText(
                 this,
@@ -1699,7 +1699,7 @@ class MainActivity : AppCompatActivity() {
                     reloadVpn = VpnStateBus.isRunning()
                 )
                 if (!VpnStateBus.isRunning()) {
-                    requestVpnPermissionOrStart()
+                    requestStartVpn()
                 }
             }
             .setNegativeButton("Отмена", null)
@@ -1733,7 +1733,7 @@ class MainActivity : AppCompatActivity() {
             tvRemoteServerStatus.text = msg
             Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
             if (!VpnStateBus.isRunning()) {
-                requestVpnPermissionOrStart()
+                requestStartVpn()
             }
         }
     }

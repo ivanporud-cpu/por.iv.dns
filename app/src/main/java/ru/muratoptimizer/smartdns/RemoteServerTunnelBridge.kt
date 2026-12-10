@@ -2,10 +2,13 @@ package ru.muratoptimizer.smartdns
 
 import android.util.Base64
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -50,7 +53,7 @@ class RemoteServerTunnelBridge(
             serverSocket = srv
             pool = exec
             exec.execute { acceptLoop(srv, exec) }
-            AppSettings.logI("SRV_VPN", "Мост удалённого сервера запущен на 127.0.0.1:$listenPort → ${server.displayLabel()} (${server.host}:${server.port})")
+            AppSettings.logI("SRV_VPN", "Мост удалённого сервера запущен на 127.0.0.1:$listenPort -> ${server.displayLabel()} (${server.host}:${server.port})")
             true
         } catch (e: Exception) {
             AppSettings.logE("SRV_VPN", "Ошибка запуска моста 127.0.0.1:$listenPort: ${e.message}")
@@ -70,7 +73,7 @@ class RemoteServerTunnelBridge(
     private fun acceptLoop(srv: ServerSocket, exec: ExecutorService) {
         while (running.get()) {
             if (isSessionExpired() && sessionLimitFired.compareAndSet(false, true)) {
-                AppSettings.logI("SRV_VPN", "Достигнут лимит сессии (${maxSessionMinutes} мин) для ${server.name} — автопереподключение к тому же серверу")
+                AppSettings.logI("SRV_VPN", "Достигнут лимит сессии ($maxSessionMinutes мин) для ${server.name} — автопереподключение к тому же серверу")
                 try { srv.close() } catch (_: Exception) {}
                 onSessionLimitReached?.invoke(server)
                 break
@@ -185,7 +188,7 @@ class RemoteServerTunnelBridge(
         val ipStr = resolveIpv4ForServer(srv.host) ?: srv.host
         raw.connect(InetSocketAddress(ipStr, srv.port), 6000)
         if (srv.transport == RemoteServerTransport.HTTPS) {
-            val sf = SSLSocketFactory.getDefault()
+            val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
             val ssl = sf.createSocket(raw, srv.host, srv.port, true)
             ssl.soTimeout = 30_000
             return ssl
@@ -225,43 +228,47 @@ class RemoteServerTunnelBridge(
             out.write(0x00); out.write(0x01)
             out.write(0x00); out.write(0x01)
             val pkt = out.toByteArray()
+            var resolvedIp: String? = null
             DatagramSocket().use { ds ->
                 ds.soTimeout = timeoutMs
                 ds.send(DatagramPacket(pkt, pkt.size, InetAddress.getByName(dnsServer), 53))
                 val rx = ByteArray(512)
                 val rp = DatagramPacket(rx, rx.size)
                 ds.receive(rp)
-                if (rp.length < 16) return null
-                val anCount = ((rx[6].toInt() and 0xFF) shl 8) or (rx[7].toInt() and 0xFF)
-                if (anCount <= 0) return null
-                var pos = 12
-                while (pos < rp.length) {
-                    val l = rx[pos].toInt() and 0xFF
-                    if (l == 0) { pos++; break }
-                    if ((l and 0xC0) == 0xC0) { pos += 2; break }
-                    pos += 1 + l
-                }
-                pos += 4
-                for (i in 0 until anCount) {
-                    if (pos >= rp.length) break
-                    while (pos < rp.length) {
-                        val l = rx[pos].toInt() and 0xFF
-                        if (l == 0) { pos++; break }
-                        if ((l and 0xC0) == 0xC0) { pos += 2; break }
-                        pos += 1 + l
+                if (rp.length >= 16) {
+                    val anCount = ((rx[6].toInt() and 0xFF) shl 8) or (rx[7].toInt() and 0xFF)
+                    if (anCount > 0) {
+                        var pos = 12
+                        while (pos < rp.length) {
+                            val l = rx[pos].toInt() and 0xFF
+                            if (l == 0) { pos++; break }
+                            if ((l and 0xC0) == 0xC0) { pos += 2; break }
+                            pos += 1 + l
+                        }
+                        pos += 4
+                        for (i in 0 until anCount) {
+                            if (pos >= rp.length) break
+                            while (pos < rp.length) {
+                                val l = rx[pos].toInt() and 0xFF
+                                if (l == 0) { pos++; break }
+                                if ((l and 0xC0) == 0xC0) { pos += 2; break }
+                                pos += 1 + l
+                            }
+                            if (pos + 10 > rp.length) break
+                            val rType = ((rx[pos].toInt() and 0xFF) shl 8) or (rx[pos + 1].toInt() and 0xFF)
+                            val rdLen = ((rx[pos + 8].toInt() and 0xFF) shl 8) or (rx[pos + 9].toInt() and 0xFF)
+                            pos += 10
+                            if (pos + rdLen > rp.length) break
+                            if (rType == 1 && rdLen == 4) {
+                                resolvedIp = "${rx[pos].toInt() and 0xFF}.${rx[pos + 1].toInt() and 0xFF}.${rx[pos + 2].toInt() and 0xFF}.${rx[pos + 3].toInt() and 0xFF}"
+                                break
+                            }
+                            pos += rdLen
+                        }
                     }
-                    if (pos + 10 > rp.length) break
-                    val rType = ((rx[pos].toInt() and 0xFF) shl 8) or (rx[pos + 1].toInt() and 0xFF)
-                    val rdLen = ((rx[pos + 8].toInt() and 0xFF) shl 8) or (rx[pos + 9].toInt() and 0xFF)
-                    pos += 10
-                    if (pos + rdLen > rp.length) break
-                    if (rType == 1 && rdLen == 4) {
-                        return "${rx[pos].toInt() and 0xFF}.${rx[pos + 1].toInt() and 0xFF}.${rx[pos + 2].toInt() and 0xFF}.${rx[pos + 3].toInt() and 0xFF}"
-                    }
-                    pos += rdLen
                 }
-                null
             }
+            resolvedIp
         } catch (_: Exception) {
             null
         }
@@ -370,14 +377,20 @@ class RemoteServerTunnelBridge(
         pass: String
     ) {
         val sb = StringBuilder()
-        sb.append("CONNECT $host:$port HTTP/1.1\r\n")
-        sb.append("Host: $host:$port\r\n")
-        sb.append("User-Agent: SmartDNS-ByeDPI/2.3\r\n")
+        sb.append("CONNECT $host:$port HTTP/1.1
+")
+        sb.append("Host: $host:$port
+")
+        sb.append("User-Agent: SmartDNS-ByeDPI/2.3
+")
         if (user.isNotEmpty() || pass.isNotEmpty()) {
             val token = Base64.encodeToString("$user:$pass".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-            sb.append("Proxy-Authorization: Basic $token\r\n")
+            sb.append("Proxy-Authorization: Basic $token
+")
         }
-        sb.append("Connection: keep-alive\r\n\r\n")
+        sb.append("Connection: keep-alive
+
+")
 
         val out = BufferedOutputStream(sock.getOutputStream())
         out.write(sb.toString().toByteArray(Charsets.US_ASCII))
@@ -399,8 +412,8 @@ class RemoteServerTunnelBridge(
         while (sb.length < 1024) {
             val b = inp.read()
             if (b < 0) break
-            if (b == '\n') break
-            if (b != '\r') sb.append(b.toChar())
+            if (b == 10) break
+            if (b != 13) sb.append(b.toChar())
         }
         return sb.toString()
     }
