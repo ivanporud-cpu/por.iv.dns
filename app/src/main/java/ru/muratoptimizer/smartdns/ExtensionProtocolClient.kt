@@ -12,7 +12,9 @@ import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
 import java.security.spec.ECPoint
 import java.security.spec.ECPublicKeySpec
 import java.util.Locale
@@ -71,10 +73,18 @@ object ExtensionProtocolClient {
     @Volatile
     private var preferredMirrorUntilMs: Long = 0L
 
+    private fun isSepChar(ch: Char): Boolean = ch == ',' || ch == ';' || ch == ' ' || ch.code == 10 || ch.code == 13
+
     fun candidateBases(endpointsCsv: String, cacheKey: String = "default"): List<String> {
-        val custom = endpointsCsv.split(',', ';', '
-', ' ')
-            .map { it.trim().trimEnd('/') }
+        val custom = endpointsCsv.split(*CharArray(5) { idx ->
+            when (idx) {
+                0 -> ','
+                1 -> ';'
+                2 -> ' '
+                3 -> 10.toChar()
+                else -> 13.toChar()
+            }
+        }).map { it.trim().trimEnd('/') }
             .filter { it.startsWith("https://") || it.startsWith("http://") }
             .distinct()
 
@@ -166,8 +176,15 @@ object ExtensionProtocolClient {
                     } catch (_: Exception) {
                     }
                 }
-                for (tok in t.split(',', ';', '
-', ' ')) {
+                for (tok in t.split(*CharArray(5) { idx ->
+                    when (idx) {
+                        0 -> ','
+                        1 -> ';'
+                        2 -> ' '
+                        3 -> 10.toChar()
+                        else -> 13.toChar()
+                    }
+                })) {
                     val u = tok.trim().trimEnd('/')
                     if (u.startsWith("https://") || u.startsWith("http://")) list.add(u)
                 }
@@ -300,7 +317,7 @@ object ExtensionProtocolClient {
                 val env = sealEncryptedRequest(pubKeyB64, reqObj)
                 val rawResp = requestBinary(base, "proxy/secure/heartbeat", env.body, sessionSecret)
                 val json = env.open(rawResp)
-                if (json.optBoolean("connected", true) == false) {
+                if (!json.optBoolean("connected", true)) {
                     return Result.failure(IllegalStateException("Session revoked by server"))
                 }
                 val parsed = parseSessionResponse(json, fallbackServer = fallbackServer, prevSecret = sessionSecret)
@@ -312,7 +329,7 @@ object ExtensionProtocolClient {
                 val plain = requestJson(base, "proxy/heartbeat", "POST", reqObj.toString(), sessionSecret)
                 if (plain != null) {
                     val json = JSONObject(plain)
-                    if (json.optBoolean("connected", true) == false) {
+                    if (!json.optBoolean("connected", true)) {
                         return Result.failure(IllegalStateException("Session revoked by server"))
                     }
                     val parsed = parseSessionResponse(json, fallbackServer = fallbackServer, prevSecret = sessionSecret)
@@ -398,7 +415,7 @@ object ExtensionProtocolClient {
         val kpg = KeyPairGenerator.getInstance("EC")
         kpg.initialize(ECGenParameterSpec("secp256r1"), rng)
         val kp = kpg.generateKeyPair()
-        val ephPubBytes = encodeUncompressedP256PublicKey(kp.public as java.security.interfaces.ECPublicKey)
+        val ephPubBytes = encodeUncompressedP256PublicKey(kp.public as ECPublicKey)
 
         val ka = KeyAgreement.getInstance("ECDH")
         ka.init(kp.private)
@@ -519,12 +536,12 @@ object ExtensionProtocolClient {
         val params = java.security.AlgorithmParameters.getInstance("EC").apply {
             init(ECGenParameterSpec("secp256r1"))
         }
-        val ecSpec = params.getParameterSpec(java.security.spec.ECParameterSpec::class.java)
+        val ecSpec = params.getParameterSpec(ECParameterSpec::class.java)
         val kf = KeyFactory.getInstance("EC")
         return kf.generatePublic(ECPublicKeySpec(ECPoint(x, y), ecSpec))
     }
 
-    private fun encodeUncompressedP256PublicKey(pub: java.security.interfaces.ECPublicKey): ByteArray {
+    private fun encodeUncompressedP256PublicKey(pub: ECPublicKey): ByteArray {
         val xBytes = toFixedUnsignedBytes(pub.w.affineX, 32)
         val yBytes = toFixedUnsignedBytes(pub.w.affineY, 32)
         return byteArrayOf(0x04) + xBytes + yBytes

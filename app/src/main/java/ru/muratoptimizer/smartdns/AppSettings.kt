@@ -69,6 +69,11 @@ data class SettingsSnapshot(
     val loggingEnabled: Boolean = false,
     val tgMediaGuardEnabled: Boolean = true,
     val autoCloseGuiOnMinimize: Boolean = true,
+    val remoteServerVpnEnabled: Boolean = false,
+    val activeRemoteServerId: String = "",
+    val remoteApiEndpoints: String = RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV,
+    val sessionMaxMinutes: Int = 59,
+    val autoReconnectSameServer: Boolean = true,
     val excludeGeminiInAllMode: Boolean = true,
     val activeStrategyId: String = "",
     val activeStrategyName: String = "",
@@ -89,7 +94,7 @@ data class SettingsSnapshot(
 
     fun tunnelFingerprint(): String {
         val wl = if (useAppWhitelist) whitelistedApps.sorted().joinToString(",") else "ALL"
-        return "dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl"
+        return "dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer"
     }
 
     fun activeStrategyOrNull(): StrategyCandidate? {
@@ -265,6 +270,12 @@ object AppSettings {
     private const val KEY_LOGGING_ENABLED = "logging_enabled_v1"
     private const val KEY_TG_MEDIA_GUARD = "tg_media_guard_v1"
     private const val KEY_AUTO_CLOSE_GUI_MINIMIZE = "auto_close_gui_minimize_v1"
+    private const val KEY_REMOTE_SERVER_VPN_ENABLED = "remote_server_vpn_enabled_v1"
+    private const val KEY_ACTIVE_REMOTE_SERVER_ID = "active_remote_server_id_v1"
+    private const val KEY_REMOTE_API_ENDPOINTS = "remote_api_endpoints_v1"
+    private const val KEY_REMOTE_SERVERS_LIST = "remote_servers_list_v1"
+    private const val KEY_SESSION_MAX_MINUTES = "session_max_minutes_v1"
+    private const val KEY_AUTO_RECONNECT_SAME_SERVER = "auto_reconnect_same_server_v1"
 
     @Volatile
     var isTgMediaGuardEnabled: Boolean = true
@@ -477,6 +488,12 @@ object AppSettings {
             loggingEnabled = p.getBoolean(KEY_LOGGING_ENABLED, false).also { isLoggingEnabled = it },
             tgMediaGuardEnabled = p.getBoolean(KEY_TG_MEDIA_GUARD, true).also { isTgMediaGuardEnabled = it },
             autoCloseGuiOnMinimize = p.getBoolean(KEY_AUTO_CLOSE_GUI_MINIMIZE, true),
+            remoteServerVpnEnabled = p.getBoolean(KEY_REMOTE_SERVER_VPN_ENABLED, false),
+            activeRemoteServerId = (p.getString(KEY_ACTIVE_REMOTE_SERVER_ID, "") ?: "").trim(),
+            remoteApiEndpoints = (p.getString(KEY_REMOTE_API_ENDPOINTS, RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV)
+                ?: RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV).trim().ifEmpty { RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV },
+            sessionMaxMinutes = p.getInt(KEY_SESSION_MAX_MINUTES, 59).coerceIn(1, 1440),
+            autoReconnectSameServer = p.getBoolean(KEY_AUTO_RECONNECT_SAME_SERVER, true),
             excludeGeminiInAllMode = p.getBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, true),
             activeStrategyId = (p.getString(KEY_ACTIVE_STRAT_ID, "") ?: "").trim(),
             activeStrategyName = (p.getString(KEY_ACTIVE_STRAT_NAME, "") ?: "").trim(),
@@ -523,6 +540,11 @@ object AppSettings {
             .putBoolean(KEY_LOGGING_ENABLED, s.loggingEnabled)
             .putBoolean(KEY_TG_MEDIA_GUARD, s.tgMediaGuardEnabled)
             .putBoolean(KEY_AUTO_CLOSE_GUI_MINIMIZE, s.autoCloseGuiOnMinimize)
+            .putBoolean(KEY_REMOTE_SERVER_VPN_ENABLED, s.remoteServerVpnEnabled)
+            .putString(KEY_ACTIVE_REMOTE_SERVER_ID, s.activeRemoteServerId.trim())
+            .putString(KEY_REMOTE_API_ENDPOINTS, s.remoteApiEndpoints.trim().ifEmpty { RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV })
+            .putInt(KEY_SESSION_MAX_MINUTES, s.sessionMaxMinutes.coerceIn(1, 1440))
+            .putBoolean(KEY_AUTO_RECONNECT_SAME_SERVER, s.autoReconnectSameServer)
             .putBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, s.excludeGeminiInAllMode)
             .putString(KEY_ACTIVE_STRAT_ID, s.activeStrategyId.trim())
             .putString(KEY_ACTIVE_STRAT_NAME, s.activeStrategyName.trim())
@@ -813,6 +835,65 @@ object AppSettings {
             .remove(KEY_IMPORTED_DPI_STRATEGIES)
             .remove(KEY_IMPORTED_DPI_REPLACE)
             .remove(KEY_IMPORTED_DPI_SOURCE)
+            .apply()
+    }
+
+    fun loadRemoteServers(context: Context): List<RemoteVpnServer> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_REMOTE_SERVERS_LIST, "") ?: ""
+        if (raw.isBlank()) return RemoteVpnServerCatalog.BUILTIN_SAMPLE_SERVERS
+        return try {
+            val arr = org.json.JSONArray(raw)
+            val list = mutableListOf<RemoteVpnServer>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val host = o.optString("host", "").trim()
+                val port = o.optInt("port", 0)
+                if (host.isEmpty() || port !in 1..65535) continue
+                list.add(
+                    RemoteVpnServer(
+                        id = o.optString("id", "srv_$i"),
+                        name = o.optString("name", "$host:$port"),
+                        country = o.optString("country", ""),
+                        countryCode = o.optString("cc", "UN"),
+                        host = host,
+                        port = port,
+                        transport = RemoteServerTransport.fromWire(o.optString("tr", "http")),
+                        username = o.optString("user", ""),
+                        password = o.optString("pass", ""),
+                        premium = o.optBoolean("pro", false),
+                        pingMs = o.optInt("ping", -1),
+                        isCustom = o.optBoolean("custom", false)
+                    )
+                )
+            }
+            list.ifEmpty { RemoteVpnServerCatalog.BUILTIN_SAMPLE_SERVERS }
+        } catch (_: Exception) {
+            RemoteVpnServerCatalog.BUILTIN_SAMPLE_SERVERS
+        }
+    }
+
+    fun saveRemoteServers(context: Context, servers: List<RemoteVpnServer>) {
+        val arr = org.json.JSONArray()
+        for (s in servers.take(120)) {
+            val o = org.json.JSONObject()
+            o.put("id", s.id)
+            o.put("name", s.name)
+            o.put("country", s.country)
+            o.put("cc", s.countryCode)
+            o.put("host", s.host)
+            o.put("port", s.port)
+            o.put("tr", s.transport.wireName)
+            o.put("user", s.username)
+            o.put("pass", s.password)
+            o.put("pro", s.premium)
+            o.put("ping", s.pingMs)
+            o.put("custom", s.isCustom)
+            arr.put(o)
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_REMOTE_SERVERS_LIST, arr.toString())
             .apply()
     }
 
