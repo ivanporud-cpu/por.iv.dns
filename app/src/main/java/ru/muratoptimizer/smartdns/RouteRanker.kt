@@ -55,7 +55,7 @@ object RouteRanker {
         val fullTargets = DnsCatalog.targetsFor(scope)
         val canaryTargets = DnsCatalog.canaryTargetsFor(scope)
 
-        DiagLogger.i(
+        AppSettings.logI(
             "SCAN",
             "=== Старт полного подбора [${scope.title}]: стратегий=${allStrategies.size}, целей=${fullTargets.size} ==="
         )
@@ -173,7 +173,7 @@ object RouteRanker {
         }
         val deadPhase1 = phase1Items.filter { it !in liveForPhase2 }
 
-        DiagLogger.i("SCAN", "Фаза 1 завершена: живых=${liveForPhase2.size}, не ответили=${deadPhase1.size}, IP=${probeCache.size}")
+        AppSettings.logI("SCAN", "Фаза 1 завершена: живых=${liveForPhase2.size}, не ответили=${deadPhase1.size}, IP=${probeCache.size}")
 
         val finalResults = mutableListOf<StrategyEvalResult>()
         for (dead in deadPhase1) {
@@ -238,7 +238,7 @@ object RouteRanker {
                             phase1Total * 2,
                             "Фаза 2/2 ($done2/$phase2Total): ${strat.name} → ${okList.size}/${fullTargets.size} (${if (avgPing < 9000) "${avgPing} мс" else "—"})"
                         )
-                        DiagLogger.i("SCAN", "  [${strat.transport.label}] ${strat.name}: OK=${okList.size}/${fullTargets.size}, SmartDNS=$subOkCount, avgPing=${avgPing}ms")
+                        AppSettings.logI("SCAN", "  [${strat.transport.label}] ${strat.name}: OK=${okList.size}/${fullTargets.size}, SmartDNS=$subOkCount, avgPing=${avgPing}ms")
                         StrategyEvalResult(strat, scope, okList.size, fullTargets.size, subOkCount, avgPing, bestPing, item.dnsAlive, tResults, hostPins)
                     }
                 }
@@ -253,7 +253,7 @@ object RouteRanker {
 
         val sorted = sortResults(finalResults, StrategySortMode.BY_COVERAGE)
         val elapsedMs = ((System.nanoTime() - tStart) / 1_000_000L).toInt()
-        DiagLogger.i("SCAN", "=== Подбор [${scope.title}] завершён за ${elapsedMs} мс: всего=${sorted.size}, рабочих=${sorted.count { it.passedCount > 0 }} ===")
+        AppSettings.logI("SCAN", "=== Подбор [${scope.title}] завершён за ${elapsedMs} мс: всего=${sorted.size}, рабочих=${sorted.count { it.passedCount > 0 }} ===")
 
         val report = FullStrategyScanReport(
             scope = scope,

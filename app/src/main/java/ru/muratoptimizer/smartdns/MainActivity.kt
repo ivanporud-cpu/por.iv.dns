@@ -44,6 +44,7 @@ import kotlinx.coroutines.withContext
 import ru.muratoptimizer.smartdns.dpi.DpiCatalog
 import ru.muratoptimizer.smartdns.dpi.DpiStrategyResult
 import ru.muratoptimizer.smartdns.dpi.DpiStrategyTester
+import ru.muratoptimizer.smartdns.dpi.YoutubeVideoProber
 import ru.muratoptimizer.smartdns.telegram.TelegramBotKind
 import ru.muratoptimizer.smartdns.telegram.TelegramBotSource
 import ru.muratoptimizer.smartdns.telegram.TelegramMtprotoProxy
@@ -160,6 +161,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnDpiEditSni: TextView
     private lateinit var btnDpiStartScan: TextView
     private lateinit var btnDpiDownloadLog: TextView
+    private lateinit var btnDpiCheckYtVideo: TextView
     private lateinit var pbDpiScan: ProgressBar
     private lateinit var tvDpiScanStatus: TextView
     private lateinit var btnDpiSortPing: TextView
@@ -212,11 +214,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvAutoBootState: TextView
     private lateinit var rowIpv6Block: LinearLayout
     private lateinit var tvIpv6State: TextView
+    private lateinit var rowTgMediaGuard: LinearLayout
+    private lateinit var tvTgMediaGuardSub: TextView
+    private lateinit var tvTgMediaGuardState: TextView
     private lateinit var rowQuickTile: LinearLayout
     private lateinit var tvQuickTileSub: TextView
     private lateinit var rowUpdates: LinearLayout
     private lateinit var tvUpdateSub: TextView
     private lateinit var tvUpdateState: TextView
+    private lateinit var rowLoggingToggle: LinearLayout
+    private lateinit var tvLoggingSub: TextView
+    private lateinit var tvLoggingState: TextView
+    private lateinit var layoutLogsContainer: LinearLayout
     private lateinit var btnDownloadJournal: TextView
     private lateinit var btnDownloadLog: TextView
     private lateinit var tvDnsLogsHeader: TextView
@@ -245,6 +254,8 @@ class MainActivity : AppCompatActivity() {
     private var dpiSortMode: StrategySortMode = StrategySortMode.BY_COVERAGE
     private var dpiScanRunning: Boolean = false
     private val dpiCancelFlag = AtomicBoolean(false)
+    private var dpiVideoScanRunning: Boolean = false
+    private val dpiVideoCancelFlag = AtomicBoolean(false)
     private var suppressDpiSpinner: Boolean = false
     private var suppressDpiPackSpinner: Boolean = false
 
@@ -391,16 +402,16 @@ class MainActivity : AppCompatActivity() {
         profiles = AppSettings.loadProfiles(this)
         aiResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.AI), aiSortMode)
         webResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.WEB), webSortMode)
-        dpiResults = DpiStrategyTester.sortDpiResults(AppSettings.loadDpiScanResults(this), dpiSortMode)
+        dpiResults = DpiCatalog.sortDpiResults(AppSettings.loadDpiScanResults(this), dpiSortMode == StrategySortMode.BY_PING)
         tgBots = AppSettings.loadTelegramBots(this)
         tgSocksPool = AppSettings.loadTelegramSocksPool(this)
         tgMtprotoPool = AppSettings.loadTelegramMtprotoPool(this)
 
-        DiagLogger.i(
+        AppSettings.logI(
             "APP",
             "Открыт главный экран SmartDNS+DPI v${BuildConfig.VERSION_NAME} (TV=${isTelevision()}, engines=${settings.activeEngineSummary()}, wl=${settings.useAppWhitelist}(${settings.whitelistedApps.size}))"
         )
-        DiagLogger.logNetworkSnapshot(this, "APP_OPEN")
+        AppSettings.logNet(this, "APP_OPEN")
 
         bindViews()
         setupTvRemoteFocusAnimations()
@@ -447,7 +458,7 @@ class MainActivity : AppCompatActivity() {
         val firstLaunchNeedsSetup = !AppSettings.isInitialAutoSetupDone(this) &&
             aiResults.isEmpty() && webResults.isEmpty() && dpiResults.none { it.totalCount > 0 }
         if (firstLaunchNeedsSetup) {
-            DiagLogger.i("APP", "Первый запуск — автоматический подбор всех стратегий и автоподключение")
+            AppSettings.logI("APP", "Первый запуск — автоматический подбор всех стратегий и автоподключение")
             btnPower.postDelayed({
                 if (!isFinishing && !isDestroyed && !fullAutoSetupRunning) {
                     startFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = true)
@@ -478,7 +489,7 @@ class MainActivity : AppCompatActivity() {
         }
         val shouldConnect = explicitAutoStart || (allowFromSetting && settings.autoStartOnBoot)
         if (shouldConnect && !VpnStateBus.isRunning()) {
-            DiagLogger.i("APP", "Автоподключение при запуске (explicit=$explicitAutoStart, tv=${isTelevision()}, minimize=$pendingAutoMinimize)")
+            AppSettings.logI("APP", "Автоподключение при запуске (explicit=$explicitAutoStart, tv=${isTelevision()}, minimize=$pendingAutoMinimize)")
             requestStartVpn()
         } else if (pendingAutoMinimize && VpnStateBus.isRunning()) {
             pendingAutoMinimize = false
@@ -491,7 +502,9 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         VpnStateBus.addListener(stateListener)
-        DiagLogger.addListener(diagListener)
+        if (settings.loggingEnabled) {
+            DiagLogger.addListener(diagListener)
+        }
         TelegramStateBus.addListener(tgStateListener)
         if (wifiMonitor == null) {
             wifiMonitor = WifiProfileMonitor(this)
@@ -522,6 +535,7 @@ class MainActivity : AppCompatActivity() {
         aiCancelFlag.set(true)
         webCancelFlag.set(true)
         dpiCancelFlag.set(true)
+        dpiVideoCancelFlag.set(true)
         tgCancelFlag.set(true)
         wifiMonitor?.stop()
         uiScope.cancel()
@@ -628,6 +642,7 @@ class MainActivity : AppCompatActivity() {
         btnDpiEditSni = findViewById(R.id.btnDpiEditSni)
         btnDpiStartScan = findViewById(R.id.btnDpiStartScan)
         btnDpiDownloadLog = findViewById(R.id.btnDpiDownloadLog)
+        btnDpiCheckYtVideo = findViewById(R.id.btnDpiCheckYtVideo)
         pbDpiScan = findViewById(R.id.pbDpiScan)
         tvDpiScanStatus = findViewById(R.id.tvDpiScanStatus)
         btnDpiSortPing = findViewById(R.id.btnDpiSortPing)
@@ -680,11 +695,18 @@ class MainActivity : AppCompatActivity() {
         tvAutoBootState = findViewById(R.id.tvAutoBootState)
         rowIpv6Block = findViewById(R.id.rowIpv6Block)
         tvIpv6State = findViewById(R.id.tvIpv6State)
+        rowTgMediaGuard = findViewById(R.id.rowTgMediaGuard)
+        tvTgMediaGuardSub = findViewById(R.id.tvTgMediaGuardSub)
+        tvTgMediaGuardState = findViewById(R.id.tvTgMediaGuardState)
         rowQuickTile = findViewById(R.id.rowQuickTile)
         tvQuickTileSub = findViewById(R.id.tvQuickTileSub)
         rowUpdates = findViewById(R.id.rowUpdates)
         tvUpdateSub = findViewById(R.id.tvUpdateSub)
         tvUpdateState = findViewById(R.id.tvUpdateState)
+        rowLoggingToggle = findViewById(R.id.rowLoggingToggle)
+        tvLoggingSub = findViewById(R.id.tvLoggingSub)
+        tvLoggingState = findViewById(R.id.tvLoggingState)
+        layoutLogsContainer = findViewById(R.id.layoutLogsContainer)
         btnDownloadJournal = findViewById(R.id.btnDownloadJournal)
         btnDownloadLog = findViewById(R.id.btnDownloadLog)
         tvDnsLogsHeader = findViewById(R.id.tvDnsLogsHeader)
@@ -703,11 +725,11 @@ class MainActivity : AppCompatActivity() {
                 btnRefreshAllTiles, btnClearCache,
                 btnAiStartScan, btnAiDownloadLog, btnAiSortPing, btnAiSortCoverage,
                 btnWebStartScan, btnWebDownloadLog, btnWebSortPing, btnWebSortCoverage,
-                btnDpiEditSni, btnDpiStartScan, btnDpiDownloadLog, btnDpiSortPing, btnDpiSortCoverage, tvDpiActiveCmd,
+                btnDpiEditSni, btnDpiStartScan, btnDpiDownloadLog, btnDpiCheckYtVideo, btnDpiSortPing, btnDpiSortCoverage, tvDpiActiveCmd,
                 rowWifiProfileBind, rowRunFullAutoSetup,
                 rowWhitelistToggle, rowWhitelistApps, rowGeohide, rowBezmezhau, rowDnsAi, rowCustomDoh,
-                btnResetStrategy, rowCustomDomains, rowAutoBoot, rowIpv6Block, rowQuickTile, rowUpdates,
-                btnDownloadJournal, btnDownloadLog
+                btnResetStrategy, rowCustomDomains, rowAutoBoot, rowIpv6Block, rowTgMediaGuard, rowQuickTile, rowUpdates,
+                rowLoggingToggle, btnDownloadJournal, btnDownloadLog
             ))
             addAll(serviceTiles.values.map { it.box })
         }
@@ -785,7 +807,7 @@ class MainActivity : AppCompatActivity() {
         // DPI strategies spinner -> auto-apply on user selection
         spinnerDpiStrategies.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressDpiSpinner || dpiScanRunning) return
+                if (suppressDpiSpinner || dpiScanRunning || dpiVideoScanRunning) return
                 val ev = dpiResults.getOrNull(position) ?: return
                 applyDpiStrategy(ev, notifyUser = true)
             }
@@ -816,7 +838,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun switchToProfile(profileId: String, silentToast: Boolean = false) {
-        if (aiScanRunning || webScanRunning || dpiScanRunning || fullAutoSetupRunning) {
+        if (aiScanRunning || webScanRunning || dpiScanRunning || dpiVideoScanRunning || fullAutoSetupRunning) {
             Toast.makeText(this, "Сначала остановите текущий подбор стратегий", Toast.LENGTH_SHORT).show()
             renderProfileSpinner()
             return
@@ -825,7 +847,7 @@ class MainActivity : AppCompatActivity() {
         profiles = AppSettings.loadProfiles(this)
         aiResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.AI), aiSortMode)
         webResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.WEB), webSortMode)
-        dpiResults = DpiStrategyTester.sortDpiResults(AppSettings.loadDpiScanResults(this), dpiSortMode)
+        dpiResults = DpiCatalog.sortDpiResults(AppSettings.loadDpiScanResults(this), dpiSortMode == StrategySortMode.BY_PING)
         tgBots = AppSettings.loadTelegramBots(this)
         tgSocksPool = AppSettings.loadTelegramSocksPool(this)
         tgMtprotoPool = AppSettings.loadTelegramMtprotoPool(this)
@@ -846,7 +868,7 @@ class MainActivity : AppCompatActivity() {
         SmartDnsVpnService.reloadConfig(this)
 
         val profName = profiles.firstOrNull { it.id == settings.activeProfileId }?.name ?: profileId
-        DiagLogger.i("APP", "Переключён профиль: $profName (dns=${settings.activeStrategyName.ifBlank { "auto" }}, dpi=${settings.dpiCommand})")
+        AppSettings.logI("APP", "Переключён профиль: $profName (dns=${settings.activeStrategyName.ifBlank { "auto" }}, dpi=${settings.dpiCommand})")
         if (!silentToast) {
             Toast.makeText(this, "Профиль: $profName", Toast.LENGTH_SHORT).show()
         }
@@ -1052,7 +1074,7 @@ class MainActivity : AppCompatActivity() {
             SmartDnsVpnService.clearCache(this)
             VpnStateBus.resetStats()
             speedSparkline.reset()
-            DiagLogger.i("APP", "Пользователь сбросил кэш и статистику")
+            AppSettings.logI("APP", "Пользователь сбросил кэш и статистику")
             showNotice("✓ Кэш SmartDNS и счётчики сброшены.", "#34D399")
         }
 
@@ -1092,14 +1114,15 @@ class MainActivity : AppCompatActivity() {
         btnDpiEditSni.setOnClickListener { showEditDpiSniDialog() }
         btnDpiStartScan.setOnClickListener { toggleDpiScan() }
         btnDpiDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDpiDownloadLog, origLabel = "⬇ Лог") }
+        btnDpiCheckYtVideo.setOnClickListener { toggleDpiYoutubeVideoCheck() }
         btnDpiSortPing.setOnClickListener {
             dpiSortMode = StrategySortMode.BY_PING
-            dpiResults = DpiStrategyTester.sortDpiResults(dpiResults, dpiSortMode)
+            dpiResults = DpiCatalog.sortDpiResults(dpiResults, byPing = true)
             renderDpiScanTab(selectActive = true)
         }
         btnDpiSortCoverage.setOnClickListener {
             dpiSortMode = StrategySortMode.BY_COVERAGE
-            dpiResults = DpiStrategyTester.sortDpiResults(dpiResults, dpiSortMode)
+            dpiResults = DpiCatalog.sortDpiResults(dpiResults, byPing = false)
             renderDpiScanTab(selectActive = true)
         }
         tvDpiActiveCmd.setOnClickListener { showEditDpiCommandDialog() }
@@ -1159,8 +1182,31 @@ class MainActivity : AppCompatActivity() {
         rowCustomDomains.setOnClickListener { showDomainsAndPacksDialog() }
         rowAutoBoot.setOnClickListener { onAutoBootRowClicked() }
         rowIpv6Block.setOnClickListener { updateSettings(settings.copy(blockIpv6OnSmartDns = !settings.blockIpv6OnSmartDns)) }
+        rowTgMediaGuard.setOnClickListener {
+            val next = !settings.tgMediaGuardEnabled
+            updateSettings(settings.copy(tgMediaGuardEnabled = next), reloadVpn = false)
+            Toast.makeText(
+                this,
+                if (next) "✓ Контроль медиа Telegram включён (смена SOCKS5 при зависании 10с)"
+                else "Контроль медиа Telegram выключен",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
         rowQuickTile.setOnClickListener { onQuickTileRowClicked() }
         rowUpdates.setOnClickListener { showUpdateMenuDialog() }
+        rowLoggingToggle.setOnClickListener {
+            val next = !settings.loggingEnabled
+            if (next) {
+                updateSettings(settings.copy(loggingEnabled = true), reloadVpn = true)
+                DiagLogger.addListener(diagListener)
+                Toast.makeText(this, "Журнал DNS и диагностический лог включены", Toast.LENGTH_SHORT).show()
+            } else {
+                DiagLogger.removeListener(diagListener)
+                VpnStateBus.resetStats()
+                updateSettings(settings.copy(loggingEnabled = false), reloadVpn = true)
+                Toast.makeText(this, "Логирование и журнал отключены (штатный режим)", Toast.LENGTH_SHORT).show()
+            }
+        }
         btnDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false, triggerBtn = btnDownloadJournal, origLabel = "⬇ Журнал DNS") }
         btnDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDownloadLog, origLabel = "⬇ Полный лог") }
     }
@@ -1292,6 +1338,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
         setToggleLabel(tvIpv6State, settings.blockIpv6OnSmartDns)
+        setToggleLabel(tvTgMediaGuardState, settings.tgMediaGuardEnabled)
+        tvTgMediaGuardSub.text = if (settings.tgMediaGuardEnabled) {
+            "ВКЛ — тест фото/видео при переключении и автосмена SOCKS5 при зависании 10с"
+        } else {
+            "ВЫКЛ — только базовая проверка TLS (без автосмены по зависанию медиа)"
+        }
+        setToggleLabel(tvLoggingState, settings.loggingEnabled)
+        tvLoggingSub.text = if (settings.loggingEnabled) {
+            "ВКЛ — запись DNS-запросов и событий для диагностики"
+        } else {
+            "ВЫКЛ в штатном режиме — не нагружает память и интерфейс"
+        }
+        layoutLogsContainer.visibility = if (settings.loggingEnabled) View.VISIBLE else View.GONE
 
         tvCustomDohVal.text = settings.customDohUrl.ifBlank { "Не задан (нажмите, чтобы указать)" }
 
@@ -1653,7 +1712,7 @@ class MainActivity : AppCompatActivity() {
                 if (matched.id != settings.activeProfileId && !fullAutoSetupRunning &&
                     !aiScanRunning && !webScanRunning && !dpiScanRunning
                 ) {
-                    DiagLogger.i("WIFI", "Обнаружен Wi-Fi «$ssid» — автопереключение на профиль «${matched.name}»")
+                    AppSettings.logI("WIFI", "Обнаружен Wi-Fi «$ssid» — автопереключение на профиль «${matched.name}»")
                     switchToProfile(matched.id, silentToast = true)
                     Toast.makeText(this, "📶 Wi-Fi «$ssid» → профиль «${matched.name}»", Toast.LENGTH_LONG).show()
                 }
@@ -1670,7 +1729,7 @@ class MainActivity : AppCompatActivity() {
             if (mob != null && mob.id != settings.activeProfileId &&
                 !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning
             ) {
-                DiagLogger.i("WIFI", "Переход на мобильную сеть — автопереключение на профиль «${mob.name}»")
+                AppSettings.logI("WIFI", "Переход на мобильную сеть — автопереключение на профиль «${mob.name}»")
                 switchToProfile(mob.id, silentToast = true)
                 Toast.makeText(this, "📱 Мобильная сеть → профиль «${mob.name}»", Toast.LENGTH_SHORT).show()
             }
@@ -1901,7 +1960,7 @@ class MainActivity : AppCompatActivity() {
                                     pbDpiScan.progress = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
                                     tvDpiScanStatus.text = msg
                                     if (partial.isNotEmpty() && (done % 5 == 0 || done == total)) {
-                                        dpiResults = DpiStrategyTester.sortDpiResults(partial, dpiSortMode)
+                                        dpiResults = DpiCatalog.sortDpiResults(partial, dpiSortMode == StrategySortMode.BY_PING)
                                         renderDpiScanTab(selectActive = false)
                                         updateServiceStatusTiles()
                                     }
@@ -1909,7 +1968,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         )
                     }
-                    dpiResults = DpiStrategyTester.sortDpiResults(dpiReport.results, dpiSortMode)
+                    dpiResults = DpiCatalog.sortDpiResults(dpiReport.results, dpiSortMode == StrategySortMode.BY_PING)
                     AppSettings.saveDpiScanResults(this@MainActivity, dpiResults)
                     val bestDpi = dpiResults.firstOrNull { it.passedCount > 0 }
                     if (bestDpi != null) {
@@ -1967,7 +2026,7 @@ class MainActivity : AppCompatActivity() {
                     showNotice("Автонастройка остановлена пользователем (найденные стратегии сохранены).", "#FBBF24")
                 }
             } catch (e: Exception) {
-                DiagLogger.e("APP", "Ошибка полной автонастройки: ${e.message}")
+                AppSettings.logE("APP", "Ошибка полной автонастройки: ${e.message}")
                 showNotice("✖ Ошибка автонастройки: ${e.message}", "#F87171")
             } finally {
                 fullAutoSetupRunning = false
@@ -2030,17 +2089,21 @@ class MainActivity : AppCompatActivity() {
         tvStatErr.text = snap.errors.toString()
         tvDnsPing.text = if (snap.avgDnsMs > 0) "${snap.avgDnsMs} мс" else "— мс"
         tvQpm.text = "${snap.queriesPerMin} зап/мин"
-        tvDnsLogsHeader.text = "ПОСЛЕДНИЕ DNS-ЗАПРОСЫ (в журнале: ${snap.totalJournalCount})"
-
-        if (snap.logs.isEmpty()) {
-            tvDnsLogs.text = if (snap.running) "Активно. Откройте браузер или приложение — запросы появятся здесь." else "Ожидание включения…"
+        if (!settings.loggingEnabled) {
+            tvDnsLogsHeader.text = "ПОСЛЕДНИЕ DNS-ЗАПРОСЫ (журнал выключен)"
+            tvDnsLogs.text = "Выключено в штатном режиме."
         } else {
-            val sb = StringBuilder()
-            for (item in snap.logs.take(12)) {
-                val mark = if (item.ok) "✓" else "✖"
-                sb.append("${item.ts} $mark ${item.host} [${item.qType}] → ${item.route} (${item.ip}, ${item.ms}мс)\n")
+            tvDnsLogsHeader.text = "ПОСЛЕДНИЕ DNS-ЗАПРОСЫ (в журнале: ${snap.totalJournalCount})"
+            if (snap.logs.isEmpty()) {
+                tvDnsLogs.text = if (snap.running) "Активно. Откройте браузер или приложение — запросы появятся здесь." else "Ожидание включения…"
+            } else {
+                val sb = StringBuilder()
+                for (item in snap.logs.take(12)) {
+                    val mark = if (item.ok) "✓" else "✖"
+                    sb.append("${item.ts} $mark ${item.host} [${item.qType}] → ${item.route} (${item.ip}, ${item.ms}мс)\n")
+                }
+                tvDnsLogs.text = sb.toString().trimEnd()
             }
-            tvDnsLogs.text = sb.toString().trimEnd()
         }
     }
 
@@ -2200,7 +2263,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val labels = list.map { it.shortSpinnerLabel() }
+        val labels = list.mapIndexed { idx, ev -> "${idx + 1}. ${ev.shortSpinnerLabel()}" }
         val adapter = ArrayAdapter(this, R.layout.item_spinner_dark, labels).apply {
             setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
         }
@@ -2252,7 +2315,7 @@ class MainActivity : AppCompatActivity() {
             if (isAi) tvAiTargetsDetail else tvWebTargetsDetail
         )
         clearLiveTileProbes()
-        DiagLogger.i("APP", "Применена DNS-стратегия: ${s.name} [${s.transport.label} -> ${s.endpoint}] (${ev.passedCount}/${ev.totalCount}, ${ev.avgPingMs}мс)")
+        AppSettings.logI("APP", "Применена DNS-стратегия: ${s.name} [${s.transport.label} -> ${s.endpoint}] (${ev.passedCount}/${ev.totalCount}, ${ev.avgPingMs}мс)")
         if (notifyUser) {
             Toast.makeText(this, "✓ Применена: ${s.name}", Toast.LENGTH_SHORT).show()
         }
@@ -2277,6 +2340,10 @@ class MainActivity : AppCompatActivity() {
 
     // ==================== АВТОПОДБОР BYEDPI (60 СТРАТЕГИЙ) ====================
     private fun toggleDpiScan() {
+        if (dpiVideoScanRunning) {
+            Toast.makeText(this, "Сначала остановите проверку видео YouTube", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (dpiScanRunning) {
             dpiCancelFlag.set(true)
             tvDpiScanStatus.text = "Останавливаю подбор DPI…"
@@ -2303,7 +2370,7 @@ class MainActivity : AppCompatActivity() {
                             pbDpiScan.progress = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
                             tvDpiScanStatus.text = msg
                             if (partial.isNotEmpty() && (done % 4 == 0 || done == total)) {
-                                dpiResults = DpiStrategyTester.sortDpiResults(partial, dpiSortMode)
+                                dpiResults = DpiCatalog.sortDpiResults(partial, dpiSortMode == StrategySortMode.BY_PING)
                                 renderDpiScanTab(selectActive = false)
                             }
                         }
@@ -2314,7 +2381,7 @@ class MainActivity : AppCompatActivity() {
             dpiScanRunning = false
             btnDpiStartScan.text = "▶ Подбор DPI (60 стратегий)"
             pbDpiScan.progress = 100
-            dpiResults = DpiStrategyTester.sortDpiResults(report.results, dpiSortMode)
+            dpiResults = DpiCatalog.sortDpiResults(report.results, dpiSortMode == StrategySortMode.BY_PING)
             AppSettings.saveDpiScanResults(this@MainActivity, dpiResults)
 
             val workingCnt = dpiResults.count { it.passedCount > 0 }
@@ -2330,20 +2397,88 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun toggleDpiYoutubeVideoCheck() {
+        if (dpiScanRunning || fullAutoSetupRunning) {
+            Toast.makeText(this, "Дождитесь завершения текущего подбора DPI", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (dpiVideoScanRunning) {
+            dpiVideoCancelFlag.set(true)
+            tvDpiScanStatus.text = "Останавливаю проверку загрузки видео YouTube…"
+            return
+        }
+        if (dpiResults.isEmpty()) {
+            renderDpiScanTab(selectActive = true)
+        }
+
+        dpiVideoScanRunning = true
+        dpiVideoCancelFlag.set(false)
+        btnDpiCheckYtVideo.text = "■ Остановить проверку видео"
+        btnDpiCheckYtVideo.setTextColor(Color.parseColor("#F87171"))
+        pbDpiScan.progress = 0
+        tvDpiScanStatus.text = "🎬 Запуск проверки реальной загрузки видео YouTube по отсортированным стратегиям…"
+
+        val snapshotList = dpiResults.toList()
+        val sni = settings.dpiSni
+
+        uiScope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                YoutubeVideoProber.verifySortedStrategiesForYoutubeVideo(
+                    context = this@MainActivity,
+                    sortedStrategies = snapshotList,
+                    sni = sni,
+                    cancelFlag = dpiVideoCancelFlag,
+                    maxToCheck = 25,
+                    onStrategyChecked = { done, total, curList, statusLine ->
+                        runOnUiThread {
+                            pbDpiScan.progress = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
+                            tvDpiScanStatus.text = statusLine
+                            dpiResults = curList
+                            renderDpiScanTab(selectActive = true)
+                        }
+                    }
+                )
+            }
+
+            dpiVideoScanRunning = false
+            btnDpiCheckYtVideo.text = "🎬 Проверить видео YouTube (по отсортированным)"
+            btnDpiCheckYtVideo.setTextColor(Color.parseColor("#34D399"))
+            pbDpiScan.progress = 100
+
+            dpiResults = DpiCatalog.sortDpiResults(updated, byPing = (dpiSortMode == StrategySortMode.BY_PING))
+            AppSettings.saveDpiScanResults(this@MainActivity, dpiResults)
+
+            val okList = dpiResults.filter { it.ytVideoStatus == 1 }
+            val checkedCnt = dpiResults.count { it.ytVideoStatus != 0 }
+            val bestVideo = okList.firstOrNull()
+            if (bestVideo != null) {
+                applyDpiStrategy(bestVideo, notifyUser = false)
+                val spdTxt = if (bestVideo.ytVideoSpeedKbps > 0) "${bestVideo.ytVideoSpeedKbps} КБ/с" else "OK"
+                val msg = "✓ Видео YouTube грузится на ${okList.size} из $checkedCnt · применена №1 (🎬 $spdTxt)"
+                tvDpiScanStatus.text = msg
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            } else {
+                val msg = "✖ Ни одна из $checkedCnt проверенных стратегий не загрузила видеопоток YouTube"
+                tvDpiScanStatus.text = msg
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            }
+            renderDpiScanTab(selectActive = true)
+        }
+    }
+
     private fun renderDpiScanTab(selectActive: Boolean) {
         btnDpiSortPing.setBackgroundResource(if (dpiSortMode == StrategySortMode.BY_PING) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnDpiSortCoverage.setBackgroundResource(if (dpiSortMode == StrategySortMode.BY_COVERAGE) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
 
         if (dpiResults.isEmpty()) {
-            // Заполняем выпадающий список всеми 60 базовыми стратегиями даже до первого теста — можно выбрать сразу!
             val presets = DpiCatalog.loadAllStrategies(this, settings.dpiSni)
             dpiResults = presets.mapIndexed { idx, cmd ->
                 DpiStrategyResult(idx + 1, cmd, 0, 0, 9999, 9999, emptyList())
             }
         }
 
-        val labels = dpiResults.map { ev ->
-            if (ev.totalCount == 0) "#${ev.index} · ${ev.command}" else ev.shortSpinnerLabel()
+        val labels = dpiResults.mapIndexed { idx, ev ->
+            ev.shortSpinnerLabel(rankNumber = idx + 1)
         }
         val adapter = ArrayAdapter(this, R.layout.item_spinner_dark, labels).apply {
             setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
@@ -2357,7 +2492,7 @@ class MainActivity : AppCompatActivity() {
         spinnerDpiStrategies.setSelection(selIdx, false)
         spinnerDpiStrategies.post { suppressDpiSpinner = false }
 
-        renderDpiDetail(dpiResults[selIdx])
+        renderDpiDetail(dpiResults[selIdx], rankNumber = selIdx + 1)
     }
 
     private fun applyDpiStrategy(ev: DpiStrategyResult, notifyUser: Boolean) {
@@ -2369,23 +2504,36 @@ class MainActivity : AppCompatActivity() {
             ),
             reloadVpn = true
         )
-        renderDpiDetail(ev)
+        val curRank = dpiResults.indexOfFirst { it.command == ev.command }.let { if (it >= 0) it + 1 else 0 }
+        renderDpiDetail(ev, rankNumber = curRank)
         liveTileOutcomes.remove("youtube")
         liveTileOutcomes.remove("perplexity")
         ServiceTileProber.clearCache()
-        DiagLogger.i("APP", "Применена DPI-стратегия: ${ev.command} (${ev.passedCount}/${ev.totalCount}, ${ev.avgPingMs}мс)")
+        AppSettings.logI("APP", "Применена DPI-стратегия: ${ev.command} (${ev.passedCount}/${ev.totalCount}, ${ev.avgPingMs}мс)")
         if (notifyUser) {
             Toast.makeText(this, "✓ Применена DPI-стратегия", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun renderDpiDetail(ev: DpiStrategyResult) {
+    private fun renderDpiDetail(ev: DpiStrategyResult, rankNumber: Int = 0) {
         tvDpiActiveCmd.text = "Активная команда (нажмите для правки): ${settings.dpiCommand}"
+        val sb = StringBuilder()
+        if (rankNumber > 0) {
+            sb.append("Позиция в списке: №$rankNumber (базовый пресет #${ev.index})\n")
+        }
+        when (ev.ytVideoStatus) {
+            1 -> sb.append("🎬 Видео YouTube: ✓ ГРУЗИТСЯ (${ev.ytVideoDetail.ifBlank { "${ev.ytVideoSpeedKbps} КБ/с" }})\n")
+            -1 -> sb.append("🎬 Видео YouTube: ✖ НЕ ГРУЗИТСЯ (${ev.ytVideoDetail.ifBlank { "обрыв потока" }})\n")
+        }
         if (ev.siteResults.isEmpty()) {
-            tvDpiSitesDetail.text = "Запустите «Подбор DPI», чтобы увидеть пинг и статус по каждому сайту."
+            if (sb.isEmpty()) {
+                tvDpiSitesDetail.text = "Запустите «Подбор DPI» или «Проверить видео YouTube», чтобы увидеть статус по сайтам."
+            } else {
+                sb.append("Нажмите «Подбор DPI» для полной проверки всех сайтов.")
+                tvDpiSitesDetail.text = sb.toString().trimEnd()
+            }
             return
         }
-        val sb = StringBuilder()
         val tgOk = ev.hasTelegramAccess()
         val ytOk = ev.hasYoutubeAccess()
         val accessLine = when {
@@ -2395,7 +2543,7 @@ class MainActivity : AppCompatActivity() {
             else -> "Telegram: ✖ нет · YouTube: ✖ нет"
         }
         sb.append("$accessLine\n")
-        sb.append("Стратегия #${ev.index}: прошло ${ev.passedCount}/${ev.totalCount}, средний пинг ${if (ev.avgPingMs < 9000) "${ev.avgPingMs} мс" else "—"}\n")
+        sb.append("Прошло сайтов: ${ev.passedCount}/${ev.totalCount}, средний пинг ${if (ev.avgPingMs < 9000) "${ev.avgPingMs} мс" else "—"}\n")
         for (sr in ev.siteResults) {
             val mark = if (sr.ok) "✓" else "✖"
             val p = if (sr.ok) "${sr.pingMs}мс" else "сбой"
@@ -2636,6 +2784,7 @@ class MainActivity : AppCompatActivity() {
 
     // ==================== ЭКСПОРТ ЛОГОВ ====================
     private fun renderDiagLogs(recent: List<String>, total: Int) {
+        if (!settings.loggingEnabled) return
         tvDiagLogsHeader.text = "ДИАГНОСТИЧЕСКИЙ ЛОГ (строк: $total)"
         tvDiagLogs.text = if (recent.isEmpty()) "События появятся здесь…" else recent.takeLast(12).joinToString("\n")
     }

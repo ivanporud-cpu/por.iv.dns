@@ -66,6 +66,8 @@ data class SettingsSnapshot(
     val customDomains: Set<String> = emptySet(),
     val githubRepo: String = "",
     val autoInstallUpdates: Boolean = true,
+    val loggingEnabled: Boolean = false,
+    val tgMediaGuardEnabled: Boolean = true,
     val excludeGeminiInAllMode: Boolean = true,
     val activeStrategyId: String = "",
     val activeStrategyName: String = "",
@@ -259,6 +261,34 @@ object AppSettings {
     private const val KEY_RANKED_ROUTES = "ranked_routes_json"
     private const val KEY_GITHUB_REPO = "github_repo"
     private const val KEY_AUTO_INSTALL_UPDATES = "auto_install_updates_v1"
+    private const val KEY_LOGGING_ENABLED = "logging_enabled_v1"
+    private const val KEY_TG_MEDIA_GUARD = "tg_media_guard_v1"
+
+    @Volatile
+    var isTgMediaGuardEnabled: Boolean = true
+
+    @Volatile
+    var isLoggingEnabled: Boolean = false
+
+    fun logI(tag: String, msg: String) {
+        if (isLoggingEnabled) DiagLogger.i(tag, msg)
+    }
+
+    fun logW(tag: String, msg: String) {
+        if (isLoggingEnabled) DiagLogger.w(tag, msg)
+    }
+
+    fun logE(tag: String, msg: String) {
+        if (isLoggingEnabled) DiagLogger.e(tag, msg)
+    }
+
+    fun logD(tag: String, msg: String) {
+        if (isLoggingEnabled) DiagLogger.d(tag, msg)
+    }
+
+    fun logNet(context: Context, tag: String) {
+        if (isLoggingEnabled) DiagLogger.logNetworkSnapshot(context, tag)
+    }
     private const val KEY_LAST_UPDATE_CHECK = "last_update_check_ms"
     private const val KEY_EXCLUDE_GEMINI_IN_ALL = "exclude_gemini_in_all"
 
@@ -437,6 +467,8 @@ object AppSettings {
             customDomains = cleanCustom,
             githubRepo = effectiveRepo,
             autoInstallUpdates = p.getBoolean(KEY_AUTO_INSTALL_UPDATES, true),
+            loggingEnabled = p.getBoolean(KEY_LOGGING_ENABLED, false).also { isLoggingEnabled = it },
+            tgMediaGuardEnabled = p.getBoolean(KEY_TG_MEDIA_GUARD, true).also { isTgMediaGuardEnabled = it },
             excludeGeminiInAllMode = p.getBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, true),
             activeStrategyId = (p.getString(KEY_ACTIVE_STRAT_ID, "") ?: "").trim(),
             activeStrategyName = (p.getString(KEY_ACTIVE_STRAT_NAME, "") ?: "").trim(),
@@ -457,6 +489,8 @@ object AppSettings {
     }
 
     fun save(context: Context, s: SettingsSnapshot) {
+        isLoggingEnabled = s.loggingEnabled
+        isTgMediaGuardEnabled = s.tgMediaGuardEnabled
         val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         p.edit()
             .putString(KEY_ACTIVE_PROFILE_ID, s.activeProfileId.trim().ifEmpty { DEFAULT_PROFILE_HOME })
@@ -478,6 +512,8 @@ object AppSettings {
             .putStringSet(KEY_CUSTOM_DOMAINS, s.customDomains.toSet())
             .putString(KEY_GITHUB_REPO, GithubUpdater.normalizeRepo(s.githubRepo))
             .putBoolean(KEY_AUTO_INSTALL_UPDATES, s.autoInstallUpdates)
+            .putBoolean(KEY_LOGGING_ENABLED, s.loggingEnabled)
+            .putBoolean(KEY_TG_MEDIA_GUARD, s.tgMediaGuardEnabled)
             .putBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, s.excludeGeminiInAllMode)
             .putString(KEY_ACTIVE_STRAT_ID, s.activeStrategyId.trim())
             .putString(KEY_ACTIVE_STRAT_NAME, s.activeStrategyName.trim())
@@ -1036,6 +1072,9 @@ object AppSettings {
             o.put("avgPing", ev.avgPingMs)
             o.put("bestPing", ev.bestPingMs)
             o.put("evalAt", ev.evaluatedAtMs)
+            o.put("ytVidSt", ev.ytVideoStatus)
+            o.put("ytVidSpd", ev.ytVideoSpeedKbps)
+            o.put("ytVidDet", ev.ytVideoDetail)
             val sArr = JSONArray()
             for (sr in ev.siteResults) {
                 val so = JSONObject()
@@ -1096,7 +1135,10 @@ object AppSettings {
                         avgPingMs = o.optInt("avgPing", 9999),
                         bestPingMs = o.optInt("bestPing", 9999),
                         siteResults = sites,
-                        evaluatedAtMs = o.optLong("evalAt", 0L)
+                        evaluatedAtMs = o.optLong("evalAt", 0L),
+                        ytVideoStatus = o.optInt("ytVidSt", 0),
+                        ytVideoSpeedKbps = o.optInt("ytVidSpd", 0),
+                        ytVideoDetail = o.optString("ytVidDet", "")
                     )
                 )
             }

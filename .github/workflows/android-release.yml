@@ -37,7 +37,7 @@ jobs:
             echo "ANDROID_NDK_HOME=$SDK_DIR/ndk/26.1.10909125" >> "$GITHUB_ENV"
           fi
 
-      - name: Build Release APK (auto-increment version)
+      - name: Build Release APK (auto-increment version on every edit)
         run: |
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
@@ -52,8 +52,8 @@ jobs:
           if [ -f app/build/version_info.env ]; then
             cat app/build/version_info.env >> "$GITHUB_OUTPUT"
           else
-            NEW_CODE=$((31 + GITHUB_RUN_NUMBER))
-            NEW_NAME="2.3.$((4 + GITHUB_RUN_NUMBER))"
+            NEW_CODE=$((100 + GITHUB_RUN_NUMBER))
+            NEW_NAME="2.3.$((40 + GITHUB_RUN_NUMBER))"
             echo "VERSION_CODE=${NEW_CODE}" >> "$GITHUB_OUTPUT"
             echo "VERSION_NAME=${NEW_NAME}" >> "$GITHUB_OUTPUT"
           fi
@@ -62,14 +62,15 @@ jobs:
         run: |
           APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
           mkdir -p release_out
-          cp "$APK_SRC" "release_out/SmartDNS-ByeDPI-v${{ steps.ver.outputs.VERSION_NAME }}.apk"
+          cp "$APK_SRC" "release_out/SmartDNS_Bypass_v${{ steps.ver.outputs.VERSION_NAME }}.apk"
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release (Latest)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.VERSION_NAME }}
           name: SmartDNS + ByeDPI v${{ steps.ver.outputs.VERSION_NAME }}
+          make_latest: true
           body: |
             Автоматическая сборка релиза v${{ steps.ver.outputs.VERSION_NAME }} (versionCode ${{ steps.ver.outputs.VERSION_CODE }}).
-            Приложение на Android / Android TV автоматически скачает и предложит установить это обновление.
+            Обновляется автоматически через Настройки -> Обновления через GitHub.
           files: release_out/*.apk

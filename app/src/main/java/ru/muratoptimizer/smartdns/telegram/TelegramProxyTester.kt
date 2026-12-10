@@ -1,5 +1,6 @@
 package ru.muratoptimizer.smartdns.telegram
 
+import ru.muratoptimizer.smartdns.AppSettings
 import android.net.Uri
 import android.os.Build
 import okhttp3.OkHttpClient
@@ -201,11 +202,189 @@ object TelegramProxyTester {
         }
     }
 
+    data class MediaProbeResult(
+        val ok: Boolean,
+        val pingMs: Int,
+        val speedKbps: Int,
+        val bytesRead: Int,
+        val mediaDcOk: Boolean,
+        val detail: String
+    )
+
+    private const val MEDIA_TEST_TARGET_BYTES = 131_072 // 128 КБ для проверки реальной скорости загрузки
+    private const val MEDIA_MIN_BYTES_OK = 28_672       // минимум 28 КБ устойчивого потока (отсеивает 16КБ-обрывы)
+    private const val MEDIA_MIN_SPEED_KBPS = 35         // минимум ~35 КБ/с для фото/видео
+    private val MEDIA_EXTRA_DCS = listOf("149.154.167.51" to 443, "91.108.56.130" to 443)
+
+    /**
+     * Глубокая проверка SOCKS5 для загрузки медиа (фото/видео) в Telegram:
+     * 1) SOCKS5 CONNECT + TLS к 149.154.167.99:443 (telegram.org)
+     * 2) Скачивание реального блока до 128 КБ (GET /faq без сжатия) с замером скорости в КБ/с
+     * 3) Проверка доступности медиа-DC Telegram (149.154.167.51 / 91.108.56.130)
+     */
+    fun probeSocks5MediaCapability(
+        proxy: TelegramSocksProxy,
+        protectSocket: ((Socket) -> Boolean)? = null,
+        timeoutMs: Int = 4200
+    ): MediaProbeResult {
+        val dcBytes = try {
+            InetAddress.getByName(TG_TLS_TEST_IP).address
+        } catch (_: Exception) {
+            return MediaProbeResult(false, -1, 0, 0, false, "bad DC IP")
+        }
+        if (dcBytes.size != 4) return MediaProbeResult(false, -1, 0, 0, false, "bad DC IP")
+
+        val t0 = System.nanoTime()
+        var sock: Socket? = null
+        var sslSock: SSLSocket? = null
+        return try {
+            sock = Socket()
+            protectSocket?.invoke(sock)
+            sock.tcpNoDelay = true
+            sock.connect(InetSocketAddress(proxy.host, proxy.port), minOf(timeoutMs, 2600))
+            sock.soTimeout = minOf(timeoutMs, 3000)
+
+            val out = sock.getOutputStream()
+            val inp = DataInputStream(sock.getInputStream())
+
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
+            if (inp.readUnsignedByte() != 0x05 || inp.readUnsignedByte() != 0x00) {
+                return MediaProbeResult(false, -2, 0, 0, false, "SOCKS5 auth/proto")
+            }
+
+            sock.soTimeout = maxOf(timeoutMs, 3500)
+            out.write(byteArrayOf(0x05, 0x01))
+            out.flush()
+            out.write(
+                byteArrayOf(
+                    0x00, 0x01,
+                    dcBytes[0], dcBytes[1], dcBytes[2], dcBytes[3],
+                    ((TG_TLS_TEST_PORT shr 8) and 0xFF).toByte(),
+                    (TG_TLS_TEST_PORT and 0xFF).toByte()
+                )
+            )
+            out.flush()
+
+            val rVer = inp.readUnsignedByte()
+            val rRep = inp.readUnsignedByte()
+            inp.readUnsignedByte()
+            val rAtyp = inp.readUnsignedByte()
+            if (rVer != 0x05 || rRep != 0x00) {
+                return MediaProbeResult(false, -3, 0, 0, false, "CONNECT rep=$rRep")
+            }
+            when (rAtyp) {
+                0x01 -> inp.readFully(ByteArray(6))
+                0x04 -> inp.readFully(ByteArray(18))
+                0x03 -> {
+                    val len = inp.readUnsignedByte()
+                    inp.readFully(ByteArray(len + 2))
+                }
+            }
+
+            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            sslSock = factory.createSocket(sock, TG_TLS_TEST_HOST, TG_TLS_TEST_PORT, true) as SSLSocket
+            sslSock.soTimeout = maxOf(timeoutMs, 3500)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val params = sslSock.sslParameters
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                sslSock.sslParameters = params
+            }
+            sslSock.startHandshake()
+            val session = sslSock.session
+            if (!session.isValid || !HttpsURLConnection.getDefaultHostnameVerifier().verify(TG_TLS_TEST_HOST, session)) {
+                return MediaProbeResult(false, -4, 0, 0, false, "TLS cert invalid")
+            }
+            val pingMs = maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
+
+            // Запрашиваем крупную страницу /faq без gzip на том же IP Telegram для замера реального потока
+            val req = (
+                "GET /faq HTTP/1.1\r\n" +
+                    "Host: $TG_TLS_TEST_HOST\r\n" +
+                    "User-Agent: Mozilla/5.0\r\n" +
+                    "Accept-Encoding: identity\r\n" +
+                    "Connection: close\r\n\r\n"
+                ).toByteArray(Charsets.US_ASCII)
+            val dlStart = System.nanoTime()
+            sslSock.outputStream.write(req)
+            sslSock.outputStream.flush()
+
+            val sslIn = sslSock.inputStream
+            val buf = ByteArray(8192)
+            var totalRead = 0
+            val deadlineNs = dlStart + (timeoutMs.toLong() * 1_000_000L)
+            while (totalRead < MEDIA_TEST_TARGET_BYTES && System.nanoTime() < deadlineNs) {
+                val remMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt().coerceIn(300, 2200)
+                sslSock.soTimeout = remMs
+                val n = try {
+                    sslIn.read(buf)
+                } catch (_: Exception) {
+                    break
+                }
+                if (n <= 0) break
+                totalRead += n
+            }
+
+            val dlElapsedMs = maxOf(1L, (System.nanoTime() - dlStart) / 1_000_000L)
+            val speedKbps = ((totalRead.toLong() * 1000L) / dlElapsedMs / 1024L).toInt()
+            val mediaDcOk = probeMediaDcConnect(proxy, protectSocket, timeoutMs = 2000)
+
+            val ok = totalRead >= MEDIA_MIN_BYTES_OK && speedKbps >= MEDIA_MIN_SPEED_KBPS && mediaDcOk
+            val detail = "${totalRead / 1024}КБ · ${speedKbps}КБ/с · DC=${if (mediaDcOk) "OK" else "FAIL"}"
+            MediaProbeResult(ok, pingMs, speedKbps, totalRead, mediaDcOk, detail)
+        } catch (e: Exception) {
+            MediaProbeResult(false, -4, 0, 0, false, "${e.javaClass.simpleName}: ${e.message?.take(36)}")
+        } finally {
+            try { sslSock?.close() } catch (_: Exception) {}
+            try { sock?.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun probeMediaDcConnect(
+        proxy: TelegramSocksProxy,
+        protectSocket: ((Socket) -> Boolean)?,
+        timeoutMs: Int
+    ): Boolean {
+        for ((dcIp, dcPort) in MEDIA_EXTRA_DCS) {
+            val dcBytes = try { InetAddress.getByName(dcIp).address } catch (_: Exception) { continue }
+            if (dcBytes.size != 4) continue
+            var s: Socket? = null
+            try {
+                s = Socket()
+                protectSocket?.invoke(s)
+                s.tcpNoDelay = true
+                s.connect(InetSocketAddress(proxy.host, proxy.port), timeoutMs)
+                s.soTimeout = timeoutMs
+                val out = s.getOutputStream()
+                val inp = DataInputStream(s.getInputStream())
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                out.flush()
+                if (inp.readUnsignedByte() != 0x05 || inp.readUnsignedByte() != 0x00) continue
+                out.write(
+                    byteArrayOf(
+                        0x05, 0x01, 0x00, 0x01,
+                        dcBytes[0], dcBytes[1], dcBytes[2], dcBytes[3],
+                        ((dcPort shr 8) and 0xFF).toByte(),
+                        (dcPort and 0xFF).toByte()
+                    )
+                )
+                out.flush()
+                val rVer = inp.readUnsignedByte()
+                val rRep = inp.readUnsignedByte()
+                if (rVer == 0x05 && rRep == 0x00) return true
+            } catch (_: Exception) {
+            } finally {
+                try { s?.close() } catch (_: Exception) {}
+            }
+        }
+        return false
+    }
+
     private val rejectLogCount = AtomicInteger(0)
 
     private fun logSampleReject(proxy: TelegramSocksProxy, reason: String) {
         if (rejectLogCount.incrementAndGet() <= 10) {
-            DiagLogger.d("TG_SCAN", "  SOCKS5 отказ ${proxy.host}:${proxy.port} (${proxy.source}) -> $reason")
+            AppSettings.logD("TG_SCAN", "  SOCKS5 отказ ${proxy.host}:${proxy.port} (${proxy.source}) -> $reason")
         }
     }
 
@@ -246,11 +425,11 @@ object TelegramProxyTester {
                                 if (parsed.isNotEmpty()) {
                                     perBotLists.add(bot.name to parsed)
                                 }
-                                DiagLogger.i("TG_SCAN", "Бот ${bot.name}: получено ${parsed.size} SOCKS5")
+                                AppSettings.logI("TG_SCAN", "Бот ${bot.name}: получено ${parsed.size} SOCKS5")
                             }
                         }
                     } catch (e: Exception) {
-                        DiagLogger.w("TG_SCAN", "Бот ${bot.name} недоступен: ${e.message}")
+                        AppSettings.logW("TG_SCAN", "Бот ${bot.name} недоступен: ${e.message}")
                     }
                 }
             }
@@ -332,8 +511,35 @@ object TelegramProxyTester {
             pool.shutdownNow()
         }
 
-        val sorted = working.sortedBy { it.pingMs }.take(20)
-        DiagLogger.i(
+        val baseSorted = working.sortedBy { it.pingMs }.take(20)
+        val sorted = if (AppSettings.isTgMediaGuardEnabled && baseSorted.size > 1 && !cancelFlag.get()) {
+            onProgress?.invoke(total, total, "Проверка загрузки медиа у топ-${minOf(6, baseSorted.size)} SOCKS5…")
+            val topToCheck = baseSorted.take(6)
+            val rest = baseSorted.drop(6)
+            val mediaScores = java.util.concurrent.ConcurrentHashMap<String, MediaProbeResult>()
+            val mPool = Executors.newFixedThreadPool(minOf(6, topToCheck.size))
+            try {
+                val mTasks = topToCheck.map { cand ->
+                    Callable {
+                        if (!cancelFlag.get()) {
+                            mediaScores[cand.key()] = probeSocks5MediaCapability(cand, protectSocket, timeoutMs = 4000)
+                        }
+                    }
+                }
+                mPool.invokeAll(mTasks, 7, TimeUnit.SECONDS)
+            } finally {
+                mPool.shutdownNow()
+            }
+            val rankedTop = topToCheck.sortedWith(
+                compareByDescending<TelegramSocksProxy> { mediaScores[it.key()]?.ok == true }
+                    .thenByDescending { mediaScores[it.key()]?.speedKbps ?: 0 }
+                    .thenBy { it.pingMs }
+            )
+            rankedTop + rest
+        } else {
+            baseSorted
+        }
+        AppSettings.logI(
             "TG_SCAN",
             "Подбор SOCKS5 завершён: проверено=${doneCnt.get()}/$total, tcpOk=${tcpOkCnt.get()}, socksOk=${socksOkCnt.get()}, пустых=${fakeDropCnt.get()}, TLS к Telegram=${sorted.size} (лучший=${sorted.firstOrNull()?.pingMs ?: -1}мс)"
         )
@@ -372,11 +578,11 @@ object TelegramProxyTester {
                         for (p in parsed) {
                             allCandidates.putIfAbsent(p.key(), p)
                         }
-                        DiagLogger.i("TG_SCAN", "Бот ${bot.name}: получено ${parsed.size} MTProto")
+                        AppSettings.logI("TG_SCAN", "Бот ${bot.name}: получено ${parsed.size} MTProto")
                     }
                 }
             } catch (e: Exception) {
-                DiagLogger.w("TG_SCAN", "Бот ${bot.name} недоступен: ${e.message}")
+                AppSettings.logW("TG_SCAN", "Бот ${bot.name} недоступен: ${e.message}")
             }
         }
 
@@ -421,7 +627,7 @@ object TelegramProxyTester {
                 { it.pingMs }
             )
         ).take(25)
-        DiagLogger.i("TG_SCAN", "Подбор MTProto завершён: живых=${res.size} (лучший=${res.firstOrNull()?.pingMs ?: -1}мс)")
+        AppSettings.logI("TG_SCAN", "Подбор MTProto завершён: живых=${res.size} (лучший=${res.firstOrNull()?.pingMs ?: -1}мс)")
         return res
     }
 }

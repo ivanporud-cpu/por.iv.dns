@@ -25,7 +25,10 @@ data class DpiStrategyResult(
     val avgPingMs: Int,
     val bestPingMs: Int,
     val siteResults: List<DpiSiteResult>,
-    val evaluatedAtMs: Long = System.currentTimeMillis()
+    val evaluatedAtMs: Long = System.currentTimeMillis(),
+    val ytVideoStatus: Int = 0, // 0 = не проверялось, 1 = видео грузится OK, -1 = видео не грузится
+    val ytVideoSpeedKbps: Int = 0,
+    val ytVideoDetail: String = ""
 ) {
     fun hasTelegramAccess(): Boolean {
         return siteResults.any {
@@ -34,26 +37,41 @@ data class DpiStrategyResult(
     }
 
     fun hasYoutubeAccess(): Boolean {
-        return siteResults.any {
+        return ytVideoStatus == 1 || siteResults.any {
             it.ok && (it.host.contains("youtube.com") || it.host.contains("youtu.be") ||
                 it.host.contains("googlevideo.com") || it.host.contains("ytimg.com"))
         }
     }
 
-    fun shortSpinnerLabel(): String {
+    fun shortSpinnerLabel(rankNumber: Int = 0): String {
+        val rankPrefix = if (rankNumber > 0) "$rankNumber. " else ""
+        if (totalCount == 0) {
+            val vidTag = when (ytVideoStatus) {
+                1 -> if (ytVideoSpeedKbps > 0) "🎬${ytVideoSpeedKbps}КБ/с · " else "🎬OK · "
+                -1 -> "✖ВИДЕО · "
+                else -> ""
+            }
+            val cmdShort = if (command.length > 34) command.take(33) + "…" else command
+            return "$rankPrefix$vidTag$cmdShort"
+        }
         val pct = if (totalCount > 0) (passedCount * 100 / totalCount) else 0
         val icon = when {
+            ytVideoStatus == 1 -> "🎬"
             passedCount == 0 -> "✖"
             pct >= 75 -> "★"
             else -> "●"
         }
         val pingStr = if (passedCount > 0 && avgPingMs < 9000) "${avgPingMs} мс" else "—"
         val badges = buildString {
+            when (ytVideoStatus) {
+                1 -> append(if (ytVideoSpeedKbps > 0) " ${ytVideoSpeedKbps}КБ/с" else " ВИДЕО✓")
+                -1 -> append(" ✖ВИДЕО")
+                else -> if (hasYoutubeAccess()) append(" YT✓")
+            }
             if (hasTelegramAccess()) append(" TG✓")
-            if (hasYoutubeAccess()) append(" YT✓")
         }
-        val cmdShort = if (command.length > 32) command.take(31) + "…" else command
-        return "$icon $passedCount/$totalCount$badges · $pingStr · $cmdShort"
+        val cmdShort = if (command.length > 28) command.take(27) + "…" else command
+        return "$rankPrefix$icon $passedCount/$totalCount$badges · $pingStr · $cmdShort"
     }
 }
 
@@ -112,6 +130,46 @@ object DpiCatalog {
             assetFiles = listOf("proxytest_cloudflare.sites", "proxytest_general.sites")
         )
     )
+
+    fun sortDpiResults(results: List<DpiStrategyResult>, byPing: Boolean): List<DpiStrategyResult> {
+        val hasVideoVerified = results.any { it.ytVideoStatus != 0 }
+        return if (byPing) {
+            results.sortedWith(
+                compareBy<DpiStrategyResult>(
+                    { ev ->
+                        if (!hasVideoVerified) 0
+                        else when (ev.ytVideoStatus) {
+                            1 -> 0
+                            0 -> 1
+                            else -> 2
+                        }
+                    },
+                    { ev -> if (ev.passedCount > 0 || ev.ytVideoStatus == 1) 0 else 1 },
+                    { ev -> if (ev.avgPingMs in 1..8999) ev.avgPingMs else 9999 },
+                    { ev -> -ev.ytVideoSpeedKbps },
+                    { ev -> -ev.passedCount },
+                    { ev -> ev.index }
+                )
+            )
+        } else {
+            results.sortedWith(
+                compareBy<DpiStrategyResult>(
+                    { ev ->
+                        if (!hasVideoVerified) 0
+                        else when (ev.ytVideoStatus) {
+                            1 -> 0
+                            0 -> 1
+                            else -> 2
+                        }
+                    },
+                    { ev -> -ev.passedCount },
+                    { ev -> -ev.ytVideoSpeedKbps },
+                    { ev -> if (ev.avgPingMs in 1..8999) ev.avgPingMs else 9999 },
+                    { ev -> ev.index }
+                )
+            )
+        }
+    }
 
     fun loadAllStrategies(context: Context, sni: String = DEFAULT_DPI_SNI): List<String> {
         val cleanSni = sni.trim().ifEmpty { DEFAULT_DPI_SNI }

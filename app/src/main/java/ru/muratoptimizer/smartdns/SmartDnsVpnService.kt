@@ -14,6 +14,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -54,6 +56,8 @@ class SmartDnsVpnService : VpnService() {
 
     @Volatile
     private var activeTunnelFingerprint: String = ""
+    private val reloadHandler = Handler(Looper.getMainLooper())
+    private var pendingTunnelRestart: Runnable? = null
 
     private lateinit var resolver: SmartDnsResolver
 
@@ -70,7 +74,7 @@ class SmartDnsVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                DiagLogger.i("VPN", "Команда ACTION_STOP")
+                AppSettings.logI("VPN", "Команда ACTION_STOP")
                 stopVpn(stopServiceSelf = true)
                 return START_NOT_STICKY
             }
@@ -81,13 +85,13 @@ class SmartDnsVpnService : VpnService() {
                 resolver.updatePinnedRoutes(pins)
                 resolver.clearCache()
                 val nextFp = cfg.tunnelFingerprint()
-                DiagLogger.i("VPN", "Перезагрузка настроек: engines=${cfg.activeEngineSummary()}, dnsStrat=${cfg.activeStrategyName.ifBlank { "auto" }}, pins=${pins.size}, wl=${cfg.useAppWhitelist}(${cfg.whitelistedApps.size})")
+                AppSettings.logI("VPN", "Перезагрузка настроек: engines=${cfg.activeEngineSummary()}, dnsStrat=${cfg.activeStrategyName.ifBlank { "auto" }}, pins=${pins.size}, wl=${cfg.useAppWhitelist}(${cfg.whitelistedApps.size})")
                 if (running.get()) {
                     if (nextFp != activeTunnelFingerprint) {
-                        DiagLogger.i("VPN", "Изменились параметры DPI/Белого списка — пересоздаю туннель")
-                        stopVpn(stopServiceSelf = false)
-                        startVpn()
+                        AppSettings.logI("VPN", "Изменились параметры DPI/Белого списка — планирую плавный перезапуск туннеля (600мс)")
+                        scheduleDebouncedTunnelRestart()
                     } else {
+                        cancelPendingTunnelRestart()
                         updateNotification()
                         SmartDnsTileService.requestTileRefresh(this)
                     }
@@ -95,13 +99,13 @@ class SmartDnsVpnService : VpnService() {
                 return START_STICKY
             }
             ACTION_CLEAR_CACHE -> {
-                DiagLogger.i("VPN", "Сброс кэша DNS-резолвера")
+                AppSettings.logI("VPN", "Сброс кэша DNS-резолвера")
                 resolver.clearCache()
                 return START_STICKY
             }
             ACTION_UPDATE_TG_POOL -> {
                 val freshPool = AppSettings.loadTelegramSocksPool(this)
-                DiagLogger.i("TG_RELAY", "Горячее обновление пула из UI (${freshPool.size} прокси)")
+                AppSettings.logI("TG_RELAY", "Горячее обновление пула из UI (${freshPool.size} прокси)")
                 telegramRelay?.updatePool(freshPool, forceSwitchToBest = true, preVerified = true)
                 return START_STICKY
             }
@@ -111,7 +115,7 @@ class SmartDnsVpnService : VpnService() {
             }
             else -> {
                 if (intent == null || intent.action == VpnService.SERVICE_INTERFACE) {
-                    DiagLogger.i("VPN", "Старт VPN от системы (Always-on VPN / перезапуск сервиса)")
+                    AppSettings.logI("VPN", "Старт VPN от системы (Always-on VPN / перезапуск сервиса)")
                 }
                 val cfg = AppSettings.load(this)
                 val pins = AppSettings.loadRankedRoutes(this)
@@ -121,8 +125,7 @@ class SmartDnsVpnService : VpnService() {
                     startVpn()
                 } else {
                     if (cfg.tunnelFingerprint() != activeTunnelFingerprint) {
-                        stopVpn(stopServiceSelf = false)
-                        startVpn()
+                        scheduleDebouncedTunnelRestart()
                     } else {
                         resolver.clearCache()
                         updateNotification()
@@ -134,7 +137,7 @@ class SmartDnsVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        DiagLogger.w("VPN", "Система отозвала разрешение VPN (onRevoke)")
+        AppSettings.logW("VPN", "Система отозвала разрешение VPN (onRevoke)")
         stopVpn(stopServiceSelf = true)
         super.onRevoke()
     }
@@ -153,18 +156,53 @@ class SmartDnsVpnService : VpnService() {
                     builder.addAllowedApplication(pkg)
                     added++
                 } catch (e: Exception) {
-                    DiagLogger.w("VPN", "Белый список: не найдено $pkg (${e.message})")
+                    AppSettings.logW("VPN", "Белый список: не найдено $pkg (${e.message})")
                 }
             }
             if (added > 0) {
-                DiagLogger.i("VPN", "Белый список АКТИВЕН: через VPN идут $added выбранных приложений")
+                AppSettings.logI("VPN", "Белый список АКТИВЕН: через VPN идут $added выбранных приложений")
                 return
             }
-            DiagLogger.w("VPN", "Белый список включён, но ни одного установленного приложения не найдено — пропускаю весь трафик")
+            AppSettings.logW("VPN", "Белый список включён, но ни одного установленного приложения не найдено — пропускаю весь трафик")
         }
         try {
             builder.addDisallowedApplication(packageName)
         } catch (_: Exception) {
+        }
+    }
+
+    private fun cancelPendingTunnelRestart() {
+        pendingTunnelRestart?.let { reloadHandler.removeCallbacks(it) }
+        pendingTunnelRestart = null
+    }
+
+    private fun scheduleDebouncedTunnelRestart() {
+        cancelPendingTunnelRestart()
+        val task = Runnable {
+            pendingTunnelRestart = null
+            if (!running.get()) return@Runnable
+            val cfg = AppSettings.load(this)
+            currentSettings = cfg
+            resolver.updatePinnedRoutes(AppSettings.loadRankedRoutes(this))
+            if (cfg.tunnelFingerprint() == activeTunnelFingerprint) return@Runnable
+            val nextEffectiveTg = effectiveTelegramModeFor(cfg)
+            val keepRelay = nextEffectiveTg != TelegramProxyMode.OFF &&
+                telegramRelay?.isRunning() == true &&
+                telegramRelay?.activeMode() == nextEffectiveTg
+            stopVpn(stopServiceSelf = false, preserveTelegramRelay = keepRelay)
+            startVpn()
+        }
+        pendingTunnelRestart = task
+        reloadHandler.postDelayed(task, 600L)
+    }
+
+    private fun effectiveTelegramModeFor(cfg: SettingsSnapshot): TelegramProxyMode {
+        val raw = cfg.tgProxyModeEnum()
+        if (raw == TelegramProxyMode.OFF) return TelegramProxyMode.OFF
+        return if (!cfg.dpiEnabled && raw == TelegramProxyMode.AUTO_VPN_TRANSPARENT) {
+            TelegramProxyMode.LOCAL_BRIDGE
+        } else {
+            raw
         }
     }
 
@@ -262,7 +300,7 @@ class SmartDnsVpnService : VpnService() {
             }
             val curId = currentSettings?.activeProfileId ?: AppSettings.getActiveProfileId(this)
             if (matched != null && matched.id != curId) {
-                DiagLogger.i("WIFI", "Автопереключение профиля в фоне (${id.displayLabel()}) → ${matched.name}")
+                AppSettings.logI("WIFI", "Автопереключение профиля в фоне (${id.displayLabel()}) → ${matched.name}")
                 AppSettings.switchProfile(this, matched.id)
                 reloadConfig(this)
                 return
@@ -277,7 +315,7 @@ class SmartDnsVpnService : VpnService() {
         val now = System.currentTimeMillis()
         if (now - lastWakeRefreshMs < 10_000L) return
         lastWakeRefreshMs = now
-        DiagLogger.i("VPN", "Пробуждение/сеть ($reason) — обновляю DNS-кэш и проверяю Telegram-прокси")
+        AppSettings.logI("VPN", "Пробуждение/сеть ($reason) — обновляю DNS-кэш и проверяю Telegram-прокси")
         resolver.clearCache()
         telegramRelay?.triggerImmediateCheck(bypassCooldown = false)
     }
@@ -306,7 +344,7 @@ class SmartDnsVpnService : VpnService() {
         val pfd = try {
             builder.establish()
         } catch (exc: Exception) {
-            DiagLogger.e("VPN", "builder.establish() (DPI+DNS) exception: ${exc.message}")
+            AppSettings.logE("VPN", "builder.establish() (DPI+DNS) exception: ${exc.message}")
             null
         }
         if (pfd == null) {
@@ -334,13 +372,24 @@ class SmartDnsVpnService : VpnService() {
         val tgMode = cfg.tgProxyModeEnum()
         var activeTgRelayPort = 0
         if (tgMode != TelegramProxyMode.OFF) {
-            val relay = TelegramLocalSocksRelay(this, protectSocket = { sock -> protect(sock) })
-            if (relay.start(tgMode, AppSettings.loadTelegramSocksPool(this))) {
-                telegramRelay = relay
+            val existingRelay = telegramRelay
+            if (existingRelay != null && existingRelay.isRunning() && existingRelay.activeMode() == tgMode) {
                 if (tgMode == TelegramProxyMode.AUTO_VPN_TRANSPARENT) {
                     activeTgRelayPort = TelegramProxyCatalog.LOCAL_TRANSPARENT_ROUTER_PORT
                 }
+            } else {
+                try { existingRelay?.stop() } catch (_: Exception) {}
+                val relay = TelegramLocalSocksRelay(this, protectSocket = { sock -> protect(sock) })
+                if (relay.start(tgMode, AppSettings.loadTelegramSocksPool(this))) {
+                    telegramRelay = relay
+                    if (tgMode == TelegramProxyMode.AUTO_VPN_TRANSPARENT) {
+                        activeTgRelayPort = TelegramProxyCatalog.LOCAL_TRANSPARENT_ROUTER_PORT
+                    }
+                }
             }
+        } else {
+            try { telegramRelay?.stop() } catch (_: Exception) {}
+            telegramRelay = null
         }
 
         val tgIpsetPath = if (activeTgRelayPort > 0) ensureTelegramBypassIpsetFile() else null
@@ -351,13 +400,13 @@ class SmartDnsVpnService : VpnService() {
             sni = cfg.dpiSni,
             skipDesyncIpsetPath = tgIpsetPath
         )
-        DiagLogger.i("VPN", "Запуск одновременного режима [${cfg.activeEngineSummary()}]: cmd=${cfg.dpiCommand}, dnsPort=${DpiProtocol.LOCAL_SMARTDNS_PORT}, tgRelayPort=$activeTgRelayPort")
-        DiagLogger.logNetworkSnapshot(this, "VPN_DPI_DNS_START")
+        AppSettings.logI("VPN", "Запуск одновременного режима [${cfg.activeEngineSummary()}]: cmd=${cfg.dpiCommand}, dnsPort=${DpiProtocol.LOCAL_SMARTDNS_PORT}, tgRelayPort=$activeTgRelayPort")
+        AppSettings.logNet(this, "VPN_DPI_DNS_START")
 
         val client = DpiNativeClient(this, DpiNativeService::class.java, ":native")
         client.onUnexpectedExit = { err ->
             if (running.get() && vpnGeneration.get() == gen) {
-                DiagLogger.e("DPI", "Нативный ByeDPI остановился: $err")
+                AppSettings.logE("DPI", "Нативный ByeDPI остановился: $err")
                 VpnStateBus.setRunning(false, error = "ByeDPI: $err")
                 stopVpn(stopServiceSelf = true)
             }
@@ -368,7 +417,7 @@ class SmartDnsVpnService : VpnService() {
             val dupFd = try {
                 ParcelFileDescriptor.dup(pfd.fileDescriptor)
             } catch (e: Exception) {
-                DiagLogger.e("DPI", "ParcelFileDescriptor.dup error: ${e.message}")
+                AppSettings.logE("DPI", "ParcelFileDescriptor.dup error: ${e.message}")
                 null
             }
             if (dupFd == null) {
@@ -394,7 +443,7 @@ class SmartDnsVpnService : VpnService() {
                 return@thread
             }
             if (!ok || !running.get()) {
-                DiagLogger.e("DPI", "Ошибка старта ByeDPI: $err")
+                AppSettings.logE("DPI", "Ошибка старта ByeDPI: $err")
                 if (running.get() && vpnGeneration.get() == gen) {
                     VpnStateBus.setRunning(false, error = "Ошибка ByeDPI: $err")
                     stopVpn(stopServiceSelf = true)
@@ -402,7 +451,7 @@ class SmartDnsVpnService : VpnService() {
                 return@thread
             }
 
-            DiagLogger.i("VPN", "✓ Одновременный режим ${cfg.activeEngineSummary()} активен (SOCKS5:1080 + SmartDNS:1053)")
+            AppSettings.logI("VPN", "✓ Одновременный режим ${cfg.activeEngineSummary()} активен (SOCKS5:1080 + SmartDNS:1053)")
             VpnStateBus.setRunning(true, dpiActive = true, banner = cfg.activeEngineSummary())
             updateNotification()
             SmartDnsTileService.requestTileRefresh(this)
@@ -427,7 +476,7 @@ class SmartDnsVpnService : VpnService() {
         val pfd = try {
             builder.establish()
         } catch (exc: Exception) {
-            DiagLogger.e("VPN", "builder.establish() (DNS-only) exception: ${exc.message}")
+            AppSettings.logE("VPN", "builder.establish() (DNS-only) exception: ${exc.message}")
             null
         }
         if (pfd == null) {
@@ -436,8 +485,8 @@ class SmartDnsVpnService : VpnService() {
             return
         }
 
-        DiagLogger.i("VPN", "TUN поднят (только SmartDNS): $VIRTUAL_CLIENT_IP/32, mode=${cfg.mode}, strat=${cfg.activeStrategyName.ifBlank { cfg.enabledProviderNames().joinToString(",") }}")
-        DiagLogger.logNetworkSnapshot(this, "VPN_DNS_ONLY_START")
+        AppSettings.logI("VPN", "TUN поднят (только SmartDNS): $VIRTUAL_CLIENT_IP/32, mode=${cfg.mode}, strat=${cfg.activeStrategyName.ifBlank { cfg.enabledProviderNames().joinToString(",") }}")
+        AppSettings.logNet(this, "VPN_DNS_ONLY_START")
 
         tunInterface = pfd
         activeTunnelFingerprint = cfg.tunnelFingerprint()
@@ -446,15 +495,22 @@ class SmartDnsVpnService : VpnService() {
         val tgMode = cfg.tgProxyModeEnum()
         if (tgMode != TelegramProxyMode.OFF) {
             val effectiveTgMode = if (tgMode == TelegramProxyMode.AUTO_VPN_TRANSPARENT) {
-                DiagLogger.w("TG_RELAY", "ByeDPI выключен: прозрачный перехват TCP недоступен, Telegram-релей запущен как локальный мост 127.0.0.1:${TelegramProxyCatalog.LOCAL_SOCKS5_BRIDGE_PORT}")
+                AppSettings.logW("TG_RELAY", "ByeDPI выключен: прозрачный перехват TCP недоступен, Telegram-релей запущен как локальный мост 127.0.0.1:${TelegramProxyCatalog.LOCAL_SOCKS5_BRIDGE_PORT}")
                 TelegramProxyMode.LOCAL_BRIDGE
             } else {
                 tgMode
             }
-            val relay = TelegramLocalSocksRelay(this, protectSocket = { sock -> protect(sock) })
-            if (relay.start(effectiveTgMode, AppSettings.loadTelegramSocksPool(this))) {
-                telegramRelay = relay
+            val existingRelay = telegramRelay
+            if (existingRelay == null || !existingRelay.isRunning() || existingRelay.activeMode() != effectiveTgMode) {
+                try { existingRelay?.stop() } catch (_: Exception) {}
+                val relay = TelegramLocalSocksRelay(this, protectSocket = { sock -> protect(sock) })
+                if (relay.start(effectiveTgMode, AppSettings.loadTelegramSocksPool(this))) {
+                    telegramRelay = relay
+                }
             }
+        } else {
+            try { telegramRelay?.stop() } catch (_: Exception) {}
+            telegramRelay = null
         }
 
         VpnStateBus.setRunning(true, dpiActive = false, banner = cfg.activeEngineSummary())
@@ -473,7 +529,7 @@ class SmartDnsVpnService : VpnService() {
                 val len = try {
                     inputStream.read(buf)
                 } catch (exc: Exception) {
-                    if (running.get() && vpnGeneration.get() == gen) DiagLogger.w("TUN", "Ошибка чтения TUN: ${exc.message}")
+                    if (running.get() && vpnGeneration.get() == gen) AppSettings.logW("TUN", "Ошибка чтения TUN: ${exc.message}")
                     -1
                 }
                 if (len <= 0) {
@@ -500,7 +556,8 @@ class SmartDnsVpnService : VpnService() {
         }
     }
 
-    private fun stopVpn(stopServiceSelf: Boolean) {
+    private fun stopVpn(stopServiceSelf: Boolean, preserveTelegramRelay: Boolean = false) {
+        cancelPendingTunnelRestart()
         vpnGeneration.incrementAndGet()
         running.set(false)
         activeTunnelFingerprint = ""
@@ -515,8 +572,10 @@ class SmartDnsVpnService : VpnService() {
         try { localDnsServer?.stop() } catch (_: Exception) {}
         localDnsServer = null
 
-        try { telegramRelay?.stop() } catch (_: Exception) {}
-        telegramRelay = null
+        if (!preserveTelegramRelay || stopServiceSelf) {
+            try { telegramRelay?.stop() } catch (_: Exception) {}
+            telegramRelay = null
+        }
 
         try { tunInterface?.close() } catch (_: Exception) {}
         tunInterface = null
@@ -542,7 +601,7 @@ class SmartDnsVpnService : VpnService() {
             }
             f.absolutePath
         } catch (e: Exception) {
-            DiagLogger.w("VPN", "Не удалось записать tg_bypass_ipset.txt: ${e.message}")
+            AppSettings.logW("VPN", "Не удалось записать tg_bypass_ipset.txt: ${e.message}")
             null
         }
     }

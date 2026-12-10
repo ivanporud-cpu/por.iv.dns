@@ -125,6 +125,20 @@ class SmartDnsResolver(
         }
     }
 
+    private fun recordDnsJournal(
+        host: String,
+        qType: Int,
+        route: String,
+        ip: String,
+        ms: Int,
+        ok: Boolean,
+        fromCache: Boolean = false
+    ) {
+        if (AppSettings.isLoggingEnabled) {
+            VpnStateBus.recordEvent(host, qType, route, ip, ms, ok, fromCache = fromCache)
+        }
+    }
+
     fun clearCache() {
         dnsCache.clear()
         livenessCache.clear()
@@ -251,7 +265,7 @@ class SmartDnsResolver(
             val cacheKey = "dir:$host:${q.qType}"
             val cached = getFreshCache(cacheKey)
             if (cached != null) {
-                VpnStateBus.recordEvent(host, q.qType, routeLabel, cached.firstIp, 0, true, fromCache = true)
+                recordDnsJournal(host, q.qType, routeLabel, cached.firstIp, 0, true, fromCache = true)
                 return DnsCodec.rewriteTxId(cached.responseWire, queryWire)
             }
             val directResp = forwardDirectUdp(queryWire, settings.directUpstreamDns)
@@ -259,10 +273,10 @@ class SmartDnsResolver(
             if (directResp != null) {
                 val ip = DnsCodec.parseAnswerIpv4s(directResp).firstOrNull() ?: "ok"
                 dnsCache[cacheKey] = CacheEntry(System.currentTimeMillis(), directResp, routeLabel, ip)
-                VpnStateBus.recordEvent(host, q.qType, routeLabel, ip, ms, true)
+                recordDnsJournal(host, q.qType, routeLabel, ip, ms, true)
                 return DnsCodec.rewriteTxId(directResp, queryWire)
             }
-            VpnStateBus.recordEvent(host, q.qType, routeLabel, "timeout", ms, false)
+            recordDnsJournal(host, q.qType, routeLabel, "timeout", ms, false)
             return DnsCodec.buildServFailResponse(queryWire)
         }
 
@@ -278,7 +292,7 @@ class SmartDnsResolver(
         val cacheKey = "sdns:$host:${q.qType}"
         val cached = getFreshCache(cacheKey)
         if (cached != null) {
-            VpnStateBus.recordEvent(host, q.qType, cached.provider, cached.firstIp, 0, true, fromCache = true)
+            recordDnsJournal(host, q.qType, cached.provider, cached.firstIp, 0, true, fromCache = true)
             return DnsCodec.rewriteTxId(cached.responseWire, queryWire)
         }
 
@@ -287,7 +301,7 @@ class SmartDnsResolver(
             try {
                 val cached2 = getFreshCache(cacheKey)
                 if (cached2 != null) {
-                    VpnStateBus.recordEvent(host, q.qType, cached2.provider, cached2.firstIp, 0, true, fromCache = true)
+                    recordDnsJournal(host, q.qType, cached2.provider, cached2.firstIp, 0, true, fromCache = true)
                     return DnsCodec.rewriteTxId(cached2.responseWire, queryWire)
                 }
 
@@ -327,24 +341,24 @@ class SmartDnsResolver(
                 val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt()
                 if (finalResp != null) {
                     dnsCache[cacheKey] = CacheEntry(System.currentTimeMillis(), finalResp, finalProv, finalIp)
-                    VpnStateBus.recordEvent(host, q.qType, finalProv, finalIp, ms, true)
+                    recordDnsJournal(host, q.qType, finalProv, finalIp, ms, true)
                     return DnsCodec.rewriteTxId(finalResp, queryWire)
                 }
 
                 val stale = getStaleCache(cacheKey)
                 if (stale != null) {
-                    VpnStateBus.recordEvent(host, q.qType, "stale", stale.firstIp, ms, true, fromCache = true)
+                    recordDnsJournal(host, q.qType, "stale", stale.firstIp, ms, true, fromCache = true)
                     return DnsCodec.rewriteTxId(stale.responseWire, queryWire)
                 }
 
                 val fallback = forwardDirectUdp(queryWire, settings.directUpstreamDns)
                 if (fallback != null) {
                     val ip = DnsCodec.parseAnswerIpv4s(fallback).firstOrNull() ?: "ok"
-                    VpnStateBus.recordEvent(host, q.qType, "DIRECT", ip, ms, true)
+                    recordDnsJournal(host, q.qType, "DIRECT", ip, ms, true)
                     return DnsCodec.rewriteTxId(fallback, queryWire)
                 }
 
-                VpnStateBus.recordEvent(host, q.qType, "ERROR", "no answer", ms, false)
+                recordDnsJournal(host, q.qType, "ERROR", "no answer", ms, false)
                 return DnsCodec.buildServFailResponse(queryWire)
             } finally {
                 inflightLocks.remove(cacheKey, lock)
@@ -414,7 +428,7 @@ class SmartDnsResolver(
             val aliveIps = safeIps.filter { isIpAlive(it) }
             val chosen = if (aliveIps.isNotEmpty()) aliveIps else safeIps
             val wire = DnsCodec.buildSyntheticAResponse(queryWire, chosen, ttlSec = 90)
-            VpnStateBus.recordEvent(host, DnsCodec.TYPE_A, "PIN", chosen.first(), 0, true, fromCache = true)
+            recordDnsJournal(host, DnsCodec.TYPE_A, "PIN", chosen.first(), 0, true, fromCache = true)
             return DnsCodec.rewriteTxId(wire, queryWire)
         }
         return null
@@ -545,23 +559,23 @@ class SmartDnsResolver(
                 val rMs = ((System.nanoTime() - tReq) / 1_000_000L).toInt()
                 if (resp.code == 429 || resp.code == 403) {
                     providerCooldownUntil[provider.name] = System.currentTimeMillis() + 30_000L
-                    DiagLogger.w("DOH", "${provider.name} HTTP ${resp.code} для $qHost (${rMs}мс) -> cooldown 30с")
+                    AppSettings.logW("DOH", "${provider.name} HTTP ${resp.code} для $qHost (${rMs}мс) -> cooldown 30с")
                     return null
                 }
                 if (!resp.isSuccessful) {
-                    DiagLogger.w("DOH", "${provider.name} HTTP ${resp.code} для $qHost (${rMs}мс)")
+                    AppSettings.logW("DOH", "${provider.name} HTTP ${resp.code} для $qHost (${rMs}мс)")
                     return null
                 }
                 val body = resp.body?.bytes()
                 if (body != null && body.size >= 12) {
                     val ips = DnsCodec.parseAnswerIpv4s(body)
-                    DiagLogger.d("DOH", "${provider.name} OK ${rMs}мс $qHost -> [${ips.joinToString(",")}]")
+                    AppSettings.logD("DOH", "${provider.name} OK ${rMs}мс $qHost -> [${ips.joinToString(",")}]")
                     body
                 } else null
             }
         } catch (exc: Exception) {
             val rMs = ((System.nanoTime() - tReq) / 1_000_000L).toInt()
-            DiagLogger.w("DOH", "${provider.name} ошибка для $qHost (${rMs}мс): ${exc.javaClass.simpleName}: ${exc.message}")
+            AppSettings.logW("DOH", "${provider.name} ошибка для $qHost (${rMs}мс): ${exc.javaClass.simpleName}: ${exc.message}")
             null
         } finally {
             dohSemaphore.release()
@@ -593,7 +607,7 @@ class SmartDnsResolver(
             val (resp, err) = queryUdpRaw(srv, queryWire, timeoutMs = 2200)
             if (resp != null) return resp
             val qHost = DnsCodec.parseQuestion(queryWire)?.qName ?: "?"
-            DiagLogger.w("UDP", "Прямой DNS $srv не ответил для $qHost: $err")
+            AppSettings.logW("UDP", "Прямой DNS $srv не ответил для $qHost: $err")
         }
         return null
     }

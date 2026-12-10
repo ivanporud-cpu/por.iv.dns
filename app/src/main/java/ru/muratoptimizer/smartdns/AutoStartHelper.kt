@@ -156,7 +156,7 @@ object AutoStartHelper {
             }
             js.schedule(info)
         } catch (e: Exception) {
-            DiagLogger.w("BOOT", "Не удалось запланировать AutoStartJob: ${e.message}")
+            AppSettings.logW("BOOT", "Не удалось запланировать AutoStartJob: ${e.message}")
         }
     }
 
@@ -176,32 +176,32 @@ object AutoStartHelper {
         val cfg = try {
             AppSettings.load(context)
         } catch (e: Exception) {
-            DiagLogger.w("BOOT", "Не удалось прочитать настройки ($reason): ${e.message}")
+            AppSettings.logW("BOOT", "Не удалось прочитать настройки ($reason): ${e.message}")
             return
         }
         if (!cfg.autoStartOnBoot) return
         if (VpnStateBus.isRunning()) {
-            DiagLogger.d("BOOT", "Автозапуск ($reason): VPN уже активен")
+            AppSettings.logD("BOOT", "Автозапуск ($reason): VPN уже активен")
             return
         }
 
         val prep = try {
             VpnService.prepare(context)
         } catch (e: Exception) {
-            DiagLogger.w("BOOT", "VpnService.prepare error ($reason): ${e.message}")
+            AppSettings.logW("BOOT", "VpnService.prepare error ($reason): ${e.message}")
             null
         }
 
         if (prep == null) {
             try {
-                DiagLogger.i("BOOT", "Автоподключение VPN ($reason) напрямую через сервис")
+                AppSettings.logI("BOOT", "Автоподключение VPN ($reason) напрямую через сервис")
                 SmartDnsVpnService.startService(context)
                 return
             } catch (t: Throwable) {
-                DiagLogger.w("BOOT", "Прямой старт FGS не удался ($reason): ${t.javaClass.simpleName}: ${t.message} — пробую через MainActivity")
+                AppSettings.logW("BOOT", "Прямой старт FGS не удался ($reason): ${t.javaClass.simpleName}: ${t.message} — пробую через MainActivity")
             }
         } else {
-            DiagLogger.w("BOOT", "Требуется подтверждение VPN ($reason) — открываю MainActivity")
+            AppSettings.logW("BOOT", "Требуется подтверждение VPN ($reason) — открываю MainActivity")
         }
 
         try {
@@ -216,9 +216,9 @@ object AutoStartHelper {
                 putExtra("auto_start_reason", reason)
             }
             context.startActivity(actIntent)
-            DiagLogger.i("BOOT", "Запущена MainActivity для автоподключения ($reason)")
+            AppSettings.logI("BOOT", "Запущена MainActivity для автоподключения ($reason)")
         } catch (t: Throwable) {
-            DiagLogger.e("BOOT", "Не удалось запустить MainActivity из фона ($reason): ${t.message}")
+            AppSettings.logE("BOOT", "Не удалось запустить MainActivity из фона ($reason): ${t.message}")
         }
     }
 }

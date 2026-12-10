@@ -80,7 +80,7 @@ class WifiProfileMonitor(private val context: Context) {
             cm.registerNetworkCallback(req, cb)
             callback = cb
         } catch (e: Exception) {
-            DiagLogger.w("WIFI", "Не удалось зарегистрировать WifiProfileMonitor: ${e.message}")
+            AppSettings.logW("WIFI", "Не удалось зарегистрировать WifiProfileMonitor: ${e.message}")
         }
         onChanged(queryCurrentNetwork(context, null))
     }
