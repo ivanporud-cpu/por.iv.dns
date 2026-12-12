@@ -5,10 +5,34 @@
         <item name="colorPrimary">@color/accent_emerald</item>
         <item name="colorPrimaryVariant">@color/accent_emerald_dark</item>
         <item name="colorSecondary">@color/border_focus</item>
+        <item name="colorControlHighlight">#4438BDF8</item>
         <item name="android:statusBarColor">@color/bg_root</item>
         <item name="android:navigationBarColor">@color/bg_root</item>
         <item name="android:textColorPrimary">@color/text_primary</item>
         <item name="android:textColorSecondary">@color/text_secondary</item>
+        <item name="dropDownListViewStyle">@style/TvDropDownListView</item>
+        <item name="android:dropDownListViewStyle">@style/TvDropDownListView</item>
+        <item name="android:listViewStyle">@style/TvListView</item>
+    </style>
+
+    <style name="TvDropDownListView" parent="Widget.AppCompat.ListView.DropDown">
+        <item name="android:listSelector">@drawable/bg_tv_list_selector</item>
+        <item name="android:drawSelectorOnTop">false</item>
+        <item name="android:divider">#1E293B</item>
+        <item name="android:dividerHeight">1dp</item>
+        <item name="android:background">@drawable/bg_tv_dialog_panel</item>
+        <item name="android:paddingStart">6dp</item>
+        <item name="android:paddingEnd">6dp</item>
+        <item name="android:paddingTop">6dp</item>
+        <item name="android:paddingBottom">6dp</item>
+        <item name="android:clipToPadding">false</item>
+    </style>
+
+    <style name="TvListView" parent="android:Widget.ListView">
+        <item name="android:listSelector">@drawable/bg_tv_list_selector</item>
+        <item name="android:drawSelectorOnTop">false</item>
+        <item name="android:divider">#1E293B</item>
+        <item name="android:dividerHeight">1dp</item>
     </style>
 
     <style name="TvDarkDialog" parent="ThemeOverlay.MaterialComponents.Dialog.Alert">
@@ -16,5 +40,9 @@
         <item name="android:textColorPrimary">#F3F7FF</item>
         <item name="android:textColorSecondary">#93A7C6</item>
         <item name="colorPrimary">#38BDF8</item>
+        <item name="colorControlHighlight">#4438BDF8</item>
+        <item name="android:listViewStyle">@style/TvListView</item>
+        <item name="dropDownListViewStyle">@style/TvDropDownListView</item>
+        <item name="android:dropDownListViewStyle">@style/TvDropDownListView</item>
     </style>
 </resources>

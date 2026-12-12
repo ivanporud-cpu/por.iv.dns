@@ -304,6 +304,14 @@ object DnsCatalog {
             note = "Windscribe Control D"
         ),
         ProviderSeed(
+            key = "ys39tfku2v.cloudflare-gateway.com",
+            displayName = "CF Gateway SmartDNS (2026)",
+            category = "SmartDNS-AI",
+            dohUrl = "https://ys39tfku2v.cloudflare-gateway.com/dns-query",
+            dohHost = "ys39tfku2v.cloudflare-gateway.com",
+            note = "SmartDNS DoH из RussiaFancyLists"
+        ),
+        ProviderSeed(
             key = "free.shecan.ir",
             displayName = "Shecan DNS",
             category = "AntiSanction",
@@ -451,6 +459,8 @@ object DnsCatalog {
         ProbeTarget("notebooklm.google.com", "NotebookLM", "Google AI", browserPath = "/", requireSubstituted = true),
         ProbeTarget("alkalicore-pa.clients6.google.com", "Gemini Backend", "Google AI", browserPath = null, requireSubstituted = true),
         ProbeTarget("robinfrontend-pa.googleapis.com", "Gemini Mobile App", "Google AI", browserPath = null, requireSubstituted = true),
+        ProbeTarget("geller-pa.googleapis.com", "Gemini Android Profile", "Google AI", browserPath = null, requireSubstituted = true),
+        ProbeTarget("speechs3proto2-pa.googleapis.com", "Gemini Android Live/Voice", "Google AI", browserPath = null, requireSubstituted = true),
         ProbeTarget("signaler-pa.googleapis.com", "Gemini Stream", "Google AI", browserPath = null, requireSubstituted = true),
         ProbeTarget("daily-cloudcode-pa.googleapis.com", "Antigravity / Code", "Google AI", browserPath = null, requireSubstituted = true),
         ProbeTarget("chatgpt.com", "ChatGPT", "OpenAI", browserPath = "/", requireSubstituted = true),
@@ -570,6 +580,12 @@ object DnsCatalog {
                         )
                     )
                 }
+            }
+        }
+
+        for (botStrat in AppSettings.importedDnsStrategiesCached) {
+            if (botStrat.id.isNotBlank() && botStrat.endpoint.isNotBlank() && seenIds.add(botStrat.id)) {
+                list.add(botStrat)
             }
         }
 

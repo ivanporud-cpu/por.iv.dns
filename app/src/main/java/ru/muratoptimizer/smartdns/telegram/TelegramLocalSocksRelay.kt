@@ -43,6 +43,10 @@ class TelegramLocalSocksRelay(
         private const val IMMEDIATE_CHECK_COOLDOWN_MS = 5_000L
         private const val FIRST_RESPONSE_TIMEOUT_MS = 6_000L
         private const val MID_SESSION_STALL_MS = 12_000L
+        private const val MEDIA_STALL_TIMEOUT_MS = 10_000L
+        private const val MEDIA_SLOW_WINDOW_MS = 10_000L
+        private const val MEDIA_MIN_BYTES_PER_WINDOW = 16_384L
+        private const val SOCKET_POLL_TIMEOUT_MS = 2_000
         private const val PROXY_BAN_MS = 120_000L
         private const val RECENT_DATA_GRACE_MS = 20_000L
         private const val MAX_CONSECUTIVE_DATA_FAILS = 2
@@ -76,6 +80,10 @@ class TelegramLocalSocksRelay(
 
     @Volatile
     private var currentMode: TelegramProxyMode = TelegramProxyMode.AUTO_VPN_TRANSPARENT
+
+    fun isRunning(): Boolean = running.get()
+
+    fun activeMode(): TelegramProxyMode = currentMode
 
     fun start(mode: TelegramProxyMode, initialPool: List<TelegramSocksProxy>): Boolean {
         currentMode = mode
@@ -124,7 +132,7 @@ class TelegramLocalSocksRelay(
                 TimeUnit.SECONDS
             )
 
-            DiagLogger.i(
+            AppSettings.logI(
                 "TG_RELAY",
                 "Запущен Telegram-релей (mode=${mode.code}, bridge=127.0.0.1:${TelegramProxyCatalog.LOCAL_SOCKS5_BRIDGE_PORT}, router=127.0.0.1:${TelegramProxyCatalog.LOCAL_TRANSPARENT_ROUTER_PORT}, pool=${hotPool.size})"
             )
@@ -134,7 +142,7 @@ class TelegramLocalSocksRelay(
             )
             true
         } catch (e: Exception) {
-            DiagLogger.e("TG_RELAY", "Ошибка запуска Telegram-релея: ${e.message}")
+            AppSettings.logE("TG_RELAY", "Ошибка запуска Telegram-релея: ${e.message}")
             stop()
             false
         }
@@ -184,7 +192,7 @@ class TelegramLocalSocksRelay(
         }
 
         if (switchedOldKey != null) {
-            DiagLogger.i("TG_RELAY", "Обновлён пул (${clean.size}), переход на лучший: ${newActive?.displayLabel()}")
+            AppSettings.logI("TG_RELAY", "Обновлён пул (${clean.size}), переход на лучший: ${newActive?.displayLabel()}")
             closeSocketsForProxy(switchedOldKey!!)
         }
         if (running.get()) {
@@ -265,7 +273,7 @@ class TelegramLocalSocksRelay(
         }
         closeSocketsForProxy(failed.key())
         if (wasActive) {
-            DiagLogger.w("TG_RELAY", "Сбой прокси ${failed.host}:${failed.port} ($reason) — сброс соединений и failover")
+            AppSettings.logW("TG_RELAY", "Сбой прокси ${failed.host}:${failed.port} ($reason) — сброс соединений и failover")
             persistHotPoolSafe()
             pushState("Обрыв ($reason) — переключение прокси…")
         }
@@ -302,7 +310,7 @@ class TelegramLocalSocksRelay(
         }
         if (changed) {
             oldKey?.let { closeSocketsForProxy(it) }
-            DiagLogger.i("TG_RELAY", "Переключение ($reason) на ${proxy.displayLabel()}")
+            AppSettings.logI("TG_RELAY", "Переключение ($reason) на ${proxy.displayLabel()}")
             pushState(
                 if (confirmed) "Активен: ${proxy.displayLabel()}"
                 else "Переключено: ${proxy.displayLabel()}"
@@ -335,7 +343,14 @@ class TelegramLocalSocksRelay(
                 triggerImmediateCheck()
             }
         } else {
-            DiagLogger.d("TG_RELAY", "Подозрение на сбой ${usedProxy.host}:${usedProxy.port} ($reason), ждём подтверждение")
+            AppSettings.logD("TG_RELAY", "Подозрение на сбой ${usedProxy.host}:${usedProxy.port} ($reason), ждём подтверждение")
+        }
+    }
+
+    private fun onMediaStallDetected(usedProxy: TelegramSocksProxy, reason: String) {
+        if (!AppSettings.isTgMediaGuardEnabled) return
+        if (markProxyFailed(usedProxy, reason)) {
+            triggerImmediateCheck(bypassCooldown = true)
         }
     }
 
@@ -374,7 +389,7 @@ class TelegramLocalSocksRelay(
                             consecutiveConnectFails.set(0)
                         }
                     }
-                    DiagLogger.d("TG_RELAY", "Watchdog TLS OK: ${cur.host}:${cur.port} (${ping}мс)")
+                    AppSettings.logD("TG_RELAY", "Watchdog TLS OK: ${cur.host}:${cur.port} (${ping}мс)")
                     pushState("Активен: ${updated.displayLabel()}")
                     if (hotPool.size >= 3) return
                 } else {
@@ -410,7 +425,7 @@ class TelegramLocalSocksRelay(
                 }
             }
         } catch (e: Exception) {
-            DiagLogger.w("TG_RELAY", "Watchdog error: ${e.message}")
+            AppSettings.logW("TG_RELAY", "Watchdog error: ${e.message}")
         } finally {
             val doneMs = System.currentTimeMillis()
             lastWatchdogDoneMs.set(doneMs)
@@ -422,18 +437,42 @@ class TelegramLocalSocksRelay(
     private fun promoteNextWorkingFromPool(): TelegramSocksProxy? {
         val now = System.currentTimeMillis()
         val snapshot = hotPool.toList()
+        val checkMedia = AppSettings.isTgMediaGuardEnabled
+        var fallbackBasic: TelegramSocksProxy? = null
+
         for (cand in snapshot) {
             if (!running.get()) return null
             if (isBanned(cand, now)) continue
-            val ping = TelegramProxyTester.probeSocks5ToTelegram(cand, protectSocket, timeoutMs = 2600)
-            if (ping > 0) {
-                return cand.copy(pingMs = ping, lastCheckedMs = System.currentTimeMillis(), ok = true)
+
+            if (checkMedia) {
+                val res = TelegramProxyTester.probeSocks5MediaCapability(cand, protectSocket, timeoutMs = 4200)
+                if (res.ok && res.pingMs > 0) {
+                    AppSettings.logI("TG_RELAY", "Запасной SOCKS5 прошёл медиа-тест: ${cand.host}:${cand.port} (${res.pingMs}мс, ${res.detail})")
+                    return cand.copy(pingMs = res.pingMs, lastCheckedMs = System.currentTimeMillis(), ok = true)
+                } else if (res.pingMs > 0) {
+                    // TLS прошёл, но медиа-поток слабый/оборвался — держим как крайний резерв и ищем лучший
+                    AppSettings.logW("TG_RELAY", "SOCKS5 ${cand.host}:${cand.port} слаб для медиа (${res.detail}) — ищу следующий")
+                    if (fallbackBasic == null || res.pingMs < fallbackBasic.pingMs) {
+                        fallbackBasic = cand.copy(pingMs = res.pingMs, lastCheckedMs = System.currentTimeMillis(), ok = true)
+                    }
+                } else {
+                    bannedUntilMs[cand.key()] = System.currentTimeMillis() + PROXY_BAN_MS
+                    hotPool.removeAll { it.key() == cand.key() }
+                }
             } else {
-                bannedUntilMs[cand.key()] = System.currentTimeMillis() + PROXY_BAN_MS
-                hotPool.removeAll { it.key() == cand.key() }
+                val ping = TelegramProxyTester.probeSocks5ToTelegram(cand, protectSocket, timeoutMs = 2600)
+                if (ping > 0) {
+                    return cand.copy(pingMs = ping, lastCheckedMs = System.currentTimeMillis(), ok = true)
+                } else {
+                    bannedUntilMs[cand.key()] = System.currentTimeMillis() + PROXY_BAN_MS
+                    hotPool.removeAll { it.key() == cand.key() }
+                }
             }
         }
-        return null
+        if (fallbackBasic != null) {
+            AppSettings.logW("TG_RELAY", "Ни один резервный SOCKS5 не прошёл строгий медиа-тест — беру лучший TLS (${fallbackBasic.host}:${fallbackBasic.port})")
+        }
+        return fallbackBasic
     }
 
     private fun acceptBridgeLoop(server: ServerSocket, pool: ExecutorService) {
@@ -692,11 +731,16 @@ class TelegramLocalSocksRelay(
         val bytesDown = AtomicLong(0L)
         val lastUpTimeMs = AtomicLong(0L)
         val lastDownTimeMs = AtomicLong(0L)
+        val pendingSinceMs = AtomicLong(0L)
+        val pendingUpBytes = AtomicLong(0L)
         val unansweredUpWrites = AtomicInteger(0)
+        val mediaTransferActive = AtomicBoolean(false)
+        val slowWindowStartMs = AtomicLong(0L)
+        val slowWindowBytes = AtomicLong(0L)
         val midSessionProbeTriggered = AtomicBoolean(false)
 
         client.soTimeout = 0
-        upstream.soTimeout = FIRST_RESPONSE_TIMEOUT_MS.toInt()
+        upstream.soTimeout = SOCKET_POLL_TIMEOUT_MS
 
         val upTask = pool.submit {
             val buf = ByteArray(16384)
@@ -708,8 +752,11 @@ class TelegramLocalSocksRelay(
                     if (n <= 0) break
                     out.write(buf, 0, n)
                     out.flush()
+                    val now = System.currentTimeMillis()
                     bytesUp.addAndGet(n.toLong())
-                    lastUpTimeMs.set(System.currentTimeMillis())
+                    lastUpTimeMs.set(now)
+                    pendingSinceMs.compareAndSet(0L, now)
+                    pendingUpBytes.addAndGet(n.toLong())
                     unansweredUpWrites.incrementAndGet()
                 }
                 try { upstream.shutdownOutput() } catch (_: Exception) {}
@@ -734,29 +781,64 @@ class TelegramLocalSocksRelay(
                     }
                     out.write(buf, 0, n)
                     out.flush()
-                    bytesDown.addAndGet(n.toLong())
-                    lastDownTimeMs.set(System.currentTimeMillis())
+                    val now = System.currentTimeMillis()
+                    val totalDown = bytesDown.addAndGet(n.toLong())
+                    lastDownTimeMs.set(now)
+                    pendingSinceMs.set(0L)
+                    pendingUpBytes.set(0L)
                     unansweredUpWrites.set(0)
                     midSessionProbeTriggered.set(false)
+
+                    // Если по сокету пошёл крупный поток (>=24 КБ) — это загрузка медиа (фото/видео/файл)
+                    if (totalDown >= 24_576L && mediaTransferActive.compareAndSet(false, true)) {
+                        slowWindowStartMs.set(now)
+                        slowWindowBytes.set(0L)
+                    }
+                    if (mediaTransferActive.get()) {
+                        val winBytes = slowWindowBytes.addAndGet(n.toLong())
+                        val winStart = slowWindowStartMs.get()
+                        if (winStart > 0L && (now - winStart) >= MEDIA_SLOW_WINDOW_MS) {
+                            if (AppSettings.isTgMediaGuardEnabled && winBytes < MEDIA_MIN_BYTES_PER_WINDOW) {
+                                // За 10 секунд активной медиа-загрузки пришло <16 КБ — прокси еле дышит
+                                stalled = true
+                                onMediaStallDetected(usedProxy, "просадка скорости медиа (${winBytes / 1024}КБ/10с на $dstLabel)")
+                                break
+                            }
+                            slowWindowStartMs.set(now)
+                            slowWindowBytes.set(0L)
+                        }
+                    }
+
                     onDataPlaneSuccess(usedProxy)
                 } catch (_: SocketTimeoutException) {
                     val up = bytesUp.get()
                     val down = bytesDown.get()
                     val upTs = lastUpTimeMs.get()
                     val downTs = lastDownTimeMs.get()
+                    val waitStart = pendingSinceMs.get()
                     val now = System.currentTimeMillis()
 
-                    if (down == 0L && up > 0L && (now - upTs) >= FIRST_RESPONSE_TIMEOUT_MS) {
+                    if (down == 0L && up > 0L && waitStart > 0L && (now - waitStart) >= FIRST_RESPONSE_TIMEOUT_MS) {
                         // Стартовый хендшейк повис с 0 байт ответа — 100% blackhole / мёртвый прокси
                         stalled = true
                         onDataPlaneFailure(usedProxy, "зависание на старте (up=${up}Б, down=0Б)")
                         break
-                    } else if (down > 0L && upTs > downTs && unansweredUpWrites.get() >= 2 &&
-                        (now - upTs) >= MID_SESSION_STALL_MS
+                    } else if (AppSettings.isTgMediaGuardEnabled && down > 0L && waitStart > 0L &&
+                        (now - waitStart) >= MEDIA_STALL_TIMEOUT_MS &&
+                        (mediaTransferActive.get() || unansweredUpWrites.get() >= 2 || pendingUpBytes.get() >= 128L)
                     ) {
-                        // Возможный обрыв посреди сессии — проверяем прокси внеочередным Watchdog без ложного разрыва
+                        // Опция «Контроль медиа Telegram»: 10 секунд без ответа на активный запрос/загрузку медиа ->
+                        // сразу переключаемся на запасной SOCKS5!
+                        stalled = true
+                        val sec = (now - waitStart) / 1000L
+                        onMediaStallDetected(usedProxy, "медиа не грузится ${sec}с на $dstLabel")
+                        break
+                    } else if (!AppSettings.isTgMediaGuardEnabled && down > 0L && upTs > downTs &&
+                        unansweredUpWrites.get() >= 2 && (now - upTs) >= MID_SESSION_STALL_MS
+                    ) {
+                        // При выключенном контроле медиа — только мягкая проверка Watchdog
                         if (midSessionProbeTriggered.compareAndSet(false, true)) {
-                            DiagLogger.d("TG_RELAY", "Нет ответа >${MID_SESSION_STALL_MS / 1000}с на $dstLabel — внеочередная проверка Watchdog")
+                            AppSettings.logD("TG_RELAY", "Нет ответа >${MID_SESSION_STALL_MS / 1000}с на $dstLabel — внеочередная проверка Watchdog")
                             triggerImmediateCheck()
                         }
                     }

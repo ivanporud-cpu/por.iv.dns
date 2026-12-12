@@ -125,6 +125,20 @@ class SmartDnsResolver(
         }
     }
 
+    private fun recordDnsJournal(
+        host: String,
+        qType: Int,
+        route: String,
+        ip: String,
+        ms: Int,
+        ok: Boolean,
+        fromCache: Boolean = false
+    ) {
+        if (AppSettings.isLoggingEnabled) {
+            VpnStateBus.recordEvent(host, qType, route, ip, ms, ok, fromCache = fromCache)
+        }
+    }
+
     fun clearCache() {
         dnsCache.clear()
         livenessCache.clear()
@@ -251,7 +265,7 @@ class SmartDnsResolver(
             val cacheKey = "dir:$host:${q.qType}"
             val cached = getFreshCache(cacheKey)
             if (cached != null) {
-                VpnStateBus.recordEvent(host, q.qType, routeLabel, cached.firstIp, 0, true, fromCache = true)
+                recordDnsJournal(host, q.qType, routeLabel, cached.firstIp, 0, true, fromCache = true)
                 return DnsCodec.rewriteTxId(cached.responseWire, queryWire)
             }
             val directResp = forwardDirectUdp(queryWire, settings.directUpstreamDns)
@@ -259,10 +273,10 @@ class SmartDnsResolver(
             if (directResp != null) {
                 val ip = DnsCodec.parseAnswerIpv4s(directResp).firstOrNull() ?: "ok"
                 dnsCache[cacheKey] = CacheEntry(System.currentTimeMillis(), directResp, routeLabel, ip)
-                VpnStateBus.recordEvent(host, q.qType, routeLabel, ip, ms, true)
+                recordDnsJournal(host, q.qType, routeLabel, ip, ms, true)
                 return DnsCodec.rewriteTxId(directResp, queryWire)
             }
-            VpnStateBus.recordEvent(host, q.qType, routeLabel, "timeout", ms, false)
+            recordDnsJournal(host, q.qType, routeLabel, "timeout", ms, false)
             return DnsCodec.buildServFailResponse(queryWire)
         }
 
@@ -278,7 +292,7 @@ class SmartDnsResolver(
         val cacheKey = "sdns:$host:${q.qType}"
         val cached = getFreshCache(cacheKey)
         if (cached != null) {
-            VpnStateBus.recordEvent(host, q.qType, cached.provider, cached.firstIp, 0, true, fromCache = true)
+            recordDnsJournal(host, q.qType, cached.provider, cached.firstIp, 0, true, fromCache = true)
             return DnsCodec.rewriteTxId(cached.responseWire, queryWire)
         }
 
@@ -287,7 +301,7 @@ class SmartDnsResolver(
             try {
                 val cached2 = getFreshCache(cacheKey)
                 if (cached2 != null) {
-                    VpnStateBus.recordEvent(host, q.qType, cached2.provider, cached2.firstIp, 0, true, fromCache = true)
+                    recordDnsJournal(host, q.qType, cached2.provider, cached2.firstIp, 0, true, fromCache = true)
                     return DnsCodec.rewriteTxId(cached2.responseWire, queryWire)
                 }
 
@@ -298,53 +312,73 @@ class SmartDnsResolver(
                 val activeStrat = settings.activeStrategyOrNull()
                 if (activeStrat != null) {
                     val outcome = resolveViaActiveStrategy(activeStrat, q.qType, queryWire)
-                    if (outcome.resp != null) {
-                        finalResp = outcome.resp
-                        finalProv = outcome.provider
-                        finalIp = outcome.firstIp
+                    if (hasValidAAnswer(outcome.resp, q.qType)) {
+                        val isGeoDirect = q.qType == DnsCodec.TYPE_A && outcome.firstIp.isNotEmpty() &&
+                            isKnownDirectGeoBlockedIp(host, outcome.firstIp)
+                        if (!isGeoDirect) {
+                            finalResp = outcome.resp
+                            finalProv = outcome.provider
+                            finalIp = outcome.firstIp
+                        }
                     }
                 }
 
                 if (finalResp == null) {
                     val providers = buildProviderList(settings)
                     val (bestResp, bestProvider, bestIp, _) = raceDohProviders(providers, queryWire)
-                    if (bestResp != null) {
-                        finalResp = bestResp
-                        finalProv = bestProvider
-                        finalIp = bestIp
+                    if (hasValidAAnswer(bestResp, q.qType)) {
+                        val isGeoDirect = q.qType == DnsCodec.TYPE_A && bestIp.isNotEmpty() &&
+                            isKnownDirectGeoBlockedIp(host, bestIp)
+                        if (!isGeoDirect) {
+                            finalResp = bestResp
+                            finalProv = bestProvider
+                            finalIp = bestIp
+                        }
                     }
                 }
 
+                // Если домен относится к Google AI / Android Gemini / Antigravity, а DNS вернул прямой IP Google (или не ответил),
+                // подставляем живой проверенный AI-релей из пинов (gemini.google.com / robinfrontend-pa / geller-pa / aistudio),
+                // чтобы приложение Gemini на Android и Antigravity не получали региональный блок!
                 if (finalResp == null && q.qType == DnsCodec.TYPE_A) {
-                    val exactPin = pinnedRoutes[host]?.ips?.map { it.ip }.orEmpty()
-                    if (exactPin.isNotEmpty()) {
-                        finalResp = DnsCodec.buildSyntheticAResponse(queryWire, exactPin, ttlSec = 90)
-                        finalProv = "pin-fallback"
-                        finalIp = exactPin.first()
+                    val exactPin = pinnedRoutes[host]?.ips?.map { it.ip }
+                        ?.filter { !isBogusSinkholeIp(it) && !isKnownDirectGeoBlockedIp(host, it) }.orEmpty()
+                    val fallbackIps = if (exactPin.isNotEmpty()) {
+                        exactPin
+                    } else if (isGoogleAiRelayHost(host)) {
+                        findBestGoogleAiRelayFallbackIps()
+                    } else {
+                        emptyList()
+                    }
+                    if (fallbackIps.isNotEmpty()) {
+                        val chosen = fallbackIps.filter { isIpAlive(it) }.ifEmpty { fallbackIps }
+                        finalResp = DnsCodec.buildSyntheticAResponse(queryWire, chosen, ttlSec = 20)
+                        finalProv = if (exactPin.isNotEmpty()) "pin-fallback" else "AI-RELAY-PIN"
+                        finalIp = chosen.first()
                     }
                 }
 
                 val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt()
                 if (finalResp != null) {
                     dnsCache[cacheKey] = CacheEntry(System.currentTimeMillis(), finalResp, finalProv, finalIp)
-                    VpnStateBus.recordEvent(host, q.qType, finalProv, finalIp, ms, true)
+                    recordDnsJournal(host, q.qType, finalProv, finalIp, ms, true)
                     return DnsCodec.rewriteTxId(finalResp, queryWire)
                 }
 
                 val stale = getStaleCache(cacheKey)
                 if (stale != null) {
-                    VpnStateBus.recordEvent(host, q.qType, "stale", stale.firstIp, ms, true, fromCache = true)
+                    recordDnsJournal(host, q.qType, "stale", stale.firstIp, ms, true, fromCache = true)
                     return DnsCodec.rewriteTxId(stale.responseWire, queryWire)
                 }
 
                 val fallback = forwardDirectUdp(queryWire, settings.directUpstreamDns)
                 if (fallback != null) {
                     val ip = DnsCodec.parseAnswerIpv4s(fallback).firstOrNull() ?: "ok"
-                    VpnStateBus.recordEvent(host, q.qType, "DIRECT", ip, ms, true)
+                    recordDnsJournal(host, q.qType, "DIRECT", ip, ms, true)
                     return DnsCodec.rewriteTxId(fallback, queryWire)
                 }
 
-                VpnStateBus.recordEvent(host, q.qType, "ERROR", "no answer", ms, false)
+                recordDnsJournal(host, q.qType, "ERROR", "no answer", ms, false)
                 return DnsCodec.buildServFailResponse(queryWire)
             } finally {
                 inflightLocks.remove(cacheKey, lock)
@@ -378,7 +412,7 @@ class SmartDnsResolver(
             }
             StrategyTransport.DIRECT_RELAY -> {
                 if (qType == DnsCodec.TYPE_A && isIpAlive(strat.endpoint)) {
-                    val wire = DnsCodec.buildSyntheticAResponse(queryWire, listOf(strat.endpoint), ttlSec = 90)
+                    val wire = DnsCodec.buildSyntheticAResponse(queryWire, listOf(strat.endpoint), ttlSec = 20)
                     RaceOutcome(wire, strat.name, strat.endpoint, true)
                 } else RaceOutcome(null, "", "", false)
             }
@@ -413,11 +447,28 @@ class SmartDnsResolver(
             if (safeIps.isEmpty()) return null
             val aliveIps = safeIps.filter { isIpAlive(it) }
             val chosen = if (aliveIps.isNotEmpty()) aliveIps else safeIps
-            val wire = DnsCodec.buildSyntheticAResponse(queryWire, chosen, ttlSec = 90)
-            VpnStateBus.recordEvent(host, DnsCodec.TYPE_A, "PIN", chosen.first(), 0, true, fromCache = true)
+            val wire = DnsCodec.buildSyntheticAResponse(queryWire, chosen, ttlSec = 20)
+            recordDnsJournal(host, DnsCodec.TYPE_A, "PIN", chosen.first(), 0, true, fromCache = true)
             return DnsCodec.rewriteTxId(wire, queryWire)
         }
         return null
+    }
+
+    private fun findBestGoogleAiRelayFallbackIps(): List<String> {
+        val anchorHosts = listOf(
+            "robinfrontend-pa.googleapis.com",
+            "geller-pa.googleapis.com",
+            "gemini.google.com",
+            "generativelanguage.googleapis.com",
+            "aistudio.google.com",
+            "alkalicore-pa.clients6.google.com"
+        )
+        for (ah in anchorHosts) {
+            val ips = pinnedRoutes[ah]?.ips?.map { it.ip }
+                ?.filter { !isBogusSinkholeIp(it) && !looksGoogle(it) && !looksCloudflare(it) }.orEmpty()
+            if (ips.isNotEmpty()) return ips
+        }
+        return emptyList()
     }
 
     private fun isIpAlive(ip: String): Boolean {
@@ -476,6 +527,7 @@ class SmartDnsResolver(
                 val provName = res.second
                 val ans = res.third.first ?: continue
                 val ip = res.third.second
+                if (ip.isNotEmpty() && isBogusSinkholeIp(ip)) continue
                 val sub = res.third.third
                 val score = when {
                     sub -> 0
@@ -545,23 +597,23 @@ class SmartDnsResolver(
                 val rMs = ((System.nanoTime() - tReq) / 1_000_000L).toInt()
                 if (resp.code == 429 || resp.code == 403) {
                     providerCooldownUntil[provider.name] = System.currentTimeMillis() + 30_000L
-                    DiagLogger.w("DOH", "${provider.name} HTTP ${resp.code} для $qHost (${rMs}мс) -> cooldown 30с")
+                    AppSettings.logW("DOH", "${provider.name} HTTP ${resp.code} для $qHost (${rMs}мс) -> cooldown 30с")
                     return null
                 }
                 if (!resp.isSuccessful) {
-                    DiagLogger.w("DOH", "${provider.name} HTTP ${resp.code} для $qHost (${rMs}мс)")
+                    AppSettings.logW("DOH", "${provider.name} HTTP ${resp.code} для $qHost (${rMs}мс)")
                     return null
                 }
                 val body = resp.body?.bytes()
                 if (body != null && body.size >= 12) {
                     val ips = DnsCodec.parseAnswerIpv4s(body)
-                    DiagLogger.d("DOH", "${provider.name} OK ${rMs}мс $qHost -> [${ips.joinToString(",")}]")
+                    AppSettings.logD("DOH", "${provider.name} OK ${rMs}мс $qHost -> [${ips.joinToString(",")}]")
                     body
                 } else null
             }
         } catch (exc: Exception) {
             val rMs = ((System.nanoTime() - tReq) / 1_000_000L).toInt()
-            DiagLogger.w("DOH", "${provider.name} ошибка для $qHost (${rMs}мс): ${exc.javaClass.simpleName}: ${exc.message}")
+            AppSettings.logW("DOH", "${provider.name} ошибка для $qHost (${rMs}мс): ${exc.javaClass.simpleName}: ${exc.message}")
             null
         } finally {
             dohSemaphore.release()
@@ -593,7 +645,7 @@ class SmartDnsResolver(
             val (resp, err) = queryUdpRaw(srv, queryWire, timeoutMs = 2200)
             if (resp != null) return resp
             val qHost = DnsCodec.parseQuestion(queryWire)?.qName ?: "?"
-            DiagLogger.w("UDP", "Прямой DNS $srv не ответил для $qHost: $err")
+            AppSettings.logW("UDP", "Прямой DNS $srv не ответил для $qHost: $err")
         }
         return null
     }
@@ -614,10 +666,27 @@ class SmartDnsResolver(
             "37.221.93.128"
         )
 
+        fun isBogusSinkholeIp(ip: String?): Boolean {
+            val s = (ip ?: "").trim()
+            return s.isEmpty() || s == "0.0.0.0" || s.startsWith("127.") || s == "255.255.255.255"
+        }
+
+        fun hasValidAAnswer(packet: ByteArray?, qType: Int): Boolean {
+            if (packet == null || packet.size < 12) return false
+            if (qType != DnsCodec.TYPE_A) return true
+            val ips = DnsCodec.parseAnswerIpv4s(packet)
+            if (ips.isEmpty()) return true
+            return ips.any { !isBogusSinkholeIp(it) }
+        }
+
         fun isGoogleAiRelayHost(host: String): Boolean {
             val h = host.lowercase().trimEnd('.')
+            if (h == "gemini.gstatic.com") return true
             if (h == "gstatic.com" || h.endsWith(".gstatic.com")) return false
-            return SettingsSnapshot.matchesAny(h, AppSettings.PACK_GOOGLE_AI)
+            return SettingsSnapshot.matchesAny(h, AppSettings.PACK_GOOGLE_AI) ||
+                (AppSettings.importedAiDomainsCached.isNotEmpty() &&
+                    (h.contains("google") || h.contains("gemini") || h.contains("deepmind") || h.contains("antigravity")) &&
+                    SettingsSnapshot.matchesAny(h, AppSettings.importedAiDomainsCached))
         }
 
         private val GOOGLE_V4_CIDRS: List<Pair<Long, Long>> = listOf(
@@ -660,7 +729,9 @@ class SmartDnsResolver(
             "104.16.0.0" to 12,
             "162.158.0.0" to 15,
             "172.64.0.0" to 13,
-            "188.114.96.0" to 22
+            "188.114.96.0" to 22,
+            "8.47.69.0" to 24,
+            "8.6.112.0" to 24
         ).map { (ip, prefix) ->
             val mask = if (prefix == 0) 0L else (-1L shl (32 - prefix)) and 0xFFFFFFFFL
             (ipv4ToLong(ip) and mask) to mask

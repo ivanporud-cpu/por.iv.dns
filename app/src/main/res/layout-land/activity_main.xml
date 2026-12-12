@@ -98,7 +98,8 @@
                     android:layout_weight="1"
                     android:background="@drawable/bg_spinner_dark"
                     android:minHeight="42dp"
-                    android:popupBackground="#162238" />
+                    android:popupBackground="@drawable/bg_tv_dialog_panel" 
+                    android:focusable="true" />
                 <TextView
                     android:id="@+id/btnManageProfiles"
                     android:layout_width="wrap_content"
@@ -1204,7 +1205,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
-                    android:text="Перебор 80+ стратегий (DoH, UDP:53, Relay IP, Авто-комбо) по 16 сервисам: Gemini Web/API/Live, AI Studio, NotebookLM, Antigravity, ChatGPT, Claude, Perplexity, Grok, Copilot, Cursor."
+                    android:text="Перебор 80+ стратегий (DoH, UDP:53, Relay IP, Авто-комбо) по 18 сервисам: Gemini Android/Web/Live, AI Studio, NotebookLM, Antigravity, ChatGPT, Claude, Perplexity, Grok, Copilot, Cursor."
                     android:textColor="@color/text_secondary"
                     android:textSize="11.5sp" />
                 <LinearLayout
@@ -1242,6 +1243,20 @@
                         android:textSize="12.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>
+                <TextView
+                    android:id="@+id/btnAiImportBots"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_focus_item"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:padding="10dp"
+                    android:text="🤖 Боты: загрузить домены и стратегии (GitHub)"
+                    android:textColor="#34D399"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
                 <ProgressBar
                     android:id="@+id/pbAiScan"
                     style="?android:attr/progressBarStyleHorizontal"
@@ -1316,7 +1331,7 @@
                     android:layout_marginTop="8dp"
                     android:background="@drawable/bg_spinner_dark"
                     android:focusable="true"
-                    android:popupBackground="#111B2E" />
+                    android:popupBackground="@drawable/bg_tv_dialog_panel" />
                 <TextView
                     android:id="@+id/tvAiSelectedSummary"
                     android:layout_width="match_parent"
@@ -1482,7 +1497,7 @@
                     android:layout_marginTop="8dp"
                     android:background="@drawable/bg_spinner_dark"
                     android:focusable="true"
-                    android:popupBackground="#111B2E" />
+                    android:popupBackground="@drawable/bg_tv_dialog_panel" />
                 <TextView
                     android:id="@+id/tvWebSelectedSummary"
                     android:layout_width="match_parent"
@@ -1561,7 +1576,7 @@
                         android:layout_weight="1"
                         android:background="@drawable/bg_spinner_dark"
                         android:focusable="true"
-                        android:popupBackground="#111B2E" />
+                        android:popupBackground="@drawable/bg_tv_dialog_panel" />
                     <TextView
                         android:id="@+id/btnDpiEditSni"
                         android:layout_width="wrap_content"
@@ -1613,6 +1628,57 @@
                         android:textSize="12.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+                    <TextView
+                        android:id="@+id/btnDpiTestSelected"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_focus_item"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:padding="11dp"
+                        android:text="▶ Проверить стратегию"
+                        android:textColor="#38BDF8"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                    <TextView
+                        android:id="@+id/btnDpiCheckYtVideo"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1.15"
+                        android:background="@drawable/bg_focus_item"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:padding="11dp"
+                        android:text="🎬 Видео YouTube (список)"
+                        android:textColor="#34D399"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/btnDpiImportStrategies"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_focus_item"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:padding="10dp"
+                    android:text="📥 Загрузить стратегии (Файл / GitHub · YouTube приоритет)"
+                    android:textColor="#FBBF24"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
 
                 <ProgressBar
                     android:id="@+id/pbDpiScan"
@@ -1688,7 +1754,7 @@
                     android:layout_marginTop="8dp"
                     android:background="@drawable/bg_spinner_dark"
                     android:focusable="true"
-                    android:popupBackground="#111B2E" />
+                    android:popupBackground="@drawable/bg_tv_dialog_panel" />
                 <TextView
                     android:id="@+id/tvDpiActiveCmd"
                     android:layout_width="match_parent"
@@ -1975,7 +2041,8 @@
                     android:layout_height="38dp"
                     android:layout_marginTop="8dp"
                     android:background="@drawable/bg_spinner_dark"
-                    android:popupBackground="#162238" />
+                    android:popupBackground="@drawable/bg_tv_dialog_panel" 
+                    android:focusable="true" />
             </LinearLayout>
 
             <!-- Управление и автопоиск самих ботов в интернете -->
@@ -2363,6 +2430,14 @@
                     </LinearLayout>
                     <TextView android:id="@+id/tvIpv6State" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВКЛ" android:textColor="#34D399" android:textSize="12.5sp" android:textStyle="bold" />
                 </LinearLayout>
+
+                <LinearLayout android:id="@+id/rowTgMediaGuard" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center_vertical" android:orientation="horizontal" android:padding="11dp">
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Контроль медиа Telegram (автосмена 10с)" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
+                        <TextView android:id="@+id/tvTgMediaGuardSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Проверка фото/видео при подборе и смена SOCKS5 при зависании 10с" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                    </LinearLayout>
+                    <TextView android:id="@+id/tvTgMediaGuardState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВКЛ" android:textColor="#34D399" android:textSize="12.5sp" android:textStyle="bold" />
+                </LinearLayout>
             </LinearLayout>
 
             <!-- ГРУППА 4: СИСТЕМА, ТВ И ОБНОВЛЕНИЯ -->
@@ -2389,6 +2464,180 @@
                     <TextView android:id="@+id/tvAutoBootState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВЫКЛ" android:textColor="@color/text_muted" android:textSize="12sp" android:textStyle="bold" />
                 </LinearLayout>
 
+                <LinearLayout android:id="@+id/rowAutoCloseGui" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center_vertical" android:orientation="horizontal" android:padding="11dp">
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Выгружать интерфейс при сворачивании" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
+                        <TextView android:id="@+id/tvAutoCloseGuiSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВКЛ — через 5с после сворачивания закрывает GUI (VPN и Telegram работают)" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                    </LinearLayout>
+                    <TextView android:id="@+id/tvAutoCloseGuiState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВКЛ" android:textColor="#34D399" android:textSize="12sp" android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_panel_sub"
+                    android:orientation="vertical"
+                    android:padding="11dp">
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="🌐 VPN-серверы (удалённый узел)"
+                            android:textColor="@color/text_primary"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+                        <TextView
+                            android:id="@+id/tvRemoteServerVpnState"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="ВЫКЛ"
+                            android:textColor="@color/text_muted"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+                    <TextView
+                        android:id="@+id/tvRemoteServerStatus"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:text="Маршрутизация VPN через выбранный SOCKS5 / HTTP / HTTPS сервер"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11sp" />
+
+                    <Spinner
+                        android:id="@+id/spinnerRemoteServers"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="7dp"
+                        android:background="@drawable/bg_spinner_dark"
+                        android:focusable="true"
+                        android:popupBackground="@drawable/bg_tv_dialog_panel" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+                        <TextView
+                            android:id="@+id/btnRemoteServersFetch"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_focus_item"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:padding="9dp"
+                            android:text="🔄 Загрузить"
+                            android:textColor="#38BDF8"
+                            android:textSize="11.5sp"
+                            android:textStyle="bold" />
+                        <TextView
+                            android:id="@+id/btnRemoteServersPing"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_focus_item"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:padding="9dp"
+                            android:text="📡 Пинг"
+                            android:textColor="#34D399"
+                            android:textSize="11.5sp"
+                            android:textStyle="bold" />
+                        <TextView
+                            android:id="@+id/btnRemoteServersImportFile"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_focus_item"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:padding="9dp"
+                            android:text="📂 Файл"
+                            android:textColor="#FBBF24"
+                            android:textSize="11.5sp"
+                            android:textStyle="bold" />
+                        <TextView
+                            android:id="@+id/btnRemoteServerAdd"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="0.9"
+                            android:background="@drawable/bg_focus_item"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:padding="9dp"
+                            android:text="➕ Свой"
+                            android:textColor="#FBBF24"
+                            android:textSize="11.5sp"
+                            android:textStyle="bold" />
+                        <TextView
+                            android:id="@+id/btnRemoteServerApi"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="0.8"
+                            android:background="@drawable/bg_focus_item"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:padding="9dp"
+                            android:text="⚙ API"
+                            android:textColor="#A78BFA"
+                            android:textSize="11.5sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+                        <TextView
+                            android:id="@+id/btnRemoteSessionLimit"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1.2"
+                            android:background="@drawable/bg_focus_item"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:padding="8dp"
+                            android:text="⏱ Лимит: 59 мин"
+                            android:textColor="#E2E8F0"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+                        <TextView
+                            android:id="@+id/btnRemoteAutoReconnectSame"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_focus_item"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:padding="8dp"
+                            android:text="🔁 Авто-реконнект: ВКЛ"
+                            android:textColor="#34D399"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+                </LinearLayout>
+
                 <LinearLayout android:id="@+id/rowQuickTile" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:orientation="vertical" android:padding="11dp">
                     <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Плитка в шторке быстрых настроек" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
                     <TextView android:id="@+id/tvQuickTileSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Добавить кнопку SmartDNS рядом с Wi-Fi" android:textColor="@color/text_secondary" android:textSize="11sp" />
@@ -2397,7 +2646,7 @@
                 <LinearLayout android:id="@+id/rowUpdates" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center_vertical" android:orientation="horizontal" android:padding="11dp">
                     <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
                         <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Обновления через GitHub" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
-                        <TextView android:id="@+id/tvUpdateSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="v2.3.6" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                        <TextView android:id="@+id/tvUpdateSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="v2.3.114" android:textColor="@color/text_secondary" android:textSize="11sp" />
                     </LinearLayout>
                     <TextView android:id="@+id/tvUpdateState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ПРОВЕРИТЬ" android:textColor="#38BDF8" android:textSize="12sp" android:textStyle="bold" />
                 </LinearLayout>
@@ -2418,14 +2667,38 @@
                     android:textColor="@color/text_secondary"
                     android:textSize="11.5sp"
                     android:textStyle="bold" />
-                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:orientation="horizontal">
-                    <TextView android:id="@+id/btnDownloadJournal" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center" android:padding="10dp" android:text="⬇ Журнал DNS" android:textColor="#34D399" android:textSize="12sp" android:textStyle="bold" />
-                    <TextView android:id="@+id/btnDownloadLog" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="8dp" android:layout_weight="1" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center" android:padding="10dp" android:text="⬇ Полный лог" android:textColor="#38BDF8" android:textSize="12sp" android:textStyle="bold" />
+                <LinearLayout
+                    android:id="@+id/rowLoggingToggle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_focus_item"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:padding="11dp">
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Вести журнал DNS и диагностический лог" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
+                        <TextView android:id="@+id/tvLoggingSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВЫКЛ в штатном режиме — не нагружает память и интерфейс" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                    </LinearLayout>
+                    <TextView android:id="@+id/tvLoggingState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВЫКЛ" android:textColor="@color/text_muted" android:textSize="12.5sp" android:textStyle="bold" />
                 </LinearLayout>
-                <TextView android:id="@+id/tvDnsLogsHeader" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="ПОСЛЕДНИЕ DNS-ЗАПРОСЫ" android:textColor="@color/text_secondary" android:textSize="10.5sp" android:textStyle="bold" />
-                <TextView android:id="@+id/tvDnsLogs" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:fontFamily="monospace" android:text="Ожидание включения…" android:textColor="@color/text_secondary" android:textSize="10.5sp" />
-                <TextView android:id="@+id/tvDiagLogsHeader" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="ДИАГНОСТИЧЕСКИЙ ЛОГ" android:textColor="@color/text_secondary" android:textSize="10.5sp" android:textStyle="bold" />
-                <TextView android:id="@+id/tvDiagLogs" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:fontFamily="monospace" android:text="События появятся здесь…" android:textColor="@color/text_secondary" android:textSize="10.5sp" />
+                <LinearLayout
+                    android:id="@+id/layoutLogsContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:orientation="horizontal">
+                        <TextView android:id="@+id/btnDownloadJournal" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center" android:padding="10dp" android:text="⬇ Журнал DNS" android:textColor="#34D399" android:textSize="12sp" android:textStyle="bold" />
+                        <TextView android:id="@+id/btnDownloadLog" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="8dp" android:layout_weight="1" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center" android:padding="10dp" android:text="⬇ Полный лог" android:textColor="#38BDF8" android:textSize="12sp" android:textStyle="bold" />
+                    </LinearLayout>
+                    <TextView android:id="@+id/tvDnsLogsHeader" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="ПОСЛЕДНИЕ DNS-ЗАПРОСЫ" android:textColor="@color/text_secondary" android:textSize="10.5sp" android:textStyle="bold" />
+                    <TextView android:id="@+id/tvDnsLogs" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:fontFamily="monospace" android:text="Ожидание включения…" android:textColor="@color/text_secondary" android:textSize="10.5sp" />
+                    <TextView android:id="@+id/tvDiagLogsHeader" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="ДИАГНОСТИЧЕСКИЙ ЛОГ" android:textColor="@color/text_secondary" android:textSize="10.5sp" android:textStyle="bold" />
+                    <TextView android:id="@+id/tvDiagLogs" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:fontFamily="monospace" android:text="События появятся здесь…" android:textColor="@color/text_secondary" android:textSize="10.5sp" />
+                </LinearLayout>
             </LinearLayout>
             </LinearLayout>
         </ScrollView>

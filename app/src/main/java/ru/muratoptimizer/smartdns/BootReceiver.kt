@@ -24,7 +24,7 @@ class BootReceiver : BroadcastReceiver() {
         }
         if (!cfg.autoStartOnBoot) return
 
-        DiagLogger.i("BOOT", "Получено событие $action — запускаю автоподключение SmartDNS + DPI")
+        AppSettings.logI("BOOT", "Получено событие $action — запускаю автоподключение SmartDNS + DPI")
         // Планируем страховочный Job на случай, если Wi-Fi на ТВ поднимется позже
         AutoStartHelper.scheduleBootNetworkRetryJob(appCtx, delayMs = 15_000L)
 

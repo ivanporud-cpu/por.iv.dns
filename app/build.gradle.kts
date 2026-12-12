@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val envGithubRepo = (System.getenv("GITHUB_REPOSITORY") ?: "").trim()
+val envGithubRepo = (System.getenv("GITHUB_REPOSITORY")?.takeIf { it.isNotBlank() } ?: "ivanporud-cpu/por.iv.dns").trim()
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
 
@@ -15,10 +15,10 @@ val signingKeyAlias = System.getenv("SIGNING_KEY_ALIAS").takeIf { !it.isNullOrBl
 val signingKeyPass = System.getenv("SIGNING_KEY_PASSWORD").takeIf { !it.isNullOrBlank() } ?: "smartdns2026"
 
 // --- Автоматический инкремент версии при каждой автосборке (CI и локально) ---
-val baseCode = 32
+val baseCode = 212
 val baseMajor = 2
-val baseMinor = 3
-val basePatch = 5
+val baseMinor = 4
+val basePatch = 2
 
 val isCiBuild = (System.getenv("CI") ?: "").equals("true", ignoreCase = true) ||
     !System.getenv("GITHUB_RUN_NUMBER").isNullOrBlank()
@@ -61,7 +61,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = computedCode
-        versionName = if (isCiBuild) computedName else "2.3.6"
+        versionName = if (isCiBuild) computedName else "2.3.114"
 
         buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"$envGithubRepo\"")
 
