@@ -18,7 +18,7 @@ import javax.net.ssl.SSLSocketFactory
 enum class FailureStage(val label: String, val advice: String) {
     NO_ADDRESSES("DNS не ответил", "DNS-сервер не вернул IP. Выберите другую стратегию."),
     TCP("TCP:443 недоступен", "Оператор блокирует TCP до IP релея."),
-    TLS("обрыв TLS / DPI", "Обрыв TLS (SNI-фильтрация провайдера). Включите ByeDPI или выберите другой релей."),
+    TLS("обрыв TLS / DPI", "Обрыв TLS (SNI-фильтрация провайдера). Включите DPIOff или выберите другой релей."),
     CERTIFICATE("ошибка сертификата", "IP вернул чужой сертификат."),
     REGION_BLOCK("геоблок региона", "Региональное ограничение сервиса."),
     HTTP("ошибка HTTP 5xx", "Сервер ответил ошибкой 5xx.")

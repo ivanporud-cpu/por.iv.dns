@@ -63,7 +63,7 @@ object VpnStateBus {
     fun setRunning(running: Boolean, dpiActive: Boolean = false, banner: String = "", error: String = "") {
         val wasRunning = runningFlag.getAndSet(running)
         dpiActiveFlag.set(running && dpiActive)
-        modeBannerRef.set(if (running) banner.ifBlank { if (dpiActive) "SmartDNS + DPI" else "SmartDNS" } else "Выключен")
+        modeBannerRef.set(if (running) banner.ifBlank { if (dpiActive) "SmartDNS + DPIOff" else "SmartDNS" } else "Выключен")
         if (error.isNotBlank() || running) {
             lastErrorRef.set(error)
         }

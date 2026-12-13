@@ -346,7 +346,7 @@ object ServiceTileProber {
             if (useByeDpi) {
                 val (ok, ms, err) = tlsHandshakeViaLocalSocks5(ip, host, PROBE_TIMEOUT_MS)
                 if (ok) {
-                    return TileProbeOutcome(key, true, ms, "DPI · ${ms} мс")
+                    return TileProbeOutcome(key, true, ms, "DPIOff · ${ms} мс")
                 }
                 lastErr = err
             } else {
@@ -376,7 +376,7 @@ object ServiceTileProber {
         if (vpnRunning && settings.dpiEnabled) {
             val (okDpi, msDpi, _) = tlsHandshakeViaLocalSocks5("149.154.167.99", "telegram.org", PROBE_TIMEOUT_MS)
             if (okDpi) {
-                return TileProbeOutcome("telegram", true, msDpi, "DPI · ${msDpi} мс")
+                return TileProbeOutcome("telegram", true, msDpi, "DPIOff · ${msDpi} мс")
             }
         }
         val (ok, ms, err) = tlsHandshakeDirect("149.154.167.99", "telegram.org", PROBE_TIMEOUT_MS)
@@ -601,7 +601,7 @@ object ServiceTileProber {
             out.write(byteArrayOf(0x05, 0x01, 0x00))
             out.flush()
             if (inp.readUnsignedByte() != 0x05 || inp.readUnsignedByte() != 0x00) {
-                return Triple(false, 0, "DPI не готов")
+                return Triple(false, 0, "DPIOff не готов")
             }
 
             val req = byteArrayOf(

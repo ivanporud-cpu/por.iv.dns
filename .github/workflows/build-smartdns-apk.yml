@@ -39,13 +39,13 @@ jobs:
             echo "ANDROID_NDK_VERSION=26.1.10909125" >> "$GITHUB_ENV"
           fi
 
-      - name: Ensure native C sources (byedpi + hev-socks5-tunnel)
+      - name: Ensure native C sources (DPIOff / ciadpi + hev-socks5-tunnel)
         run: |
           if [ ! -f app/src/main/cpp/byedpi/error.h ]; then
             rm -rf app/src/main/cpp/byedpi
             git clone --depth 1 https://github.com/hufrea/byedpi.git app/src/main/cpp/byedpi
           else
-            echo "[OK] Using embedded ByeDPI C core:"
+            echo "[OK] Using embedded DPIOff (ciadpi) C core:"
             grep -E "CIADPI_VERSION|VERSION" app/src/main/cpp/byedpi/params.h || true
           fi
           NEED_HEV=0
@@ -110,7 +110,7 @@ jobs:
               -keypass smartdns2026 \
               -alias smartdns \
               -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=SmartDNS ByeDPI, OU=App, O=SmartDNS, L=Saratov, C=RU"
+              -dname "CN=PorivNet DPIOff, OU=App, O=PorivNet, L=Saratov, C=RU"
           fi
 
       - name: Build Release APK (auto-increment version)

@@ -1166,8 +1166,8 @@ class MainActivity : AppCompatActivity() {
         attachTvSpinnerRemoteSupport(spinnerProviderProfile, "Выбор профиля провайдера")
         attachTvSpinnerRemoteSupport(spinnerAiStrategies, "DNS-стратегия для нейросетей")
         attachTvSpinnerRemoteSupport(spinnerWebStrategies, "DNS-стратегия для интернета")
-        attachTvSpinnerRemoteSupport(spinnerDpiPack, "Набор сайтов для проверки DPI")
-        attachTvSpinnerRemoteSupport(spinnerDpiStrategies, "DPI-стратегия ByeDPI")
+        attachTvSpinnerRemoteSupport(spinnerDpiPack, "Набор сайтов для проверки DPIOff")
+        attachTvSpinnerRemoteSupport(spinnerDpiStrategies, "DPI-стратегия DPIOff")
         attachTvSpinnerRemoteSupport(spinnerTgMtproto, "MTProto-прокси для Telegram")
         attachTvSpinnerRemoteSupport(spinnerRemoteServers, "Удалённый VPN-сервер")
         attachTvSpinnerRemoteSupport(spinnerVlessOperator, "Мобильный оператор (профиль обхода БС)")
@@ -1466,7 +1466,7 @@ class MainActivity : AppCompatActivity() {
         btnToggleDns.setOnClickListener {
             val next = !settings.dnsEnabled
             if (!next && !settings.dpiEnabled) {
-                Toast.makeText(this, "Должен быть включён хотя бы SmartDNS или ByeDPI", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Должен быть включён хотя бы SmartDNS или DPIOff", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             updateSettings(settings.copy(dnsEnabled = next))
@@ -1475,7 +1475,7 @@ class MainActivity : AppCompatActivity() {
         btnToggleDpi.setOnClickListener {
             val next = !settings.dpiEnabled
             if (!next && !settings.dnsEnabled) {
-                Toast.makeText(this, "Должен быть включён хотя бы SmartDNS или ByeDPI", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Должен быть включён хотя бы SmartDNS или DPIOff", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             updateSettings(settings.copy(dpiEnabled = next))
@@ -1816,7 +1816,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 renderDpiScanTab(selectActive = true)
                 renderPlusSubmenu()
-                Toast.makeText(this, "Блобы .bin отключены (работают стандартные стратегии DPI)", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Блобы .bin отключены (работают стандартные стратегии DPIOff)", Toast.LENGTH_SHORT).show()
             }
         }
         btnPlusFlowsealUpdate.setOnClickListener { runPlusFlowsealUpdate() }
@@ -2235,7 +2235,7 @@ class MainActivity : AppCompatActivity() {
         btnToggleDns.setBackgroundResource(if (settings.dnsEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnToggleDns.text = if (settings.dnsEnabled) "SmartDNS: ВКЛ" else "SmartDNS: ВЫКЛ"
         btnToggleDpi.setBackgroundResource(if (settings.dpiEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
-        btnToggleDpi.text = if (settings.dpiEnabled) "ByeDPI: ВКЛ" else "ByeDPI: ВЫКЛ"
+        btnToggleDpi.text = if (settings.dpiEnabled) "DPIOff: ВКЛ" else "DPIOff: ВЫКЛ"
 
         val dnsStrat = settings.activeStrategyOrNull()
         tvActiveDnsSummary.text = if (!settings.dnsEnabled) {
@@ -2250,9 +2250,9 @@ class MainActivity : AppCompatActivity() {
 
         val dpiPingTxt = if (settings.dpiActivePingMs in 1..8999) " (${settings.dpiActivePingMs} мс)" else ""
         tvActiveDpiSummary.text = if (settings.dpiEnabled) {
-            "DPI$dpiPingTxt: ${settings.dpiCommand}"
+            "DPIOff$dpiPingTxt: ${settings.dpiCommand}"
         } else {
-            "DPI: выключен (только перехват DNS)"
+            "DPIOff: выключен (только перехват DNS)"
         }
         updateTgYtAccessBadge()
         tvActiveDpiSummary.setTextColor(Color.parseColor(if (settings.dpiEnabled) "#38BDF8" else "#667B9C"))
@@ -2506,7 +2506,7 @@ class MainActivity : AppCompatActivity() {
                     it.ok && (it.host.contains("youtube.com") || it.host.contains("youtu.be"))
                 }
                 when {
-                    ytDpiRes != null -> applyTileVisual("youtube", 1, "✓", "DPI · ${ytDpiRes.pingMs} мс")
+                    ytDpiRes != null -> applyTileVisual("youtube", 1, "✓", "DPIOff · ${ytDpiRes.pingMs} мс")
                     ytWebRes != null -> applyTileVisual("youtube", 1, "✓", "DNS · ${ytWebRes.tlsMs} мс")
                     activeDpi != null || activeWeb != null -> applyTileVisual("youtube", -1, "✖", "нет доступа")
                     else -> applyTileVisual("youtube", 0, "—", "тап — пинг")
@@ -2555,7 +2555,7 @@ class MainActivity : AppCompatActivity() {
                 applyTileVisual("telegram", 1, "✓", "Прокси · $pTxt")
             }
             tgAutoChecking -> applyTileVisual("telegram", 2, "⟳", "подбор прокси…")
-            tgDpiRes != null -> applyTileVisual("telegram", 1, "✓", "DPI · ${tgDpiRes.pingMs} мс")
+            tgDpiRes != null -> applyTileVisual("telegram", 1, "✓", "DPIOff · ${tgDpiRes.pingMs} мс")
             tgWebRes != null -> applyTileVisual("telegram", 1, "✓", "DNS · ${tgWebRes.tlsMs} мс")
             !vpnRunning && tgMode != TelegramProxyMode.OFF && tgSocksPool.isNotEmpty() -> {
                 val bestMs = tgSocksPool.firstOrNull()?.pingMs ?: 0
@@ -2578,7 +2578,7 @@ class MainActivity : AppCompatActivity() {
                         val ms = if (perpAi.tlsMs > 0) "${perpAi.tlsMs} мс" else "OK"
                         applyTileVisual("perplexity", 1, "✓", ms)
                     }
-                    vpnRunning && settings.dpiEnabled -> applyTileVisual("perplexity", 0, "—", "DPI · тап")
+                    vpnRunning && settings.dpiEnabled -> applyTileVisual("perplexity", 0, "—", "DPIOff · тап")
                     else -> applyTileVisual("perplexity", 0, "—", "тап — пинг")
                 }
             }
@@ -2783,7 +2783,7 @@ class MainActivity : AppCompatActivity() {
         showTvDialog(
             AlertDialog.Builder(this, R.style.TvDarkDialog)
                 .setTitle("Новая сеть Wi-Fi: «$ssid»")
-                .setMessage("Эта сеть Wi-Fi ещё не привязана ни к одному профилю.\n\nСоздать новый профиль для «$ssid» и автоматически проверить все стратегии (Нейросети, Интернет, DPI, Telegram)?")
+                .setMessage("Эта сеть Wi-Fi ещё не привязана ни к одному профилю.\n\nСоздать новый профиль для «$ssid» и автоматически проверить все стратегии (Нейросети, Интернет, DPIOff, Telegram)?")
                 .setPositiveButton("Создать и подобрать") { _, _ ->
                     unknownWifiDialogShowing = false
                     AppSettings.clearManualOverride(this)
@@ -2901,7 +2901,7 @@ class MainActivity : AppCompatActivity() {
                 "Для профиля «$curProfName» будет запущен полный перебор ВСЕХ вкладок:\n" +
                     "• Нейросети (DNS)\n" +
                     "• Интернет (DNS)\n" +
-                    "• Обход DPI (все $dpiCnt стратегий)\n" +
+                    "• Модуль DPIOff (все $dpiCnt стратегий)\n" +
                     "• Telegram (прокси)\n\n" +
                     "Текущие выбранные стратегии и списки этого профиля будут перезаписаны. Продолжить?"
             )
@@ -2943,7 +2943,7 @@ class MainActivity : AppCompatActivity() {
         tvAutoSetupTitle.text = "⚡ Автонастройка всех вкладок ($curProfName)"
         tvAutoSetupSub.text = "Шаг 1/4: Подбор DNS для нейросетей…"
         pbAutoSetup.progress = 2
-        showNotice("⚡ Запущена автоматическая настройка всех стратегий (Нейросети → Интернет → DPI → Telegram)…", "#FBBF24")
+        showNotice("⚡ Запущена автоматическая настройка всех стратегий (Нейросети → Интернет → DPIOff → Telegram)…", "#FBBF24")
 
         val cfgSnap = settings
         val botsSnap = tgBots
@@ -3015,7 +3015,7 @@ class MainActivity : AppCompatActivity() {
 
                 // --- ШАГ 3/4: BYEDPI (60 СТРАТЕГИЙ) ---
                 if (!fullAutoSetupCancelFlag.get()) {
-                    tvAutoSetupSub.text = "Шаг 3/4: Подбор лучшей стратегии ByeDPI…"
+                    tvAutoSetupSub.text = "Шаг 3/4: Подбор лучшей стратегии DPIOff…"
                     val dpiReport = withContext(Dispatchers.IO) {
                         DpiStrategyTester.runAllStrategiesScan(
                             context = this@MainActivity,
@@ -3026,7 +3026,7 @@ class MainActivity : AppCompatActivity() {
                                 runOnUiThread {
                                     val pct = 50 + if (total > 0) (done * 35 / total).coerceIn(0, 35) else 0
                                     pbAutoSetup.progress = pct
-                                    tvAutoSetupSub.text = "Шаг 3/4 (DPI): $msg"
+                                    tvAutoSetupSub.text = "Шаг 3/4 (DPIOff): $msg"
                                     pbDpiScan.progress = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
                                     tvDpiScanStatus.text = msg
                                     if (partial.isNotEmpty() && (done % 5 == 0 || done == total)) {
@@ -3432,13 +3432,13 @@ class MainActivity : AppCompatActivity() {
         }
         if (dpiScanRunning) {
             dpiCancelFlag.set(true)
-            tvDpiScanStatus.text = "Останавливаю подбор DPI…"
+            tvDpiScanStatus.text = "Останавливаю подбор DPIOff…"
             return
         }
         val totalCnt = DpiCatalog.loadAllStrategies(this, settings.dpiSni).size
         AlertDialog.Builder(this, R.style.TvDarkDialog)
-            .setTitle("Перебрать все стратегии DPI заново?")
-            .setMessage("Будут заново проверены все $totalCnt стратегий ByeDPI. Текущие результаты и порядок в списке обновятся.\n\nЗапустить полный перебор?")
+            .setTitle("Перебрать все стратегии DPIOff заново?")
+            .setMessage("Будут заново проверены все $totalCnt стратегий DPIOff. Текущие результаты и порядок в списке обновятся.\n\nЗапустить полный перебор?")
             .setPositiveButton("Запустить перебор") { _, _ ->
                 startDpiScanConfirmed(totalCnt)
             }
@@ -3453,7 +3453,7 @@ class MainActivity : AppCompatActivity() {
         dpiCancelFlag.set(false)
         btnDpiStartScan.text = "■ Остановить"
         pbDpiScan.progress = 0
-        tvDpiScanStatus.text = "Запуск теста всех $totalCnt стратегий ByeDPI…"
+        tvDpiScanStatus.text = "Запуск теста всех $totalCnt стратегий DPIOff…"
 
         val packId = settings.dpiSitePackId
         val sni = settings.dpiSni
@@ -3480,19 +3480,19 @@ class MainActivity : AppCompatActivity() {
 
             dpiScanRunning = false
             updateScanWakeLockState()
-            btnDpiStartScan.text = "▶ Подбор DPI (${DpiCatalog.loadAllStrategies(this@MainActivity, settings.dpiSni).size} стратегий)"
+            btnDpiStartScan.text = "▶ Подбор DPIOff (${DpiCatalog.loadAllStrategies(this@MainActivity, settings.dpiSni).size} стратегий)"
             pbDpiScan.progress = 100
             dpiResults = DpiCatalog.sortDpiResults(report.results, dpiSortMode == StrategySortMode.BY_PING)
             AppSettings.saveDpiScanResults(this@MainActivity, dpiResults)
 
             val workingCnt = dpiResults.count { it.passedCount > 0 }
             val sec = String.format(Locale.US, "%.1f", report.elapsedMs / 1000.0)
-            tvDpiScanStatus.text = "✓ Готово за ${sec}с · проверено ${dpiResults.size} DPI-стратегий · рабочих: $workingCnt"
+            tvDpiScanStatus.text = "✓ Готово за ${sec}с · проверено ${dpiResults.size} стратегий DPIOff · рабочих: $workingCnt"
 
             val best = dpiResults.firstOrNull { it.passedCount > 0 }
             if (best != null) {
                 applyDpiStrategy(best, notifyUser = false)
-                Toast.makeText(this@MainActivity, "Применена лучшая DPI-стратегия (${best.passedCount}/${best.totalCount}, ${best.avgPingMs} мс)", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "Применена лучшая стратегия DPIOff (${best.passedCount}/${best.totalCount}, ${best.avgPingMs} мс)", Toast.LENGTH_SHORT).show()
             }
             renderDpiScanTab(selectActive = true)
         }
@@ -3500,7 +3500,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggleTestSelectedDpiStrategy() {
         if (dpiScanRunning || fullAutoSetupRunning) {
-            Toast.makeText(this, "Дождитесь завершения текущего подбора DPI", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Дождитесь завершения текущего подбора DPIOff", Toast.LENGTH_SHORT).show()
             return
         }
         if (dpiVideoScanRunning) {
@@ -3591,7 +3591,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggleDpiYoutubeVideoCheck() {
         if (dpiScanRunning || fullAutoSetupRunning) {
-            Toast.makeText(this, "Дождитесь завершения текущего подбора DPI", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Дождитесь завершения текущего подбора DPIOff", Toast.LENGTH_SHORT).show()
             return
         }
         if (dpiVideoScanRunning) {
@@ -3686,7 +3686,7 @@ class MainActivity : AppCompatActivity() {
         val hasImported = domCnt > 0 || dnsCnt > 0
 
         val items = mutableListOf<Pair<String, () -> Unit>>(
-            "⚡ Загрузить ВСЁ сразу (Домены Gemini/ИИ + SmartDNS + DPI)" to {
+            "⚡ Загрузить ВСЁ сразу (Домены Gemini/ИИ + SmartDNS + DPIOff)" to {
                 downloadAllFromOnlineBots()
             },
             "🌐 Только домены Gemini Android / ИИ (v2fly + itdoginfo)" to {
@@ -3695,7 +3695,7 @@ class MainActivity : AppCompatActivity() {
             "🛰 Только новые SmartDNS / DoH стратегии (GitHub боты)" to {
                 downloadSmartDnsFromBots(customUrl = null)
             },
-            "🛡 Только новые DPI-стратегии ByeDPI (GitHub боты)" to {
+            "🛡 Только новые стратегии DPIOff (GitHub боты)" to {
                 showImportDpiStrategiesMenu()
             },
             "🔗 Загрузить домены или DNS по своей ссылке URL…" to {
@@ -3862,7 +3862,7 @@ class MainActivity : AppCompatActivity() {
     private fun downloadAllFromOnlineBots() {
         btnAiImportBots.isEnabled = false
         pbAiScan.progress = 20
-        tvAiScanStatus.text = "⚡ Загрузка из ботов: домены Gemini/ИИ → SmartDNS → ByeDPI…"
+        tvAiScanStatus.text = "⚡ Загрузка из ботов: домены Gemini/ИИ → SmartDNS → DPIOff…"
 
         uiScope.launch {
             val full = withContext(Dispatchers.IO) {
@@ -3888,10 +3888,10 @@ class MainActivity : AppCompatActivity() {
 
             if (full.dpiStrategies.isNotEmpty()) {
                 AppSettings.saveImportedDpiStrategies(this@MainActivity, full.dpiStrategies, replaceBuiltin = false, sourceLabel = full.dpiSourceLabel)
-                rebuildDpiListAfterImport("✓ DPI обновлены из ботов (${full.dpiStrategies.size})")
-                summaryParts.add("• ByeDPI стратегии: +${full.dpiStrategies.size} (${full.dpiSourceLabel})")
+                rebuildDpiListAfterImport("✓ Стратегии DPIOff обновлены из ботов (${full.dpiStrategies.size})")
+                summaryParts.add("• Стратегии DPIOff: +${full.dpiStrategies.size} (${full.dpiSourceLabel})")
             } else {
-                summaryParts.add("• ByeDPI стратегии: ${full.dpiError.ifBlank { "не загружены" }}")
+                summaryParts.add("• Стратегии DPIOff: ${full.dpiError.ifBlank { "не загружены" }}")
             }
 
             if (VpnStateBus.isRunning()) {
@@ -3955,7 +3955,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         AlertDialog.Builder(this, R.style.TvDarkDialog)
-            .setTitle("Источники стратегий DPI (приоритет YouTube)")
+            .setTitle("Источники стратегий DPIOff (приоритет YouTube)")
             .setTvItems(items.map { it.first }.toTypedArray()) { which ->
                 items.getOrNull(which)?.second?.invoke()
             }
@@ -3973,7 +3973,7 @@ class MainActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this, R.style.TvDarkDialog)
             .setTitle("Ссылка на список стратегий (GitHub / raw)")
-            .setMessage("Вставьте ссылку на .txt / .list файл с командами ByeDPI (ссылки github.com/blob преобразуются в raw автоматически).")
+            .setMessage("Вставьте ссылку на .txt / .list файл с командами DPIOff (ссылки github.com/blob преобразуются в raw автоматически).")
             .setView(input)
             .setPositiveButton("Загрузить") { _, _ ->
                 val url = input.text.toString().trim()
@@ -4026,8 +4026,8 @@ class MainActivity : AppCompatActivity() {
             }
             val (list, label) = parsedPair
             if (list.isEmpty()) {
-                tvDpiScanStatus.text = "✖ В файле не найдено валидных команд ByeDPI"
-                Toast.makeText(this@MainActivity, "В файле не найдено валидных стратегий ByeDPI (1 команда с флагами на строку)", Toast.LENGTH_LONG).show()
+                tvDpiScanStatus.text = "✖ В файле не найдено валидных команд DPIOff"
+                Toast.makeText(this@MainActivity, "В файле не найдено валидных стратегий DPIOff (1 команда с флагами на строку)", Toast.LENGTH_LONG).show()
                 return@launch
             }
             askHowToApplyImportedStrategies(list, label)
@@ -4070,7 +4070,7 @@ class MainActivity : AppCompatActivity() {
 
         val allStratsCount = DpiCatalog.loadAllStrategies(this, settings.dpiSni).size
         if (!dpiScanRunning) {
-            btnDpiStartScan.text = "▶ Подбор DPI ($allStratsCount стратегий)"
+            btnDpiStartScan.text = "▶ Подбор DPIOff ($allStratsCount стратегий)"
         }
         val impLabel = AppSettings.getImportedDpiSourceLabel(this)
         btnDpiImportStrategies.text = if (impLabel.isNotBlank()) {
@@ -4118,9 +4118,9 @@ class MainActivity : AppCompatActivity() {
         liveTileOutcomes.remove("youtube")
         liveTileOutcomes.remove("perplexity")
         ServiceTileProber.clearCache()
-        AppSettings.logI("APP", "Применена DPI-стратегия: ${ev.command} (${ev.passedCount}/${ev.totalCount}, ${ev.avgPingMs}мс)")
+        AppSettings.logI("APP", "Применена стратегия DPIOff: ${ev.command} (${ev.passedCount}/${ev.totalCount}, ${ev.avgPingMs}мс)")
         if (notifyUser) {
-            Toast.makeText(this, "✓ Применена DPI-стратегия", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "✓ Применена стратегия DPIOff", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -4136,9 +4136,9 @@ class MainActivity : AppCompatActivity() {
         }
         if (ev.siteResults.isEmpty()) {
             if (sb.isEmpty()) {
-                tvDpiSitesDetail.text = "Запустите «Подбор DPI» или «Проверить видео YouTube», чтобы увидеть статус по сайтам."
+                tvDpiSitesDetail.text = "Запустите «Подбор DPIOff» или «Проверить видео YouTube», чтобы увидеть статус по сайтам."
             } else {
-                sb.append("Нажмите «Подбор DPI» для полной проверки всех сайтов.")
+                sb.append("Нажмите «Подбор DPIOff» для полной проверки всех сайтов.")
                 tvDpiSitesDetail.text = sb.toString().trimEnd()
             }
             return
@@ -4289,8 +4289,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(36, 28, 36, 28)
         }
         AlertDialog.Builder(this, R.style.TvDarkDialog)
-            .setTitle("Фейковый SNI для ByeDPI ({sni})")
-            .setMessage("Подставляется в DPI-стратегии вместо {sni} (по умолчанию google.com).")
+            .setTitle("Фейковый SNI для DPIOff ({sni})")
+            .setMessage("Подставляется в стратегии DPIOff вместо {sni} (по умолчанию google.com).")
             .setView(input)
             .setPositiveButton("Сохранить") { _, _ ->
                 val v = input.text.toString().trim().ifEmpty { DpiCatalog.DEFAULT_DPI_SNI }
@@ -4309,7 +4309,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(36, 28, 36, 28)
         }
         AlertDialog.Builder(this, R.style.TvDarkDialog)
-            .setTitle("Команда ByeDPI (аргументы ciadpi)")
+            .setTitle("Команда DPIOff (аргументы ciadpi)")
             .setMessage("Можно указать любую команду из ByeByeDPI вручную:")
             .setView(input)
             .setPositiveButton("Применить") { _, _ ->
@@ -5208,7 +5208,7 @@ class MainActivity : AppCompatActivity() {
         } else if (next) {
             Toast.makeText(this, "✓ Режим «Обход БС (VLESS)» включён — туннель переключается…", Toast.LENGTH_SHORT).show()
         } else {
-            Toast.makeText(this, "Режим БС/VLESS выключен (возврат к SmartDNS + ByeDPI)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Режим БС/VLESS выключен (возврат к SmartDNS + DPIOff)", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -5866,9 +5866,9 @@ class MainActivity : AppCompatActivity() {
 
         setToggleLabel(tvPlusBlobsState, settings.plusBlobsEnabled)
         tvPlusBlobsSub.text = if (settings.plusBlobsEnabled) {
-            "Активно: +24 стратегии ciadpi 17.3-max с .bin-блобами, --autottl, --tls-pad и Discord UDP в DPI"
+            "Активно: +24 стратегии ciadpi 17.3-max с .bin-блобами, --autottl, --tls-pad и Discord UDP в DPIOff"
         } else {
-            "27 фейковых .bin-блобов + 24 стратегии ciadpi 17.3-max + списки Flowseal для DPI"
+            "27 фейковых .bin-блобов + 24 стратегии ciadpi 17.3-max + списки Flowseal для DPIOff"
         }
 
         setToggleLabel(tvPlusHostAutolearnState, settings.plusHostAutolearnEnabled)

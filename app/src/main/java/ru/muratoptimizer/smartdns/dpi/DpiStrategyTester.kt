@@ -156,7 +156,7 @@ object DpiStrategyTester {
                 onProgress(
                     idx,
                     strategies.size,
-                    "DPI ${idx + 1}/${strategies.size}: запуск ByeDPI…",
+                    "DPI ${idx + 1}/${strategies.size}: запуск DPIOff…",
                     sortDpiResults(results, StrategySortMode.BY_COVERAGE)
                 )
 

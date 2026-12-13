@@ -59,7 +59,7 @@
             </intent-filter>
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Local SmartDNS and ByeDPI VPN service" />
+                android:value="Local SmartDNS and DPIOff VPN service" />
         </service>
 
         <service

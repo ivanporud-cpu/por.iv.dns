@@ -49,7 +49,7 @@ class DpiNativeClient(
                 startLatch.countDown()
             }
             DpiProtocol.MSG_FAILED -> {
-                val err = msg.data.getString(DpiProtocol.KEY_ERROR) ?: "ByeDPI завершился с ошибкой"
+                val err = msg.data.getString(DpiProtocol.KEY_ERROR) ?: "DPIOff завершился с ошибкой"
                 errorRef.set(err)
                 helloLatch.countDown()
                 startLatch.countDown()
@@ -143,12 +143,12 @@ class DpiNativeClient(
             sendMsg(DpiProtocol.MSG_START, bundle)
         } catch (e: Exception) {
             stopBlocking()
-            return false to "Ошибка отправки конфигурации ByeDPI: ${e.message}"
+            return false to "Ошибка отправки конфигурации DPIOff: ${e.message}"
         }
 
         if (!startLatch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
             stopBlocking()
-            return false to (errorRef.get() ?: "Таймаут инициализации ByeDPI (${timeoutMs}мс)")
+            return false to (errorRef.get() ?: "Таймаут инициализации DPIOff (${timeoutMs}мс)")
         }
 
         val err = errorRef.get()

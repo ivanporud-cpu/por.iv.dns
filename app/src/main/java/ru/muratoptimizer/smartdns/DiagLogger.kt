@@ -342,7 +342,7 @@ object DiagLogger {
         // 4. Local ports check (1053, 1080, 1083, 1095, 1443)
         for ((label, port) in listOf(
             "SmartDNS_TCP:1053" to DpiProtocol.LOCAL_SMARTDNS_PORT,
-            "ByeDPI_SOCKS5:1080" to DpiProtocol.VPN_PROXY_PORT,
+            "DPIOff_SOCKS5:1080" to DpiProtocol.VPN_PROXY_PORT,
             "TgRelay:1083" to TelegramProxyCatalog.LOCAL_TRANSPARENT_ROUTER_PORT,
             "Xray_SOCKS5:1095" to VlessCatalog.LOCAL_VLESS_SOCKS_PORT,
             "PlusTgWs:1443" to 1443
@@ -589,7 +589,7 @@ object DiagLogger {
                                 ln.contains("HevTunnel", true) ||
                                 ln.contains("DpiNative", true) ||
                                 ln.contains("TProxy", true) ||
-                                ln.contains("ByeDPI", true) ||
+                                ln.contains("DPIOff", true) || ln.contains("ByeDPI", true) ||
                                 ln.contains("Vpn", true) ||
                                 ln.contains("AndroidRuntime", true) ||
                                 ln.contains("muratoptimizer", true) ||
@@ -738,7 +738,7 @@ object DiagLogger {
     private fun appendDpiScanSection(sb: StringBuilder, report: DpiScanReport?, cachedFallback: List<DpiStrategyResult>) {
         val list = report?.results ?: cachedFallback
         sb.append("\n========================================================================\n")
-        sb.append("  BYEDPI SCAN (${list.size})\n")
+        sb.append("  DPIOFF SCAN (${list.size})\n")
         sb.append("========================================================================\n")
         if (list.isEmpty()) {
             sb.append("(empty)\n")

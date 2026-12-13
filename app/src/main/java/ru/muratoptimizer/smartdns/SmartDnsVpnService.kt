@@ -708,7 +708,7 @@ class SmartDnsVpnService : VpnService() {
                 useRemoteBridge = true
                 AppSettings.logI("SRV_VPN", "VPN-туннель направлен на сервер ${chosenRemoteServer.displayLabel()} (${chosenRemoteServer.host}:${chosenRemoteServer.port})")
             } else {
-                AppSettings.logW("SRV_VPN", "Не удалось запустить мост к ${chosenRemoteServer.name} — fallback на локальный ByeDPI")
+                AppSettings.logW("SRV_VPN", "Не удалось запустить мост к ${chosenRemoteServer.name} — fallback на локальный DPIOff")
             }
         }
 
@@ -731,8 +731,8 @@ class SmartDnsVpnService : VpnService() {
         val client = DpiNativeClient(this, DpiNativeService::class.java, ":native")
         client.onUnexpectedExit = { err ->
             if (running.get() && vpnGeneration.get() == gen) {
-                AppSettings.logE("DPI", "Нативный ByeDPI остановился: $err")
-                VpnStateBus.setRunning(false, error = "ByeDPI: $err")
+                AppSettings.logE("DPI", "Нативный DPIOff остановился: $err")
+                VpnStateBus.setRunning(false, error = "DPIOff: $err")
                 stopVpn(stopServiceSelf = true)
             }
         }
@@ -763,7 +763,7 @@ class SmartDnsVpnService : VpnService() {
                     }
                 }
                 if (vPool.isEmpty()) {
-                    AppSettings.logW("VLESS", "Резерв и кэш VLESS пусты — запускаю SmartDNS + ByeDPI до первой загрузки списков на Wi-Fi")
+                    AppSettings.logW("VLESS", "Резерв и кэш VLESS пусты — запускаю SmartDNS + DPIOff до первой загрузки списков на Wi-Fi")
                 } else {
                     val engine = VlessXrayEngine(
                         context = this,
@@ -798,7 +798,7 @@ class SmartDnsVpnService : VpnService() {
                         AppSettings.logI("VLESS", "VPN-туннель направлен на Xray VLESS (127.0.0.1:${VlessCatalog.LOCAL_VLESS_SOCKS_PORT}, резерв ${vPool.size})")
                     } else {
                         vlessEngine = null
-                        AppSettings.logE("VLESS", "Не удалось запустить Xray VLESS: $vErr — откат на SmartDNS + ByeDPI")
+                        AppSettings.logE("VLESS", "Не удалось запустить Xray VLESS: $vErr — откат на SmartDNS + DPIOff")
                         if (!cfg.dpiEnabled) {
                             VpnStateBus.setRunning(false, error = vErr)
                             reloadHandler.post { stopVpn(stopServiceSelf = true) }
@@ -839,9 +839,9 @@ class SmartDnsVpnService : VpnService() {
                 return@thread
             }
             if (!ok || !running.get()) {
-                AppSettings.logE("DPI", "Ошибка старта ByeDPI: $err")
+                AppSettings.logE("DPI", "Ошибка старта DPIOff: $err")
                 if (running.get() && vpnGeneration.get() == gen) {
-                    VpnStateBus.setRunning(false, error = "Ошибка ByeDPI: $err")
+                    VpnStateBus.setRunning(false, error = "Ошибка DPIOff: $err")
                     stopVpn(stopServiceSelf = true)
                 }
                 return@thread
@@ -891,7 +891,7 @@ class SmartDnsVpnService : VpnService() {
         val tgMode = cfg.tgProxyModeEnum()
         if (tgMode != TelegramProxyMode.OFF) {
             val effectiveTgMode = if (tgMode == TelegramProxyMode.AUTO_VPN_TRANSPARENT) {
-                AppSettings.logW("TG_RELAY", "ByeDPI выключен: прозрачный перехват TCP недоступен, Telegram-релей запущен как локальный мост 127.0.0.1:${TelegramProxyCatalog.LOCAL_SOCKS5_BRIDGE_PORT}")
+                AppSettings.logW("TG_RELAY", "DPIOff выключен: прозрачный перехват TCP недоступен, Telegram-релей запущен как локальный мост 127.0.0.1:${TelegramProxyCatalog.LOCAL_SOCKS5_BRIDGE_PORT}")
                 TelegramProxyMode.LOCAL_BRIDGE
             } else {
                 tgMode

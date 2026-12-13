@@ -115,18 +115,18 @@ open class DpiNativeService : Service() {
                         val rc = try {
                             engine.startProxy(args)
                         } catch (t: Throwable) {
-                            Log.e(TAG, "ByeDPI crashed", t)
+                            Log.e(TAG, "DPIOff crashed", t)
                             -1
                         }
                         if (!stopping.get()) {
-                            handler.post { sendFailure("ByeDPI завершился с кодом $rc") }
+                            handler.post { sendFailure("DPIOff завершился с кодом $rc") }
                         }
                     }
                 }
 
                 val ready = awaitSocks5Ready(host, port, timeoutMs = 8000L)
                 if (!ready) {
-                    handler.post { sendFailure("ByeDPI не открыл SOCKS5 порт $host:$port за 8 сек") }
+                    handler.post { sendFailure("DPIOff не открыл SOCKS5 порт $host:$port за 8 сек") }
                     return@thread
                 }
 

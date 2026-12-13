@@ -96,7 +96,7 @@ object DpiCatalog {
     val SITE_PACKS: List<DpiSitePack> = listOf(
         DpiSitePack(
             id = "all_dpi",
-            title = "Все DPI-сервисы (YouTube + Discord + TG + Соцсети + CF)",
+            title = "Все сервисы DPIOff (YouTube + Discord + TG + Соцсети + CF)",
             assetFiles = listOf(
                 "proxytest_youtube.sites",
                 "proxytest_discord.sites",

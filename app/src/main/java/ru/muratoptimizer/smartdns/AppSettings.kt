@@ -135,9 +135,9 @@ data class SettingsSnapshot(
     fun activeEngineSummary(): String {
         if (vlessEnabled) return "VLESS (Обход БС)"
         return when {
-            dnsEnabled && dpiEnabled -> "SmartDNS + DPI"
+            dnsEnabled && dpiEnabled -> "SmartDNS + DPIOff"
             dnsEnabled -> "Только SmartDNS"
-            dpiEnabled -> "Только DPI"
+            dpiEnabled -> "Только DPIOff"
             else -> "Прямой DNS"
         }
     }

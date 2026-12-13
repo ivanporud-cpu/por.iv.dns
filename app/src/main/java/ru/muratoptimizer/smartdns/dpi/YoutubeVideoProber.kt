@@ -269,7 +269,7 @@ object YoutubeVideoProber {
                     collected.addAll(parsed)
                     okSources = 1
                 } else {
-                    lastError = "По ссылке не найдено валидных строк стратегий ByeDPI"
+                    lastError = "По ссылке не найдено валидных строк стратегий DPIOff"
                 }
             } else {
                 lastError = "Не удалось скачать файл по ссылке $norm"
@@ -351,7 +351,7 @@ object YoutubeVideoProber {
         )
         val client = DpiNativeClient(context, DpiTestProxyService::class.java, ":native_test")
         try {
-            onStatus?.invoke("Запуск изолированного теста ByeDPI для выбранной стратегии…")
+            onStatus?.invoke("Запуск изолированного теста DPIOff для выбранной стратегии…")
             val (started, startErr) = client.startBlocking(
                 args = argv,
                 host = TEST_HOST,
@@ -363,7 +363,7 @@ object YoutubeVideoProber {
                 timeoutMs = 5_000L
             )
             if (!started || cancelFlag.get()) {
-                val errMsg = if (cancelFlag.get()) "отменено" else "старт ByeDPI: $startErr"
+                val errMsg = if (cancelFlag.get()) "отменено" else "старт DPIOff: $startErr"
                 return DpiStrategyResult(
                     index = presetIndex,
                     command = command,
@@ -589,7 +589,7 @@ object YoutubeVideoProber {
                 timeoutMs = 5_000L
             )
             if (!started || cancelFlag.get()) {
-                return YtVideoCheckOutcome(false, 0, 0, 0, "старт ByeDPI: $startErr") to cachedStream
+                return YtVideoCheckOutcome(false, 0, 0, 0, "старт DPIOff: $startErr") to cachedStream
             }
 
             val http = buildSocksClient(TEST_PORT, readTimeoutSec = 5L)

@@ -191,7 +191,7 @@
                     android:layout_width="0dp"
                     android:layout_height="48dp"
                     android:layout_marginStart="4dp"
-                    android:layout_weight="1"
+                    android:layout_weight="1.05"
                     android:background="@drawable/bg_seg_idle"
                     android:clickable="true"
                     android:ellipsize="end"
@@ -199,9 +199,9 @@
                     android:gravity="center"
                     android:maxLines="1"
                     android:paddingHorizontal="2dp"
-                    android:text="DPI"
+                    android:text="DPIOff"
                     android:textColor="@color/text_primary"
-                    android:textSize="11sp"
+                    android:textSize="10.5sp"
                     android:textStyle="bold" />
                 <TextView
                     android:id="@+id/tabBtnTelegram"
@@ -1591,7 +1591,7 @@
             </LinearLayout>
         </ScrollView>
 
-        <!-- СТРАНИЦА 3: BYEDPI -->
+        <!-- СТРАНИЦА 3: DPIOFF -->
         <ScrollView
             android:layout_width="match_parent"
             android:layout_height="match_parent"
@@ -1614,7 +1614,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="ОБХОД DPI (ВСЕ 60 СТРАТЕГИЙ BYEBYEDPI)"
+                    android:text="DPIOFF — ОБХОД БЛОКИРОВОК (ВСЕ 60 СТРАТЕГИЙ)"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp"
                     android:textStyle="bold" />
@@ -1622,7 +1622,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
-                    android:text="Работает ОДНОВРЕМЕННО со SmartDNS. Тест прогоняет все 60 стратегий ByeDPI через изолированный SOCKS5 с замером пинга и контролем 16КБ-обрыва ТСПУ."
+                    android:text="Работает ОДНОВРЕМЕННО со SmartDNS. Тест прогоняет все 60 стратегий DPIOff через изолированный SOCKS5 с замером пинга и контролем 16КБ-обрыва ТСПУ."
                     android:textColor="@color/text_secondary"
                     android:textSize="11.5sp" />
 
@@ -1630,7 +1630,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="НАБОР САЙТОВ ДЛЯ ТЕСТА DPI"
+                    android:text="НАБОР САЙТОВ ДЛЯ ТЕСТА DPIOFF"
                     android:textColor="@color/text_muted"
                     android:textSize="10sp"
                     android:textStyle="bold" />
@@ -1679,7 +1679,7 @@
                         android:focusable="true"
                         android:gravity="center"
                         android:padding="11dp"
-                        android:text="▶ Подбор DPI (60 стратегий)"
+                        android:text="▶ Подбор DPIOff (60 стратегий)"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp"
                         android:textStyle="bold" />
@@ -1765,7 +1765,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="Нажмите «Подбор DPI», чтобы проверить все 60 стратегий с замером пинга."
+                    android:text="Нажмите «Подбор DPIOff», чтобы проверить все 60 стратегий с замером пинга."
                     android:textColor="@color/text_secondary"
                     android:textSize="11.5sp" />
             </LinearLayout>
@@ -1786,7 +1786,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="DPI-СТРАТЕГИЯ (ПРИМЕНЯЕТСЯ ПРИ ВЫБОРЕ)"
+                        android:text="СТРАТЕГИЯ DPIOFF (ПРИМЕНЯЕТСЯ ПРИ ВЫБОРЕ)"
                         android:textColor="@color/text_secondary"
                         android:textSize="10.5sp"
                         android:textStyle="bold" />
@@ -1846,7 +1846,7 @@
                     android:layout_marginTop="8dp"
                     android:fontFamily="monospace"
                     android:lineSpacingExtra="2dp"
-                    android:text="Результаты по сайтам появятся после запуска подбора DPI…"
+                    android:text="Результаты по сайтам появятся после запуска подбора DPIOff…"
                     android:textColor="@color/text_secondary"
                     android:textSize="11sp" />
             </LinearLayout>
@@ -2739,7 +2739,7 @@
                         android:focusable="true"
                         android:gravity="center"
                         android:padding="10dp"
-                        android:text="ByeDPI: ВКЛ"
+                        android:text="DPIOff: ВКЛ"
                         android:textColor="@color/text_primary"
                         android:textSize="12.5sp"
                         android:textStyle="bold" />
@@ -2758,7 +2758,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="3dp"
                     android:fontFamily="monospace"
-                    android:text="DPI: -d1 -d3:5:3+s -r1+s -a1"
+                    android:text="DPIOff: -d1 -d3:5:3+s -r1+s -a1"
                     android:textColor="#38BDF8"
                     android:textSize="11sp" />
                 <TextView
@@ -2840,7 +2840,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginBottom="6dp"
-                        android:text="Все модули ниже — дополнительные и выключены по умолчанию. Они работают отдельно и не заменяют ваши основные стратегии SmartDNS, ByeDPI, Telegram SOCKS5 и БС/VLESS."
+                        android:text="Все модули ниже — дополнительные и выключены по умолчанию. Они работают отдельно и не заменяют ваши основные стратегии SmartDNS, DPIOff, Telegram SOCKS5 и БС/VLESS."
                         android:textColor="#94A3B8"
                         android:textSize="10.5sp" />
 
@@ -3088,7 +3088,7 @@
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="2dp"
-                                android:text="Добавляет 10 фейковых TLS-блоб стратегий (-l {blob:...}) к списку DPI"
+                                android:text="Добавляет 24 стратегии ciadpi 17.3-max с .bin-блобами в список DPIOff"
                                 android:textColor="@color/text_secondary"
                                 android:textSize="10.5sp" />
                         </LinearLayout>
@@ -3333,7 +3333,7 @@
                     android:padding="11dp">
                     <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
                         <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="⚡ Автонастройка всех вкладок" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
-                        <TextView android:id="@+id/tvAutoSetupRowSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Проверить AI, Интернет, DPI, Telegram и подключиться" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                        <TextView android:id="@+id/tvAutoSetupRowSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Проверить AI, Интернет, DPIOff, Telegram и подключиться" android:textColor="@color/text_secondary" android:textSize="11sp" />
                     </LinearLayout>
                     <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ЗАПУСК ›" android:textColor="#34D399" android:textSize="11.5sp" android:textStyle="bold" />
                 </LinearLayout>
@@ -3394,7 +3394,7 @@
                 <LinearLayout android:id="@+id/rowIpv6Block" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center_vertical" android:orientation="horizontal" android:padding="11dp">
                     <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
                         <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Защита от утечки IPv6 / QUIC" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
-                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Блокировка UDP:443 QUIC и AAAA для стабильного ByeDPI" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Блокировка UDP:443 QUIC и AAAA для стабильного DPIOff" android:textColor="@color/text_secondary" android:textSize="11sp" />
                     </LinearLayout>
                     <TextView android:id="@+id/tvIpv6State" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВКЛ" android:textColor="#34D399" android:textSize="12.5sp" android:textStyle="bold" />
                 </LinearLayout>
