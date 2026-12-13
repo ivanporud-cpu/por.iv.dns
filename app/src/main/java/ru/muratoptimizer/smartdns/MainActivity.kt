@@ -695,6 +695,19 @@ class MainActivity : AppCompatActivity() {
         speedHandler.removeCallbacks(speedTickRunnable)
         speedHandler.postDelayed(speedTickRunnable, 1000L)
         startTileCarousel()
+        if (::viewPowerShimmer.isInitialized) viewPowerShimmer.setAnimating(true)
+        val isTvResume = packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK) ||
+            resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        if (::serviceTiles.isInitialized) {
+            for (tv in serviceTiles.values) {
+                if (isTvResume) {
+                    tv.redShimmer?.setAnimating(false)
+                    tv.redShimmer?.visibility = View.GONE
+                } else if (tv.redShimmer?.visibility == View.VISIBLE) {
+                    tv.redShimmer.setAnimating(true)
+                }
+            }
+        }
         updateScanWakeLockState()
     }
 
@@ -2413,13 +2426,20 @@ class MainActivity : AppCompatActivity() {
             tile.mark.visibility = View.GONE
         }
         tile.sub.text = sub
+        val isTvMode = packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK) ||
+            resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
         tile.redShimmer?.let { sh ->
-            sh.visibility = View.VISIBLE
-            sh.mode = when (state) {
-                1 -> CatafoteWaveView.Mode.OK
-                -1 -> CatafoteWaveView.Mode.FAIL
-                2 -> CatafoteWaveView.Mode.LOADING
-                else -> CatafoteWaveView.Mode.IDLE
+            if (isTvMode) {
+                sh.setAnimating(false)
+                sh.visibility = View.GONE
+            } else {
+                sh.visibility = View.VISIBLE
+                sh.mode = when (state) {
+                    1 -> CatafoteWaveView.Mode.OK
+                    -1 -> CatafoteWaveView.Mode.FAIL
+                    2 -> CatafoteWaveView.Mode.LOADING
+                    else -> CatafoteWaveView.Mode.IDLE
+                }
             }
         }
         PorivNetWidgetProvider.updateTileStatus(this, key, state, sub)
