@@ -56,6 +56,44 @@ jobs:
             git clone --depth 1 --recursive https://github.com/heiher/hev-socks5-tunnel.git app/src/main/jni/hev-socks5-tunnel
           fi
 
+      - name: Download Xray-core native binaries (libxray.so) for VLESS/Reality/XHTTP
+        run: |
+          set -euo pipefail
+          XRAY_TAG=$(curl -fsSL https://api.github.com/repos/XTLS/Xray-core/releases/latest | grep -oP '"tag_name":\s*"\K[^"]+' || true)
+          if [ -z "$XRAY_TAG" ]; then
+            XRAY_TAG="v26.11.9"
+          fi
+          echo "Using Xray-core release: $XRAY_TAG"
+          BASE_URL="https://github.com/XTLS/Xray-core/releases/download/${XRAY_TAG}"
+          TMP_XRAY="/tmp/xray_dl"
+          rm -rf "$TMP_XRAY" && mkdir -p "$TMP_XRAY"
+
+          fetch_xray() {
+            local abi="$1"
+            local zip_name="$2"
+            local fallback_zip="$3"
+            local dst_dir="app/src/main/jniLibs/${abi}"
+            mkdir -p "$dst_dir"
+            if [ -f "${dst_dir}/libxray.so" ] && [ -s "${dst_dir}/libxray.so" ]; then
+              echo "[OK] ${dst_dir}/libxray.so already present"
+              return 0
+            fi
+            local zfile="${TMP_XRAY}/${abi}.zip"
+            if ! curl -fsSL "${BASE_URL}/${zip_name}" -o "$zfile"; then
+              echo "Fallback asset for ${abi}: ${fallback_zip}"
+              curl -fsSL "${BASE_URL}/${fallback_zip}" -o "$zfile"
+            fi
+            unzip -oj "$zfile" xray -d "${TMP_XRAY}/${abi}"
+            mv "${TMP_XRAY}/${abi}/xray" "${dst_dir}/libxray.so"
+            chmod 755 "${dst_dir}/libxray.so"
+            ls -lh "${dst_dir}/libxray.so"
+          }
+
+          fetch_xray "arm64-v8a" "Xray-android-arm64-v8a.zip" "Xray-linux-arm64-v8a.zip"
+          fetch_xray "x86_64" "Xray-android-amd64.zip" "Xray-linux-64.zip"
+          fetch_xray "armeabi-v7a" "Xray-linux-arm32-v7a.zip" "Xray-linux-arm32-v6.zip"
+          fetch_xray "x86" "Xray-linux-32.zip" "Xray-linux-32.zip"
+
       - name: Ensure stable signing keystore
         env:
           SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}

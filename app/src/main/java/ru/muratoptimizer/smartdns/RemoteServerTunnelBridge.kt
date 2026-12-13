@@ -377,20 +377,14 @@ class RemoteServerTunnelBridge(
         pass: String
     ) {
         val sb = StringBuilder()
-        sb.append("CONNECT $host:$port HTTP/1.1
-")
-        sb.append("Host: $host:$port
-")
-        sb.append("User-Agent: SmartDNS-ByeDPI/2.3
-")
+        sb.append("CONNECT $host:$port HTTP/1.1\r\n")
+        sb.append("Host: $host:$port\r\n")
+        sb.append("User-Agent: SmartDNS-ByeDPI/2.4\r\n")
         if (user.isNotEmpty() || pass.isNotEmpty()) {
             val token = Base64.encodeToString("$user:$pass".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-            sb.append("Proxy-Authorization: Basic $token
-")
+            sb.append("Proxy-Authorization: Basic $token\r\n")
         }
-        sb.append("Connection: keep-alive
-
-")
+        sb.append("Connection: keep-alive\r\n\r\n")
 
         val out = BufferedOutputStream(sock.getOutputStream())
         out.write(sb.toString().toByteArray(Charsets.US_ASCII))

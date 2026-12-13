@@ -12,6 +12,9 @@ import ru.muratoptimizer.smartdns.telegram.TelegramMtprotoProxy
 import ru.muratoptimizer.smartdns.telegram.TelegramProxyCatalog
 import ru.muratoptimizer.smartdns.telegram.TelegramProxyMode
 import ru.muratoptimizer.smartdns.telegram.TelegramSocksProxy
+import ru.muratoptimizer.smartdns.vless.VlessCatalog
+import ru.muratoptimizer.smartdns.vless.VlessNode
+import ru.muratoptimizer.smartdns.vless.VlessSubSource
 import java.net.URI
 
 data class RankedIp(
@@ -88,13 +91,19 @@ data class SettingsSnapshot(
     val dpiActivePingMs: Int = 0,
     val useAppWhitelist: Boolean = false,
     val whitelistedApps: Set<String> = emptySet(),
-    val tgProxyMode: String = TelegramProxyMode.AUTO_VPN_TRANSPARENT.code
+    val tgProxyMode: String = TelegramProxyMode.AUTO_VPN_TRANSPARENT.code,
+    val vlessEnabled: Boolean = false,
+    val vlessActiveNodeId: String = "",
+    val vlessPreferMobileReality: Boolean = true,
+    val vlessAutoFailover: Boolean = true,
+    val vlessBypassRuDirect: Boolean = true,
+    val vlessExcludeRuNodes: Boolean = false
 ) {
     fun tgProxyModeEnum(): TelegramProxyMode = TelegramProxyMode.fromCode(tgProxyMode)
 
     fun tunnelFingerprint(): String {
         val wl = if (useAppWhitelist) whitelistedApps.sorted().joinToString(",") else "ALL"
-        return "dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer"
+        return "vless=$vlessEnabled:$vlessBypassRuDirect:$vlessAutoFailover|dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer"
     }
 
     fun activeStrategyOrNull(): StrategyCandidate? {
@@ -111,6 +120,7 @@ data class SettingsSnapshot(
     }
 
     fun activeEngineSummary(): String {
+        if (vlessEnabled) return "VLESS (Обход БС)"
         return when {
             dnsEnabled && dpiEnabled -> "SmartDNS + DPI"
             dnsEnabled -> "Только SmartDNS"
@@ -387,6 +397,13 @@ object AppSettings {
     private const val KEY_TG_BOTS_JSON = "tg_bots_v1"
     private const val KEY_TG_SOCKS_POOL = "tg_socks_pool_v1"
     private const val KEY_TG_MTPROTO_POOL = "tg_mtproto_pool_v1"
+    private const val KEY_VLESS_ENABLED = "vless_enabled_v1"
+    private const val KEY_VLESS_ACTIVE_NODE_ID = "vless_active_node_id_v1"
+    private const val KEY_VLESS_PREFER_REALITY = "vless_prefer_reality_v1"
+    private const val KEY_VLESS_AUTO_FAILOVER = "vless_auto_failover_v1"
+    private const val KEY_VLESS_BYPASS_RU = "vless_bypass_ru_v1"
+    private const val KEY_VLESS_EXCLUDE_RU = "vless_exclude_ru_v1"
+    private const val KEY_VLESS_SOURCES_JSON = "vless_sources_v1"
 
     val ANDROID_TELEMETRY_DIRECT = listOf(
         "play.googleapis.com",
@@ -619,7 +636,13 @@ object AppSettings {
             useAppWhitelist = p.getBoolean(KEY_USE_APP_WHITELIST, false),
             whitelistedApps = wlApps,
             tgProxyMode = (p.getString(KEY_TG_PROXY_MODE, TelegramProxyMode.AUTO_VPN_TRANSPARENT.code)
-                ?: TelegramProxyMode.AUTO_VPN_TRANSPARENT.code).trim()
+                ?: TelegramProxyMode.AUTO_VPN_TRANSPARENT.code).trim(),
+            vlessEnabled = p.getBoolean(KEY_VLESS_ENABLED, false),
+            vlessActiveNodeId = (p.getString(KEY_VLESS_ACTIVE_NODE_ID, "") ?: "").trim(),
+            vlessPreferMobileReality = p.getBoolean(KEY_VLESS_PREFER_REALITY, true),
+            vlessAutoFailover = p.getBoolean(KEY_VLESS_AUTO_FAILOVER, true),
+            vlessBypassRuDirect = p.getBoolean(KEY_VLESS_BYPASS_RU, true),
+            vlessExcludeRuNodes = p.getBoolean(KEY_VLESS_EXCLUDE_RU, false)
         )
     }
 
@@ -670,6 +693,12 @@ object AppSettings {
             .putBoolean(KEY_USE_APP_WHITELIST, s.useAppWhitelist)
             .putStringSet(KEY_WHITELISTED_APPS, s.whitelistedApps.filter { it != context.packageName }.toSet())
             .putString(KEY_TG_PROXY_MODE, s.tgProxyMode.trim().ifEmpty { TelegramProxyMode.AUTO_VPN_TRANSPARENT.code })
+            .putBoolean(KEY_VLESS_ENABLED, s.vlessEnabled)
+            .putString(KEY_VLESS_ACTIVE_NODE_ID, s.vlessActiveNodeId)
+            .putBoolean(KEY_VLESS_PREFER_REALITY, s.vlessPreferMobileReality)
+            .putBoolean(KEY_VLESS_AUTO_FAILOVER, s.vlessAutoFailover)
+            .putBoolean(KEY_VLESS_BYPASS_RU, s.vlessBypassRuDirect)
+            .putBoolean(KEY_VLESS_EXCLUDE_RU, s.vlessExcludeRuNodes)
             .apply()
         syncSettingsToActiveProfile(context, s)
     }
@@ -1725,5 +1754,81 @@ object AppSettings {
             .apply()
         importedDnsStrategiesCached = emptyList()
         importedDohHostsCached = emptySet()
+    }
+
+    // ==================== VLESS / ОБХОД БЕЛЫХ СПИСКОВ (ИСТОЧНИКИ И ПОЛНЫЙ РЕЗЕРВ) ====================
+
+    fun loadVlessSources(context: Context): List<VlessSubSource> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_VLESS_SOURCES_JSON, "") ?: ""
+        if (raw.isBlank()) return VlessCatalog.DEFAULT_SUB_SOURCES
+
+        val saved = mutableListOf<VlessSubSource>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                VlessSubSource.fromJson(o)?.let { saved.add(it) }
+            }
+        } catch (_: Exception) {
+        }
+        if (saved.isEmpty()) return VlessCatalog.DEFAULT_SUB_SOURCES
+
+        val knownIds = saved.map { it.id }.toHashSet()
+        val knownUrls = saved.map { it.url.trim().lowercase() }.toHashSet()
+        for (def in VlessCatalog.DEFAULT_SUB_SOURCES) {
+            if (def.id !in knownIds && def.url.trim().lowercase() !in knownUrls) {
+                saved.add(def)
+            }
+        }
+        return saved
+    }
+
+    fun saveVlessSources(context: Context, list: List<VlessSubSource>) {
+        val arr = JSONArray()
+        for (s in list) arr.put(s.toJson())
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_VLESS_SOURCES_JSON, arr.toString())
+            .apply()
+    }
+
+    fun resetVlessSources(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_VLESS_SOURCES_JSON)
+            .apply()
+    }
+
+    fun saveVlessPool(context: Context, nodes: List<VlessNode>) {
+        try {
+            val arr = JSONArray()
+            for (n in nodes.take(1000)) {
+                arr.put(n.toJson())
+            }
+            val pid = getActiveProfileId(context).replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            val file = java.io.File(context.filesDir, "vless_pool_$pid.json")
+            file.writeText(arr.toString())
+        } catch (e: Exception) {
+            logW("VLESS", "Ошибка сохранения пула VLESS: ${e.message}")
+        }
+    }
+
+    fun loadVlessPool(context: Context): List<VlessNode> {
+        val out = mutableListOf<VlessNode>()
+        try {
+            val pid = getActiveProfileId(context).replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            val file = java.io.File(context.filesDir, "vless_pool_$pid.json")
+            if (!file.isFile) return emptyList()
+            val raw = file.readText()
+            if (raw.isBlank()) return emptyList()
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                VlessNode.fromJson(o)?.let { out.add(it) }
+            }
+        } catch (_: Exception) {
+        }
+        return out
     }
 }

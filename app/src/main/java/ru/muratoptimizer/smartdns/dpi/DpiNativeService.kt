@@ -86,15 +86,16 @@ open class DpiNativeService : Service() {
         val dnsRedirectPort = data.getInt(DpiProtocol.KEY_DNS_REDIRECT_PORT, 0)
         val blockQuic = data.getBoolean(DpiProtocol.KEY_BLOCK_QUIC, false)
         val tgRelayPort = data.getInt(DpiProtocol.KEY_TG_RELAY_PORT, 0)
+        val skipByeDpi = data.getBoolean(DpiProtocol.KEY_SKIP_BYEDPI, false)
         val pfd: ParcelFileDescriptor? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             data.getParcelable(DpiProtocol.KEY_TUN_FD, ParcelFileDescriptor::class.java)
         } else {
             data.getParcelable(DpiProtocol.KEY_TUN_FD)
         }
 
-        if (args.isNullOrEmpty() || port !in 1..65535) {
+        if ((!skipByeDpi && args.isNullOrEmpty()) || port !in 1..65535) {
             try { pfd?.close() } catch (_: Exception) {}
-            sendFailure("Некорректные параметры запуска ByeDPI")
+            sendFailure("Некорректные параметры запуска нативного туннеля")
             return
         }
 
@@ -102,21 +103,23 @@ open class DpiNativeService : Service() {
 
         thread(name = "DpiBootstrap", isDaemon = true) {
             try {
-                val engine = ByeDpiProxy()
-                engine.setLocalDnsPort(dnsRedirectPort)
-                engine.setBlockQuic(blockQuic)
-                engine.setTelegramRelayPort(tgRelayPort)
-                proxy = engine
+                if (!skipByeDpi && !args.isNullOrEmpty()) {
+                    val engine = ByeDpiProxy()
+                    engine.setLocalDnsPort(dnsRedirectPort)
+                    engine.setBlockQuic(blockQuic)
+                    engine.setTelegramRelayPort(tgRelayPort)
+                    proxy = engine
 
-                proxyThread = thread(name = "ByeDPI-Core", isDaemon = true) {
-                    val rc = try {
-                        engine.startProxy(args)
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "ByeDPI crashed", t)
-                        -1
-                    }
-                    if (!stopping.get()) {
-                        handler.post { sendFailure("ByeDPI завершился с кодом $rc") }
+                    proxyThread = thread(name = "ByeDPI-Core", isDaemon = true) {
+                        val rc = try {
+                            engine.startProxy(args)
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "ByeDPI crashed", t)
+                            -1
+                        }
+                        if (!stopping.get()) {
+                            handler.post { sendFailure("ByeDPI завершился с кодом $rc") }
+                        }
                     }
                 }
 

@@ -62,6 +62,14 @@ import ru.muratoptimizer.smartdns.telegram.TelegramProxyTester
 import ru.muratoptimizer.smartdns.telegram.TelegramRuntimeSnapshot
 import ru.muratoptimizer.smartdns.telegram.TelegramSocksProxy
 import ru.muratoptimizer.smartdns.telegram.TelegramStateBus
+import ru.muratoptimizer.smartdns.vless.VlessCatalog
+import ru.muratoptimizer.smartdns.vless.VlessNode
+import ru.muratoptimizer.smartdns.vless.VlessRuntimeSnapshot
+import ru.muratoptimizer.smartdns.vless.VlessSortMode
+import ru.muratoptimizer.smartdns.vless.VlessStateBus
+import ru.muratoptimizer.smartdns.vless.VlessSubSource
+import ru.muratoptimizer.smartdns.vless.VlessSubscriptionTester
+import ru.muratoptimizer.smartdns.vless.VlessXrayEngine
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -82,7 +90,7 @@ class MainActivity : AppCompatActivity() {
     private val speedHandler = Handler(Looper.getMainLooper())
     private lateinit var settings: SettingsSnapshot
 
-    private var activeTabIndex: Int = 0 // 0=Home, 1=AI, 2=Web, 3=DPI, 4=Telegram, 5=Settings
+    private var activeTabIndex: Int = 0 // 0=Home, 1=AI, 2=Web, 3=DPI, 4=Telegram, 5=VLESS, 6=Settings
     private var lastNonSettingsTab: Int = 0
 
     // --- Header & Tabs ---
@@ -103,12 +111,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabBtnWeb: TextView
     private lateinit var tabBtnDpi: TextView
     private lateinit var tabBtnTelegram: TextView
+    private lateinit var tabBtnVless: TextView
 
     private lateinit var panelHome: LinearLayout
     private lateinit var panelAi: LinearLayout
     private lateinit var panelWeb: LinearLayout
     private lateinit var panelDpi: LinearLayout
     private lateinit var panelTelegram: LinearLayout
+    private lateinit var panelVless: LinearLayout
     private lateinit var panelSettings: LinearLayout
 
     // --- Tab 1: Home ---
@@ -196,6 +206,44 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnTgScanMtproto: TextView
     private lateinit var btnTgConnectBestMtproto: TextView
     private lateinit var spinnerTgMtproto: Spinner
+    // VLESS (Обход белых списков) tab views
+    private lateinit var tvVlessLiveStatus: TextView
+    private lateinit var btnVlessToggleMode: TextView
+    private lateinit var btnVlessCheckNow: TextView
+    private lateinit var btnVlessNextReserve: TextView
+    private lateinit var btnVlessPreferReality: TextView
+    private lateinit var btnVlessAutoFailover: TextView
+    private lateinit var btnVlessBypassRu: TextView
+    private lateinit var btnVlessExcludeRu: TextView
+    private lateinit var btnVlessStartScan: TextView
+    private lateinit var btnVlessDownloadLog: TextView
+    private lateinit var pbVlessScan: ProgressBar
+    private lateinit var tvVlessScanStatus: TextView
+    private lateinit var btnVlessSortRating: TextView
+    private lateinit var btnVlessSortPing: TextView
+    private lateinit var btnVlessSortCoverage: TextView
+    private lateinit var spinnerVlessNodes: Spinner
+    private lateinit var tvVlessSelectedSummary: TextView
+    private lateinit var tvVlessNodeDetail: TextView
+    private lateinit var tvVlessSourcesSummary: TextView
+    private lateinit var btnVlessManageSources: TextView
+    private lateinit var btnVlessAddCustomUrl: TextView
+
+    private var vlessSources: List<VlessSubSource> = emptyList()
+    private var vlessPool: List<VlessNode> = emptyList()
+    private var vlessSortMode: VlessSortMode = VlessSortMode.BY_RATING
+    private var vlessScanRunning: Boolean = false
+    private val vlessCancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var suppressVlessSpinner: Boolean = false
+
+    private val vlessStateListener: (VlessRuntimeSnapshot) -> Unit = { snap ->
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                renderVlessRuntime(snap)
+            }
+        }
+    }
+
     private lateinit var tvTgBotsSummary: TextView
     private lateinit var btnTgDiscoverBots: TextView
     private lateinit var btnTgManageBots: TextView
@@ -464,6 +512,9 @@ class MainActivity : AppCompatActivity() {
         tgBots = AppSettings.loadTelegramBots(this)
         tgSocksPool = AppSettings.loadTelegramSocksPool(this)
         tgMtprotoPool = AppSettings.loadTelegramMtprotoPool(this)
+        vlessPool = VlessCatalog.sortPool(AppSettings.loadVlessPool(this), vlessSortMode, settings.vlessPreferMobileReality)
+        vlessSources = AppSettings.loadVlessSources(this)
+        vlessPool = VlessCatalog.sortPool(AppSettings.loadVlessPool(this), vlessSortMode, settings.vlessPreferMobileReality)
 
         AppSettings.logI(
             "APP",
@@ -478,7 +529,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
-                    activeTabIndex == 5 -> selectTab(lastNonSettingsTab, animated = true)
+                    activeTabIndex == 6 -> selectTab(lastNonSettingsTab, animated = true)
                     activeTabIndex > 0 -> selectTab(0, animated = true)
                     else -> {
                         isEnabled = false
@@ -493,6 +544,7 @@ class MainActivity : AppCompatActivity() {
         renderDnsScanTab(StrategyScope.WEB, selectActive = true)
         renderDpiScanTab(selectActive = true)
         renderTelegramTab()
+        renderVlessTab(selectActive = true)
         renderRuntime(VpnStateBus.snapshot())
         updateServiceStatusTiles()
 
@@ -567,6 +619,8 @@ class MainActivity : AppCompatActivity() {
             DiagLogger.addListener(diagListener)
         }
         TelegramStateBus.addListener(tgStateListener)
+        VlessStateBus.addListener(vlessStateListener)
+        renderVlessRuntime(VlessStateBus.snapshot)
         if (wifiMonitor == null) {
             wifiMonitor = WifiProfileMonitor(this)
         }
@@ -591,6 +645,7 @@ class MainActivity : AppCompatActivity() {
         VpnStateBus.removeListener(stateListener)
         DiagLogger.removeListener(diagListener)
         TelegramStateBus.removeListener(tgStateListener)
+        VlessStateBus.removeListener(vlessStateListener)
         scheduleAutoCloseGuiIfNeeded()
     }
 
@@ -603,6 +658,7 @@ class MainActivity : AppCompatActivity() {
         dpiCancelFlag.set(true)
         dpiVideoCancelFlag.set(true)
         tgCancelFlag.set(true)
+        vlessCancelFlag.set(true)
         wifiMonitor?.stop()
         uiScope.cancel()
         super.onDestroy()
@@ -610,7 +666,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun isAnyScanRunning(): Boolean =
         fullAutoSetupRunning || aiScanRunning || webScanRunning ||
-            dpiScanRunning || dpiVideoScanRunning || tgScanRunning
+            dpiScanRunning || dpiVideoScanRunning || tgScanRunning || vlessScanRunning
 
     private fun scheduleAutoCloseGuiIfNeeded() {
         guiCloseHandler.removeCallbacks(autoCloseGuiRunnable)
@@ -710,12 +766,14 @@ class MainActivity : AppCompatActivity() {
         tabBtnWeb = findViewById(R.id.tabBtnWeb)
         tabBtnDpi = findViewById(R.id.tabBtnDpi)
         tabBtnTelegram = findViewById(R.id.tabBtnTelegram)
+        tabBtnVless = findViewById(R.id.tabBtnVless)
 
         panelHome = findViewById(R.id.panelHome)
         panelAi = findViewById(R.id.panelAi)
         panelWeb = findViewById(R.id.panelWeb)
         panelDpi = findViewById(R.id.panelDpi)
         panelTelegram = findViewById(R.id.panelTelegram)
+        panelVless = findViewById(R.id.panelVless)
         panelSettings = findViewById(R.id.panelSettings)
 
         // Home
@@ -814,6 +872,28 @@ class MainActivity : AppCompatActivity() {
         btnTgScanMtproto = findViewById(R.id.btnTgScanMtproto)
         btnTgConnectBestMtproto = findViewById(R.id.btnTgConnectBestMtproto)
         spinnerTgMtproto = findViewById(R.id.spinnerTgMtproto)
+        // VLESS (Обход БС)
+        tvVlessLiveStatus = findViewById(R.id.tvVlessLiveStatus)
+        btnVlessToggleMode = findViewById(R.id.btnVlessToggleMode)
+        btnVlessCheckNow = findViewById(R.id.btnVlessCheckNow)
+        btnVlessNextReserve = findViewById(R.id.btnVlessNextReserve)
+        btnVlessPreferReality = findViewById(R.id.btnVlessPreferReality)
+        btnVlessAutoFailover = findViewById(R.id.btnVlessAutoFailover)
+        btnVlessBypassRu = findViewById(R.id.btnVlessBypassRu)
+        btnVlessExcludeRu = findViewById(R.id.btnVlessExcludeRu)
+        btnVlessStartScan = findViewById(R.id.btnVlessStartScan)
+        btnVlessDownloadLog = findViewById(R.id.btnVlessDownloadLog)
+        pbVlessScan = findViewById(R.id.pbVlessScan)
+        tvVlessScanStatus = findViewById(R.id.tvVlessScanStatus)
+        btnVlessSortRating = findViewById(R.id.btnVlessSortRating)
+        btnVlessSortPing = findViewById(R.id.btnVlessSortPing)
+        btnVlessSortCoverage = findViewById(R.id.btnVlessSortCoverage)
+        spinnerVlessNodes = findViewById(R.id.spinnerVlessNodes)
+        tvVlessSelectedSummary = findViewById(R.id.tvVlessSelectedSummary)
+        tvVlessNodeDetail = findViewById(R.id.tvVlessNodeDetail)
+        tvVlessSourcesSummary = findViewById(R.id.tvVlessSourcesSummary)
+        btnVlessManageSources = findViewById(R.id.btnVlessManageSources)
+        btnVlessAddCustomUrl = findViewById(R.id.btnVlessAddCustomUrl)
         tvTgBotsSummary = findViewById(R.id.tvTgBotsSummary)
         btnTgDiscoverBots = findViewById(R.id.btnTgDiscoverBots)
         btnTgManageBots = findViewById(R.id.btnTgManageBots)
@@ -879,7 +959,10 @@ class MainActivity : AppCompatActivity() {
     private fun setupTvRemoteFocusAnimations() {
         val focusables: List<View> = buildList {
             addAll(listOf(
-                tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, btnSettingsHeader, btnSettingsBack,
+                tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnVless, btnSettingsHeader, btnSettingsBack,
+                btnVlessToggleMode, btnVlessCheckNow, btnVlessNextReserve, btnVlessPreferReality, btnVlessAutoFailover,
+                btnVlessBypassRu, btnVlessExcludeRu, btnVlessStartScan, btnVlessDownloadLog,
+                btnVlessSortRating, btnVlessSortPing, btnVlessSortCoverage, btnVlessManageSources, btnVlessAddCustomUrl,
                 btnManageProfiles, tvWifiStatusLine, btnAutoSetupCancel,
                 btnPower, btnToggleDns, btnToggleDpi, tvWhitelistBadge,
                 btnModeAll, btnModeList, rowExcludeGemini, rowAiDomainsQuick,
@@ -984,6 +1067,15 @@ class MainActivity : AppCompatActivity() {
         attachTvSpinnerRemoteSupport(spinnerDpiStrategies, "DPI-стратегия ByeDPI")
         attachTvSpinnerRemoteSupport(spinnerTgMtproto, "MTProto-прокси для Telegram")
         attachTvSpinnerRemoteSupport(spinnerRemoteServers, "Удалённый VPN-сервер")
+        attachTvSpinnerRemoteSupport(spinnerVlessNodes, "VLESS-узел (полный резерв БС)")
+        spinnerVlessNodes.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressVlessSpinner || vlessScanRunning) return
+                val chosen = vlessPool.getOrNull(position) ?: return
+                applySelectedVlessNode(chosen, notifyUser = true)
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
     }
 
     private fun renderProfileSpinner() {
@@ -1042,6 +1134,7 @@ class MainActivity : AppCompatActivity() {
         renderDnsScanTab(StrategyScope.WEB, selectActive = true)
         renderDpiScanTab(selectActive = true)
         renderTelegramTab()
+        renderVlessTab(selectActive = true)
         clearLiveTileProbes()
         updateServiceStatusTiles()
         SmartDnsVpnService.reloadConfig(this)
@@ -1123,11 +1216,11 @@ class MainActivity : AppCompatActivity() {
             onPagerPageChanged(idx)
         }
         btnSettingsHeader.setOnClickListener {
-            if (activeTabIndex == 5) {
+            if (activeTabIndex == 6) {
                 selectTab(lastNonSettingsTab, animated = true)
             } else {
-                lastNonSettingsTab = activeTabIndex.coerceIn(0, 4)
-                selectTab(5, animated = true)
+                lastNonSettingsTab = activeTabIndex.coerceIn(0, 5)
+                selectTab(6, animated = true)
             }
         }
         btnSettingsBack.setOnClickListener {
@@ -1156,6 +1249,7 @@ class MainActivity : AppCompatActivity() {
             webCancelFlag.set(true)
             dpiCancelFlag.set(true)
             tgCancelFlag.set(true)
+        vlessCancelFlag.set(true)
             tvAutoSetupSub.text = "Останавливаю автонастройку…"
         }
 
@@ -1164,6 +1258,7 @@ class MainActivity : AppCompatActivity() {
         tabBtnWeb.setOnClickListener { selectTab(2, animated = true) }
         tabBtnDpi.setOnClickListener { selectTab(3, animated = true) }
         tabBtnTelegram.setOnClickListener { selectTab(4, animated = true) }
+        tabBtnVless.setOnClickListener { selectTab(5, animated = true) }
 
         for ((key, tile) in serviceTiles) {
             tile.box.setOnClickListener {
@@ -1424,13 +1519,82 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Логирование и журнал отключены (штатный режим)", Toast.LENGTH_SHORT).show()
             }
         }
+        // VLESS (Обход БС) tab clicks
+        btnVlessToggleMode.setOnClickListener { toggleVlessMode() }
+        btnVlessCheckNow.setOnClickListener {
+            if (!VpnStateBus.isRunning() || !settings.vlessEnabled) {
+                Toast.makeText(this, "Сначала включите режим БС/VLESS и VPN", Toast.LENGTH_SHORT).show()
+            } else {
+                tvVlessLiveStatus.text = "⟳ Проверка реальной связи через VLESS…"
+                SmartDnsVpnService.triggerVlessCheckNow(this)
+            }
+        }
+        btnVlessNextReserve.setOnClickListener {
+            if (!VpnStateBus.isRunning() || !settings.vlessEnabled) {
+                Toast.makeText(this, "Сначала включите режим БС/VLESS и VPN", Toast.LENGTH_SHORT).show()
+            } else if (vlessPool.size < 2) {
+                Toast.makeText(this, "В резерве меньше 2 узлов — обновите список БС", Toast.LENGTH_SHORT).show()
+            } else {
+                tvVlessLiveStatus.text = "⏭ Переключение на следующий резервный узел…"
+                SmartDnsVpnService.switchVlessNextReserve(this)
+            }
+        }
+        btnVlessPreferReality.setOnClickListener {
+            val next = !settings.vlessPreferMobileReality
+            updateSettings(settings.copy(vlessPreferMobileReality = next), reloadVpn = false)
+            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, next)
+            AppSettings.saveVlessPool(this, vlessPool)
+            SmartDnsVpnService.notifyVlessPoolUpdated(this)
+            renderVlessTab(selectActive = true)
+        }
+        btnVlessAutoFailover.setOnClickListener {
+            val next = !settings.vlessAutoFailover
+            updateSettings(settings.copy(vlessAutoFailover = next), reloadVpn = VpnStateBus.isRunning() && settings.vlessEnabled)
+            renderVlessTab(selectActive = true)
+        }
+        btnVlessBypassRu.setOnClickListener {
+            val next = !settings.vlessBypassRuDirect
+            updateSettings(settings.copy(vlessBypassRuDirect = next), reloadVpn = VpnStateBus.isRunning() && settings.vlessEnabled)
+            renderVlessTab(selectActive = true)
+        }
+        btnVlessExcludeRu.setOnClickListener {
+            val next = !settings.vlessExcludeRuNodes
+            updateSettings(settings.copy(vlessExcludeRuNodes = next), reloadVpn = false)
+            renderVlessTab(selectActive = true)
+        }
+        btnVlessStartScan.setOnClickListener { toggleVlessScan() }
+        btnVlessDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnVlessDownloadLog, origLabel = "⬇ Лог") }
+        btnVlessSortRating.setOnClickListener {
+            vlessSortMode = VlessSortMode.BY_RATING
+            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality)
+            AppSettings.saveVlessPool(this, vlessPool)
+            SmartDnsVpnService.notifyVlessPoolUpdated(this)
+            renderVlessTab(selectActive = true)
+        }
+        btnVlessSortPing.setOnClickListener {
+            vlessSortMode = VlessSortMode.BY_PING
+            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality)
+            AppSettings.saveVlessPool(this, vlessPool)
+            SmartDnsVpnService.notifyVlessPoolUpdated(this)
+            renderVlessTab(selectActive = true)
+        }
+        btnVlessSortCoverage.setOnClickListener {
+            vlessSortMode = VlessSortMode.BY_COVERAGE
+            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality)
+            AppSettings.saveVlessPool(this, vlessPool)
+            SmartDnsVpnService.notifyVlessPoolUpdated(this)
+            renderVlessTab(selectActive = true)
+        }
+        btnVlessManageSources.setOnClickListener { showVlessSourcesManagerDialog() }
+        btnVlessAddCustomUrl.setOnClickListener { showAddCustomVlessUrlDialog() }
+
         btnDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false, triggerBtn = btnDownloadJournal, origLabel = "⬇ Журнал DNS") }
         btnDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDownloadLog, origLabel = "⬇ Полный лог") }
     }
 
     private fun selectTab(idx: Int, animated: Boolean = true) {
-        val target = idx.coerceIn(0, 5)
-        if (target in 0..4) {
+        val target = idx.coerceIn(0, 6)
+        if (target in 0..5) {
             lastNonSettingsTab = target
         }
         activeTabIndex = target
@@ -1439,8 +1603,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onPagerPageChanged(idx: Int) {
-        val target = idx.coerceIn(0, 5)
-        if (target in 0..4) {
+        val target = idx.coerceIn(0, 6)
+        if (target in 0..5) {
             lastNonSettingsTab = target
         }
         activeTabIndex = target
@@ -1448,11 +1612,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateTabIndicators(target: Int) {
-        val tabs = listOf(tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram)
+        val tabs = listOf(tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnVless)
         for (i in tabs.indices) {
             tabs[i].setBackgroundResource(if (i == target) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         }
-        btnSettingsHeader.setBackgroundResource(if (target == 5) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnSettingsHeader.setBackgroundResource(if (target == 6) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
     }
 
     private fun showNotice(text: String, hexColor: String) {
@@ -4679,6 +4843,365 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             Toast.makeText(this, "Не удалось открыть Telegram. Скопируйте вручную: $uriStr", Toast.LENGTH_LONG).show()
         }
+    }
+
+
+    // ==================== ВКЛАДКА «БС / VLESS» (ОБХОД МОБИЛЬНЫХ ПРОВАЙДЕРОВ) ====================
+
+    private fun toggleVlessMode() {
+        val next = !settings.vlessEnabled
+        if (next && vlessPool.isEmpty()) {
+            AlertDialog.Builder(this, R.style.TvDarkDialog)
+                .setTitle("Резерв VLESS пока пуст")
+                .setMessage("Сначала нужно загрузить списки и подобрать рабочие узлы для текущего мобильного оператора.\n\nЗапустить подбор прямо сейчас?")
+                .setPositiveButton("▶ Обновить и подобрать БС") { _, _ ->
+                    toggleVlessScan()
+                }
+                .setNegativeButton("Отмена", null)
+                .showTv()
+            return
+        }
+        if (next && !VlessXrayEngine.isXrayAvailable(this)) {
+            Toast.makeText(
+                this,
+                "Ядро libxray.so не найдено в APK — соберите релиз через обновлённый GitHub Actions",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val activeId = if (next && settings.vlessActiveNodeId.isBlank()) {
+            vlessPool.firstOrNull()?.id.orEmpty()
+        } else {
+            settings.vlessActiveNodeId
+        }
+        updateSettings(
+            settings.copy(vlessEnabled = next, vlessActiveNodeId = activeId),
+            reloadVpn = VpnStateBus.isRunning()
+        )
+        renderVlessTab(selectActive = true)
+        if (next && !VpnStateBus.isRunning()) {
+            requestStartVpn()
+        } else if (next) {
+            Toast.makeText(this, "✓ Режим «Обход БС (VLESS)» включён — туннель переключается…", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Режим БС/VLESS выключен (возврат к SmartDNS + ByeDPI)", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun applySelectedVlessNode(node: VlessNode, notifyUser: Boolean) {
+        updateSettings(settings.copy(vlessActiveNodeId = node.id), reloadVpn = false)
+        if (VpnStateBus.isRunning() && settings.vlessEnabled) {
+            SmartDnsVpnService.switchVlessNode(this, node.id)
+        }
+        val idx = vlessPool.indexOfFirst { it.id == node.id }.coerceAtLeast(0)
+        renderVlessNodeDetail(node, rankNumber = idx + 1)
+        if (notifyUser) {
+            Toast.makeText(this, "Выбран #${idx + 1}: ${node.name} (${node.tier.badge})", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun toggleVlessScan() {
+        if (vlessScanRunning) {
+            vlessCancelFlag.set(true)
+            tvVlessScanStatus.text = "Останавливаю подбор БС/VLESS…"
+            return
+        }
+        vlessScanRunning = true
+        vlessCancelFlag.set(false)
+        btnVlessStartScan.text = "■ Остановить"
+        pbVlessScan.progress = 2
+        tvVlessScanStatus.text = "Загрузка подписок обхода БС и проверка узлов…"
+        updateScanWakeLockState()
+
+        val curSources = vlessSources
+        val preferReality = settings.vlessPreferMobileReality
+        val excludeRu = settings.vlessExcludeRuNodes
+        val sortMode = vlessSortMode
+
+        uiScope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                VlessSubscriptionTester.runFullScan(
+                    context = this@MainActivity,
+                    sources = curSources,
+                    preferMobileReality = preferReality,
+                    excludeRuNodes = excludeRu,
+                    sortMode = sortMode,
+                    cancelFlag = vlessCancelFlag,
+                    onProgress = { done, total, msg ->
+                        runOnUiThread {
+                            pbVlessScan.progress = (done * 100 / maxOf(1, total)).coerceIn(0, 100)
+                            tvVlessScanStatus.text = msg
+                        }
+                    }
+                )
+            }
+            vlessScanRunning = false
+            btnVlessStartScan.text = "▶ Обновить и подобрать БС"
+            updateScanWakeLockState()
+
+            if (summary.workingNodes.isEmpty()) {
+                pbVlessScan.progress = 0
+                val hint = if (summary.succeededSources == 0) {
+                    "Не удалось загрузить ни один источник (проверьте интернет или добавьте зеркало)"
+                } else {
+                    "Скачано ${summary.deduplicated} узлов (TCP: ${summary.tcpReachable}), но живых не найдено"
+                }
+                tvVlessScanStatus.text = "✖ $hint"
+                Toast.makeText(this@MainActivity, hint, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+
+            vlessPool = summary.workingNodes
+            AppSettings.saveVlessPool(this@MainActivity, vlessPool)
+            val best = vlessPool.first()
+            updateSettings(settings.copy(vlessActiveNodeId = best.id), reloadVpn = false)
+            if (VpnStateBus.isRunning() && settings.vlessEnabled) {
+                SmartDnsVpnService.notifyVlessPoolUpdated(this@MainActivity)
+                SmartDnsVpnService.switchVlessNode(this@MainActivity, best.id)
+            }
+            pbVlessScan.progress = 100
+            val sec = maxOf(1L, summary.elapsedMs / 1000L)
+            val modeTag = if (summary.usedXrayRealTest) "Xray реальный тест" else "TCP-пинг"
+            val realityCnt = vlessPool.count { it.tier.rank <= 2 }
+            val xhttpCnt = vlessPool.count { it.tier.rank == 3 }
+            tvVlessScanStatus.text =
+                "✓ Готово за ${sec}с ($modeTag): в резерве ${vlessPool.size} живых узлов " +
+                    "(Reality: $realityCnt · XHTTP: $xhttpCnt · ист.: ${summary.succeededSources}/${summary.totalSources})"
+            renderVlessTab(selectActive = true)
+            Toast.makeText(
+                this@MainActivity,
+                "✓ В резерве ${vlessPool.size} узлов! Лучший: ${best.name} (${best.effectivePingMs()}мс)",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun renderVlessRuntime(snap: VlessRuntimeSnapshot) {
+        if (!::tvVlessLiveStatus.isInitialized) return
+        val hasBin = VlessXrayEngine.isXrayAvailable(this)
+        tvVlessLiveStatus.text = when {
+            !hasBin -> "⚠ Ядро libxray.so не встроено (нужна сборка APK через GitHub Actions)"
+            snap.running -> {
+                val activeName = snap.activeNode?.name?.take(22) ?: "VLESS"
+                val pingTxt = if (snap.lastPingMs in 1..8999) "${snap.lastPingMs} мс" else "—"
+                val foTxt = if (snap.failovers > 0) " · перекл.: ${snap.failovers}" else ""
+                "✓ Активен #${snap.activeIndex + 1}/${snap.reserveCount}: $activeName · $pingTxt$foTxt"
+            }
+            settings.vlessEnabled -> "Режим БС/VLESS выбран (резерв: ${vlessPool.size}) — включите VPN на Главной"
+            else -> "Выключен · В резерве сохранено узлов: ${vlessPool.size}"
+        }
+        tvVlessLiveStatus.setTextColor(
+            Color.parseColor(
+                when {
+                    !hasBin -> "#FBBF24"
+                    snap.running -> "#34D399"
+                    settings.vlessEnabled -> "#38BDF8"
+                    else -> "#93A7C6"
+                }
+            )
+        )
+    }
+
+    private fun renderVlessTab(selectActive: Boolean) {
+        if (!::btnVlessToggleMode.isInitialized) return
+
+        btnVlessToggleMode.setBackgroundResource(if (settings.vlessEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnVlessToggleMode.text = if (settings.vlessEnabled) {
+            "● Обход БС (VLESS): ВКЛЮЧЁН (весь трафик через Xray)"
+        } else {
+            "○ Обход БС (VLESS): ВЫКЛ — нажмите чтобы включить"
+        }
+
+        btnVlessPreferReality.setBackgroundResource(if (settings.vlessPreferMobileReality) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnVlessPreferReality.text = if (settings.vlessPreferMobileReality) "★ Reality+Vision: ВКЛ" else "★ Reality+Vision: ВЫКЛ"
+
+        btnVlessAutoFailover.setBackgroundResource(if (settings.vlessAutoFailover) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnVlessAutoFailover.text = if (settings.vlessAutoFailover) "⟳ Авторезерв: ВКЛ" else "⟳ Авторезерв: ВЫКЛ"
+
+        btnVlessBypassRu.setBackgroundResource(if (settings.vlessBypassRuDirect) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnVlessBypassRu.text = if (settings.vlessBypassRuDirect) "🇷🇺 .ru напрямую: ВКЛ" else "🇷🇺 .ru напрямую: ВЫКЛ"
+
+        btnVlessExcludeRu.setBackgroundResource(if (settings.vlessExcludeRuNodes) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnVlessExcludeRu.text = if (settings.vlessExcludeRuNodes) "Без РФ-узлов: ВКЛ" else "Без РФ-узлов: ВЫКЛ"
+
+        btnVlessSortRating.setBackgroundResource(if (vlessSortMode == VlessSortMode.BY_RATING) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnVlessSortPing.setBackgroundResource(if (vlessSortMode == VlessSortMode.BY_PING) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnVlessSortCoverage.setBackgroundResource(if (vlessSortMode == VlessSortMode.BY_COVERAGE) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+
+        val enSrc = vlessSources.count { it.enabled }
+        val custSrc = vlessSources.count { it.isCustom }
+        tvVlessSourcesSummary.text =
+            "Источников включено: $enSrc / ${vlessSources.size}" +
+                (if (custSrc > 0) " (своих: $custSrc)" else "") +
+                " · zieng2 (hub.mos/gitverse/GH), wlunlocker, Subzio, igareck, ByeWhiteLists"
+
+        renderVlessRuntime(VlessStateBus.snapshot)
+
+        if (vlessPool.isEmpty()) {
+            val emptyAd = ArrayAdapter(this, R.layout.item_spinner_dark, listOf("— Резерв пуст: нажмите «Обновить и подобрать БС» —")).apply {
+                setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
+            }
+            suppressVlessSpinner = true
+            spinnerVlessNodes.adapter = emptyAd
+            spinnerVlessNodes.post { suppressVlessSpinner = false }
+            tvVlessSelectedSummary.text = "Резерв пока пуст (0 узлов)."
+            tvVlessNodeDetail.text = "Нажмите «Обновить и подобрать БС» — программа загрузит все списки, пропингует и проверит реальный доступ к Web/YouTube/Gemini/Telegram."
+            return
+        }
+
+        val labels = vlessPool.mapIndexed { idx, n -> n.shortSpinnerLabel(rankNumber = idx + 1) }
+        val adapter = ArrayAdapter(this, R.layout.item_spinner_dark, labels).apply {
+            setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
+        }
+        val selIdx = if (selectActive && settings.vlessActiveNodeId.isNotBlank()) {
+            vlessPool.indexOfFirst { it.id == settings.vlessActiveNodeId }.takeIf { it >= 0 } ?: 0
+        } else 0
+
+        suppressVlessSpinner = true
+        spinnerVlessNodes.adapter = adapter
+        spinnerVlessNodes.setSelection(selIdx, false)
+        spinnerVlessNodes.post { suppressVlessSpinner = false }
+
+        renderVlessNodeDetail(vlessPool[selIdx], rankNumber = selIdx + 1)
+    }
+
+    private fun renderVlessNodeDetail(node: VlessNode, rankNumber: Int) {
+        val realityCnt = vlessPool.count { it.tier.rank <= 2 }
+        val xhttpCnt = vlessPool.count { it.tier.rank == 3 }
+        val nakedCnt = vlessPool.count { it.tier.isNakedTls443 }
+        tvVlessSelectedSummary.text =
+            "Выбран #$rankNumber из ${vlessPool.size} резервных · ${node.tier.badge} · ${node.effectivePingMs()} мс " +
+                "(Reality: $realityCnt · XHTTP: $xhttpCnt" + (if (nakedCnt > 0) " · TLS443: $nakedCnt" else "") + ")"
+
+        val sb = StringBuilder()
+        sb.appendLine(node.detailBlock())
+        sb.appendLine()
+        sb.appendLine("─── ТОП РЕЗЕРВА (ВСЕГО ${vlessPool.size} ПИНГУЮЩИХ) ───")
+        for (i in 0 until minOf(25, vlessPool.size)) {
+            val n = vlessPool[i]
+            val mark = if (n.id == node.id) "▶" else " "
+            val p = n.effectivePingMs().let { if (it in 1..8999) "${it}мс" else "—" }
+            val cov = if (n.totalTargets > 0) "${n.passedTargets}/${n.totalTargets}" else "TCP"
+            sb.appendLine("$mark#${i + 1} [$p|$cov] ${n.tier.badge} · ${n.name.take(22)} (${n.sni.ifBlank { n.host }.take(18)})")
+        }
+        if (vlessPool.size > 25) {
+            sb.appendLine("… и ещё ${vlessPool.size - 25} резервных узлов в списке выбора выше.")
+        }
+        tvVlessNodeDetail.text = sb.toString().trim()
+    }
+
+    private fun showVlessSourcesManagerDialog() {
+        val list = vlessSources.toMutableList()
+        val labels = list.map { s ->
+            val tag = if (s.isCustom) "[Свой] " else ""
+            "$tag${s.name}\n${s.url.take(64)}"
+        }.toTypedArray()
+        val checked = list.map { it.enabled }.toBooleanArray()
+
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Подписки БС/VLESS (${list.size})")
+            .setTvMultiChoiceItems(labels, checked) { which, isChecked ->
+                if (which in list.indices) {
+                    list[which] = list[which].copy(enabled = isChecked)
+                }
+            }
+            .setPositiveButton("Сохранить") { _, _ ->
+                vlessSources = list
+                AppSettings.saveVlessSources(this, vlessSources)
+                renderVlessTab(selectActive = true)
+                Toast.makeText(this, "✓ Сохранено (${vlessSources.count { it.enabled }} активных)", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Сбросить стандартные") { _, _ ->
+                AppSettings.resetVlessSources(this)
+                vlessSources = AppSettings.loadVlessSources(this)
+                renderVlessTab(selectActive = true)
+                Toast.makeText(this, "Список подписок сброшен на стандартный (${vlessSources.size})", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Отмена", null)
+            .showTv()
+    }
+
+    private fun showAddCustomVlessUrlDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 20, 40, 10)
+        }
+        val etName = EditText(this).apply {
+            hint = "Название (например: Мой список БС)"
+            setSingleLine(true)
+        }
+        val etUrl = EditText(this).apply {
+            hint = "https://... (ссылка на подписку) ИЛИ vless://..."
+            setSingleLine(false)
+            maxLines = 4
+        }
+        box.addView(etName)
+        box.addView(etUrl)
+
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Добавить свою ссылку или ключ VLESS")
+            .setMessage("Можно вставить URL подписки (GitHub, hub.mos.ru, gitverse.ru, Base64/plain) либо напрямую один/несколько ключей vless://, trojan://, ss://, vmess://")
+            .setView(box)
+            .setPositiveButton("Добавить") { _, _ ->
+                val raw = etUrl.text.toString().trim()
+                if (raw.isEmpty()) {
+                    Toast.makeText(this, "Поле ссылки/ключа пустое", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val isDirectKey = raw.startsWith("vless://", ignoreCase = true) ||
+                    raw.startsWith("trojan://", ignoreCase = true) ||
+                    raw.startsWith("ss://", ignoreCase = true) ||
+                    raw.startsWith("vmess://", ignoreCase = true)
+
+                if (isDirectKey) {
+                    val parsed = VlessCatalog.parseSubscriptionText(raw, etName.text.toString().trim().ifEmpty { "Свой ключ" })
+                    if (parsed.isEmpty()) {
+                        Toast.makeText(this, "Не удалось распознать VLESS/Trojan/SS ключ", Toast.LENGTH_LONG).show()
+                        return@setPositiveButton
+                    }
+                    val marked = parsed.map { it.copy(ok = true, targetDetails = "Добавлен вручную") }
+                    val merged = LinkedHashMap<String, VlessNode>()
+                    for (n in marked) merged[n.id] = n
+                    for (n in vlessPool) merged.putIfAbsent(n.id, n)
+                    vlessPool = VlessCatalog.sortPool(merged.values.toList(), vlessSortMode, settings.vlessPreferMobileReality)
+                    AppSettings.saveVlessPool(this, vlessPool)
+                    val first = marked.first()
+                    updateSettings(settings.copy(vlessActiveNodeId = first.id), reloadVpn = false)
+                    SmartDnsVpnService.notifyVlessPoolUpdated(this)
+                    renderVlessTab(selectActive = true)
+                    Toast.makeText(this, "✓ Добавлено ключей: ${marked.size} (${first.tier.badge})", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+
+                if (!raw.startsWith("http://", ignoreCase = true) && !raw.startsWith("https://", ignoreCase = true)) {
+                    Toast.makeText(this, "Укажите http(s):// ссылку или ключ vless://", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+
+                val normUrl = VlessCatalog.normalizeSubscriptionUrl(raw)
+                val name = etName.text.toString().trim().ifEmpty { "Свой список БС" }
+                val src = VlessSubSource(
+                    id = "custom_vless_${System.currentTimeMillis()}",
+                    name = name,
+                    url = normUrl,
+                    category = "Свой источник",
+                    enabled = true,
+                    isCustom = true
+                )
+                vlessSources = listOf(src) + vlessSources
+                AppSettings.saveVlessSources(this, vlessSources)
+                renderVlessTab(selectActive = true)
+                Toast.makeText(this, "✓ Добавлена подписка: $name", Toast.LENGTH_SHORT).show()
+
+                AlertDialog.Builder(this, R.style.TvDarkDialog)
+                    .setTitle("Подписка добавлена")
+                    .setMessage("Источник «$name» сохранён и включён.\nЗапустить обновление и подбор узлов сейчас?")
+                    .setPositiveButton("▶ Обновить и подобрать") { _, _ -> toggleVlessScan() }
+                    .setNegativeButton("Позже", null)
+                    .showTv()
+            }
+            .setNegativeButton("Отмена", null)
+            .showTv()
     }
 
     // ==================== СТИЛИЗАЦИЯ СПИСКОВ И ДИАЛОГОВ ДЛЯ ANDROID TV (ЯРКИЙ КУРСОР ПУЛЬТА) ====================

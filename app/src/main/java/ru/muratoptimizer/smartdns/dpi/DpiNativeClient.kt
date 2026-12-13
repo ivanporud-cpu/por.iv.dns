@@ -99,6 +99,7 @@ class DpiNativeClient(
         blockQuic: Boolean = false,
         tgRelayPort: Int = 0,
         tunFd: ParcelFileDescriptor? = null,
+        skipByeDpi: Boolean = false,
         timeoutMs: Long = 10_000L
     ): Pair<Boolean, String> {
         killOrphanProcess(appCtx, processSuffix)
@@ -130,6 +131,7 @@ class DpiNativeClient(
             putInt(DpiProtocol.KEY_DNS_REDIRECT_PORT, dnsRedirectPort)
             putBoolean(DpiProtocol.KEY_BLOCK_QUIC, blockQuic)
             putInt(DpiProtocol.KEY_TG_RELAY_PORT, tgRelayPort)
+            putBoolean(DpiProtocol.KEY_SKIP_BYEDPI, skipByeDpi)
             if (tunFd != null) {
                 putParcelable(DpiProtocol.KEY_TUN_FD, tunFd)
             }

@@ -26,6 +26,9 @@ import ru.muratoptimizer.smartdns.dpi.DpiProtocol
 import ru.muratoptimizer.smartdns.telegram.TelegramLocalSocksRelay
 import ru.muratoptimizer.smartdns.telegram.TelegramProxyCatalog
 import ru.muratoptimizer.smartdns.telegram.TelegramProxyMode
+import ru.muratoptimizer.smartdns.vless.VlessCatalog
+import ru.muratoptimizer.smartdns.vless.VlessStateBus
+import ru.muratoptimizer.smartdns.vless.VlessXrayEngine
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -44,6 +47,7 @@ class SmartDnsVpnService : VpnService() {
     private var telegramRelay: TelegramLocalSocksRelay? = null
     private var dpiClient: DpiNativeClient? = null
     private var remoteServerBridge: RemoteServerTunnelBridge? = null
+    private var vlessEngine: VlessXrayEngine? = null
     @Volatile private var activeExtensionSession: ExtensionSession? = null
     private var heartbeatRunnable: Runnable? = null
     private val running = AtomicBoolean(false)
@@ -114,6 +118,29 @@ class SmartDnsVpnService : VpnService() {
             }
             ACTION_TG_CHECK_NOW -> {
                 telegramRelay?.triggerImmediateCheck(bypassCooldown = true)
+                return START_STICKY
+            }
+            ACTION_VLESS_POOL_UPDATED -> {
+                val fresh = AppSettings.loadVlessPool(this)
+                vlessEngine?.updatePool(fresh)
+                updateNotification()
+                return START_STICKY
+            }
+            ACTION_VLESS_SWITCH_NODE -> {
+                val nodeId = intent.getStringExtra(EXTRA_VLESS_NODE_ID).orEmpty()
+                val node = AppSettings.loadVlessPool(this).firstOrNull { it.id == nodeId }
+                if (node != null) {
+                    vlessEngine?.switchToNodeAsync(node)
+                    updateNotification()
+                }
+                return START_STICKY
+            }
+            ACTION_VLESS_NEXT_RESERVE -> {
+                vlessEngine?.switchToNextReserveAsync("переключение по кнопке")
+                return START_STICKY
+            }
+            ACTION_VLESS_CHECK_NOW -> {
+                vlessEngine?.checkNowAsync()
                 return START_STICKY
             }
             else -> {
@@ -247,7 +274,7 @@ class SmartDnsVpnService : VpnService() {
         startForegroundSafe()
         registerWakeAndNetworkWatchers()
 
-        if (cfg.dpiEnabled) {
+        if (cfg.vlessEnabled || cfg.dpiEnabled) {
             startSimultaneousDpiAndDns(cfg, gen)
         } else {
             startDnsOnlyVpn(cfg, gen)
@@ -434,9 +461,33 @@ class SmartDnsVpnService : VpnService() {
         var targetProxyHost = DpiProtocol.VPN_PROXY_HOST
         var targetProxyPort = DpiProtocol.VPN_PROXY_PORT
         var useRemoteBridge = false
+        var useVlessXray = false
+
+        if (cfg.vlessEnabled) {
+            val vPool = AppSettings.loadVlessPool(this)
+            val engine = VlessXrayEngine(this)
+            val (vOk, vErr) = engine.start(
+                pool = vPool,
+                preferredNodeId = cfg.vlessActiveNodeId,
+                autoFailover = cfg.vlessAutoFailover,
+                bypassRu = cfg.vlessBypassRuDirect
+            )
+            if (vOk) {
+                vlessEngine = engine
+                targetProxyHost = "127.0.0.1"
+                targetProxyPort = VlessCatalog.LOCAL_VLESS_SOCKS_PORT
+                useVlessXray = true
+                AppSettings.logI("VLESS", "VPN-туннель переведён на Xray VLESS (127.0.0.1:${VlessCatalog.LOCAL_VLESS_SOCKS_PORT}, резерв ${vPool.size})")
+            } else {
+                AppSettings.logE("VLESS", "Ошибка запуска Xray VLESS: $vErr")
+                VpnStateBus.setRunning(false, error = vErr)
+                stopVpn(stopServiceSelf = true)
+                return
+            }
+        }
 
         val effectiveMaxMin = cfg.sessionMaxMinutes.coerceIn(1, 1440)
-        if (chosenRemoteServer != null && chosenRemoteServer.host.isNotBlank() && chosenRemoteServer.port in 1..65535) {
+        if (!useVlessXray && chosenRemoteServer != null && chosenRemoteServer.host.isNotBlank() && chosenRemoteServer.port in 1..65535) {
             var negotiatedServer = chosenRemoteServer
             val sessRes = ExtensionProtocolClient.connectSession(
                 endpointsCsv = cfg.remoteApiEndpoints,
@@ -526,8 +577,9 @@ class SmartDnsVpnService : VpnService() {
                 port = targetProxyPort,
                 dnsRedirectPort = DpiProtocol.LOCAL_SMARTDNS_PORT,
                 blockQuic = cfg.blockIpv6OnSmartDns,
-                tgRelayPort = activeTgRelayPort,
+                tgRelayPort = if (useVlessXray) 0 else activeTgRelayPort,
                 tunFd = dupFd,
+                skipByeDpi = useVlessXray,
                 timeoutMs = 10_000L
             )
             try { dupFd.close() } catch (_: Exception) {}
@@ -663,6 +715,10 @@ class SmartDnsVpnService : VpnService() {
         val srvBridge = remoteServerBridge
         remoteServerBridge = null
         try { srvBridge?.stop() } catch (_: Exception) {}
+
+        val vEng = vlessEngine
+        vlessEngine = null
+        try { vEng?.stop() } catch (_: Exception) {}
         if (prevSess != null && prevSess.sessionSecret.isNotBlank()) {
             val ep = (currentSettings?.remoteApiEndpoints ?: ExtensionProtocolClient.PRIMARY_API_BASE)
             thread(name = "ExtDisconnect", isDaemon = true) {
@@ -749,7 +805,13 @@ class SmartDnsVpnService : VpnService() {
 
         val cfg = currentSettings ?: AppSettings.load(this)
         val wlTag = if (cfg.useAppWhitelist) " · Белый список (${cfg.whitelistedApps.size})" else ""
-        val sub = "${cfg.enabledProviderNames().firstOrNull() ?: "SmartDNS"}$wlTag"
+        val sub = if (cfg.vlessEnabled) {
+            val vs = VlessStateBus.snapshot
+            val nodeLabel = vs.activeNode?.name?.take(22) ?: "VLESS"
+            "$nodeLabel · резерв ${vs.reserveCount}$wlTag"
+        } else {
+            "${cfg.enabledProviderNames().firstOrNull() ?: "SmartDNS"}$wlTag"
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_smartdns)
@@ -807,9 +869,41 @@ class SmartDnsVpnService : VpnService() {
             context.startService(i)
         }
 
+        const val ACTION_VLESS_POOL_UPDATED = "ru.muratoptimizer.smartdns.VLESS_POOL_UPDATED"
+        const val ACTION_VLESS_SWITCH_NODE = "ru.muratoptimizer.smartdns.VLESS_SWITCH_NODE"
+        const val ACTION_VLESS_NEXT_RESERVE = "ru.muratoptimizer.smartdns.VLESS_NEXT_RESERVE"
+        const val ACTION_VLESS_CHECK_NOW = "ru.muratoptimizer.smartdns.VLESS_CHECK_NOW"
+        const val EXTRA_VLESS_NODE_ID = "extra_vless_node_id"
+
         fun triggerTelegramCheckNow(context: Context) {
             if (!VpnStateBus.isRunning()) return
             val i = Intent(context, SmartDnsVpnService::class.java).setAction(ACTION_TG_CHECK_NOW)
+            context.startService(i)
+        }
+
+        fun notifyVlessPoolUpdated(context: Context) {
+            if (!VpnStateBus.isRunning()) return
+            val i = Intent(context, SmartDnsVpnService::class.java).setAction(ACTION_VLESS_POOL_UPDATED)
+            context.startService(i)
+        }
+
+        fun switchVlessNode(context: Context, nodeId: String) {
+            if (!VpnStateBus.isRunning()) return
+            val i = Intent(context, SmartDnsVpnService::class.java)
+                .setAction(ACTION_VLESS_SWITCH_NODE)
+                .putExtra(EXTRA_VLESS_NODE_ID, nodeId)
+            context.startService(i)
+        }
+
+        fun switchVlessNextReserve(context: Context) {
+            if (!VpnStateBus.isRunning()) return
+            val i = Intent(context, SmartDnsVpnService::class.java).setAction(ACTION_VLESS_NEXT_RESERVE)
+            context.startService(i)
+        }
+
+        fun triggerVlessCheckNow(context: Context) {
+            if (!VpnStateBus.isRunning()) return
+            val i = Intent(context, SmartDnsVpnService::class.java).setAction(ACTION_VLESS_CHECK_NOW)
             context.startService(i)
         }
     }

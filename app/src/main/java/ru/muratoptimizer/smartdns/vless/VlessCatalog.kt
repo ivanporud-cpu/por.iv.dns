@@ -1,0 +1,798 @@
+package ru.muratoptimizer.smartdns.vless
+
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLDecoder
+
+object VlessCatalog {
+
+    const val LOCAL_VLESS_SOCKS_PORT = 1095
+    const val BATCH_TEST_BASE_PORT = 11100
+
+    val DEFAULT_SUB_SOURCES: List<VlessSubSource> = listOf(
+        VlessSubSource(
+            id = "zieng2_hub_mos",
+            name = "zieng2/wl — Mirror hub.mos.ru (работает в БС РФ)",
+            url = "https://hub.mos.ru/zieng2/wl/raw/main/list_universal.txt",
+            category = "Белые списки (РФ зеркало)",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "zieng2_gitverse",
+            name = "zieng2/wl — Mirror gitverse.ru (работает в БС РФ)",
+            url = "https://gitverse.ru/api/repos/zieng2/wl/raw/branch/master/list_universal.txt",
+            category = "Белые списки (РФ зеркало)",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "zieng2_github",
+            name = "zieng2/wl — vless_universal (GitHub)",
+            url = "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
+            category = "Белые списки",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "zieng2_lite",
+            name = "zieng2/wl — vless_lite (лёгкий БС)",
+            url = "https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt",
+            category = "Белые списки",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "wlunlocker_wl_all",
+            name = "wlunlocker — Whitelist ALL (CIDR+SNI)",
+            url = "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_all.txt",
+            category = "Белые списки",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "wlunlocker_bl_mobile",
+            name = "wlunlocker — Blacklist VPN #1 (Мобильный/ТСПУ)",
+            url = "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/blacklist_vpn1.txt",
+            category = "Мобильный обход",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "wlunlocker_cidr1",
+            name = "wlunlocker — Whitelist CIDR 1 RU",
+            url = "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr1_ru.txt",
+            category = "Белые списки",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "wlunlocker_cidr2",
+            name = "wlunlocker — Whitelist CIDR 2 RU",
+            url = "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr2_ru.txt",
+            category = "Белые списки",
+            enabled = false
+        ),
+        VlessSubSource(
+            id = "wlunlocker_cidr3_eu",
+            name = "wlunlocker — Whitelist CIDR 3 EU",
+            url = "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr3_eu.txt",
+            category = "Белые списки",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "subzio_wl_collection",
+            name = "Subzio — WHITE_LIST_PROXY_COLLECTION (72ч, без РФ, AI)",
+            url = "https://raw.githubusercontent.com/Subzio/subzio/main/WHITE_LIST_PROXY_COLLECTION.txt",
+            category = "Белые списки / LTE",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "subzio_xhttp",
+            name = "Subzio — XHTTP (оптимизировано для LTE)",
+            url = "https://raw.githubusercontent.com/Subzio/subzio/main/XHTTP.txt",
+            category = "LTE XHTTP",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "igareck_wl_reality_mobile",
+            name = "igareck — VLESS Reality White-Lists Mobile РФ",
+            url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+            category = "Reality БС Mobile",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "igareck_white_sni",
+            name = "igareck — WHITE-SNI-RU-all",
+            url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-SNI-RU-all.txt",
+            category = "Белые списки",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "igareck_black_mobile",
+            name = "igareck — BLACK_VLESS_RUS_mobile",
+            url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
+            category = "Мобильный обход",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "byewhitelists2",
+            name = "ByeWhiteLists2 — Коллекция обхода БС",
+            url = "https://raw.githubusercontent.com/ByeWhiteLists/ByeWhiteLists2/main/ByeWhiteLists2.txt",
+            category = "Белые списки",
+            enabled = true
+        ),
+        VlessSubSource(
+            id = "avencores_goida_1",
+            name = "AvenCores/goida-vpn-configs #1",
+            url = "https://raw.githubusercontent.com/AvenCores/goida-vpn-configs/main/githubmirror/1.txt",
+            category = "Мобильный обход",
+            enabled = false
+        )
+    )
+
+    fun normalizeSubscriptionUrl(raw: String): String {
+        val s = raw.trim()
+        if (s.contains("github.com/") && s.contains("/blob/")) {
+            return s.replace("https://github.com/", "https://raw.githubusercontent.com/")
+                .replace("/blob/", "/")
+        }
+        return s
+    }
+
+    fun parseSubscriptionText(rawText: String, sourceName: String): List<VlessNode> {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return emptyList()
+
+        val decodedText = if (!trimmed.contains("://")) {
+            tryDecodeBase64(trimmed) ?: trimmed
+        } else {
+            trimmed
+        }
+
+        val out = LinkedHashMap<String, VlessNode>()
+        for (rawLine in decodedText.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) continue
+            val node = parseSingleUri(line, sourceName) ?: continue
+            out.putIfAbsent(node.id, node)
+        }
+        return out.values.toList()
+    }
+
+    fun parseSingleUri(rawLine: String, sourceName: String = ""): VlessNode? {
+        val line = rawLine.trim()
+        return when {
+            line.startsWith("vless://", ignoreCase = true) -> parseVlessOrTrojan(line, "vless", sourceName)
+            line.startsWith("trojan://", ignoreCase = true) -> parseVlessOrTrojan(line, "trojan", sourceName)
+            line.startsWith("ss://", ignoreCase = true) -> parseShadowsocks(line, sourceName)
+            line.startsWith("vmess://", ignoreCase = true) -> parseVmess(line, sourceName)
+            else -> null
+        }
+    }
+
+    private fun parseVlessOrTrojan(uri: String, proto: String, sourceName: String): VlessNode? {
+        try {
+            val body = uri.substringAfter("://")
+            val hashIdx = body.indexOf('#')
+            val mainAndQuery = if (hashIdx >= 0) body.substring(0, hashIdx) else body
+            val rawName = if (hashIdx >= 0) body.substring(hashIdx + 1) else ""
+            val name = urlDecodeSafe(rawName).trim()
+
+            val qIdx = mainAndQuery.indexOf('?')
+            val authority = if (qIdx >= 0) mainAndQuery.substring(0, qIdx) else mainAndQuery
+            val queryStr = if (qIdx >= 0) mainAndQuery.substring(qIdx + 1) else ""
+
+            val atIdx = authority.lastIndexOf('@')
+            if (atIdx <= 0) return null
+            val cred = urlDecodeSafe(authority.substring(0, atIdx)).trim()
+            val hostPort = authority.substring(atIdx + 1).substringBefore('/').trim()
+            val (host, port) = splitHostPort(hostPort) ?: return null
+            if (cred.isEmpty() || host.isEmpty() || port !in 1..65535) return null
+
+            val params = parseQueryParams(queryStr)
+            val rawNet = (params["type"] ?: params["net"] ?: "raw").lowercase()
+            val network = when (rawNet) {
+                "tcp", "raw", "" -> "raw"
+                "xhttp", "splithttp" -> "xhttp"
+                "ws", "websocket" -> "ws"
+                "grpc" -> "grpc"
+                "httpupgrade" -> "httpupgrade"
+                else -> rawNet
+            }
+            val rawSec = (params["security"] ?: if (proto == "trojan") "tls" else "none").lowercase()
+            val security = when (rawSec) {
+                "reality" -> "reality"
+                "tls", "xtls" -> "tls"
+                else -> "none"
+            }
+            if (proto == "vless" && security == "none") return null
+
+            val flow = (params["flow"] ?: "").trim()
+            val encryption = (params["encryption"] ?: "none").trim().ifEmpty { "none" }
+            val sni = (params["sni"] ?: params["peer"] ?: "").trim()
+            val fp = (params["fp"] ?: params["fingerprint"] ?: "").trim()
+            val pbk = (params["pbk"] ?: params["publicKey"] ?: "").trim()
+            val sid = (params["sid"] ?: params["shortId"] ?: "").trim()
+            val spx = (params["spx"] ?: params["spiderX"] ?: "").trim()
+            val alpn = (params["alpn"] ?: "").trim()
+            val path = (params["path"] ?: params["serviceName"] ?: "").trim()
+            val hostHeader = (params["host"] ?: "").trim()
+            val mode = (params["mode"] ?: "").trim()
+            val rawExtra = (params["extra"] ?: "").trim()
+            val extraJson = if (rawExtra.startsWith("{") && rawExtra.endsWith("}")) rawExtra else ""
+
+            if (security == "reality" && pbk.isEmpty()) return null
+
+            val tier = classifyTier(proto, network, security, flow, port)
+            val dedupKey = "$proto|$host|$port|$cred|$network|$security|$sni|$path|$pbk|$sid|$flow|$mode|$alpn|$fp"
+
+            return VlessNode(
+                id = dedupKey,
+                rawUri = uri,
+                protocol = proto,
+                name = name.ifEmpty { "$host:$port" },
+                host = host,
+                port = port,
+                credential = cred,
+                encryption = encryption,
+                flow = flow,
+                security = security,
+                network = network,
+                sni = sni.ifEmpty { hostHeader },
+                fingerprint = fp,
+                publicKey = pbk,
+                shortId = sid,
+                spiderX = spx,
+                alpn = alpn,
+                path = path,
+                hostHeader = hostHeader,
+                mode = mode,
+                extraJson = extraJson,
+                sourceName = sourceName,
+                tier = tier,
+                score = tier.scoreBonus
+            )
+        } catch (_: Exception) {
+            return null
+        }
+    }
+
+    private fun parseShadowsocks(uri: String, sourceName: String): VlessNode? {
+        try {
+            val body = uri.substringAfter("://")
+            val hashIdx = body.indexOf('#')
+            val main = (if (hashIdx >= 0) body.substring(0, hashIdx) else body).substringBefore('?')
+            val name = if (hashIdx >= 0) urlDecodeSafe(body.substring(hashIdx + 1)).trim() else ""
+
+            val method: String
+            val password: String
+            val host: String
+            val port: Int
+
+            if (main.contains('@')) {
+                val userInfoRaw = main.substringBefore('@')
+                val hostPort = main.substringAfter('@').substringBefore('/')
+                val hp = splitHostPort(hostPort) ?: return null
+                host = hp.first
+                port = hp.second
+                val decoded = if (userInfoRaw.contains(':')) urlDecodeSafe(userInfoRaw)
+                else (tryDecodeBase64(userInfoRaw) ?: return null)
+                val colon = decoded.indexOf(':')
+                if (colon <= 0) return null
+                method = decoded.substring(0, colon).trim()
+                password = decoded.substring(colon + 1)
+            } else {
+                val decoded = tryDecodeBase64(main) ?: return null
+                val at = decoded.lastIndexOf('@')
+                if (at <= 0) return null
+                val mp = decoded.substring(0, at)
+                val hp = splitHostPort(decoded.substring(at + 1)) ?: return null
+                val colon = mp.indexOf(':')
+                if (colon <= 0) return null
+                method = mp.substring(0, colon).trim()
+                password = mp.substring(colon + 1)
+                host = hp.first
+                port = hp.second
+            }
+
+            if (method.isEmpty() || password.isEmpty() || host.isEmpty() || port !in 1..65535) return null
+            val key = "ss|$host|$port|$method|$password"
+            return VlessNode(
+                id = key,
+                rawUri = uri,
+                protocol = "shadowsocks",
+                name = name.ifEmpty { "SS $host:$port" },
+                host = host,
+                port = port,
+                credential = password,
+                security = "none",
+                network = "raw",
+                ssMethod = method,
+                sourceName = sourceName,
+                tier = VlessTier.TROJAN_OTHER,
+                score = VlessTier.TROJAN_OTHER.scoreBonus
+            )
+        } catch (_: Exception) {
+            return null
+        }
+    }
+
+    private fun parseVmess(uri: String, sourceName: String): VlessNode? {
+        try {
+            val b64 = uri.substringAfter("://").substringBefore('#').trim()
+            val jsonStr = tryDecodeBase64(b64) ?: return null
+            val o = JSONObject(jsonStr)
+            val host = o.optString("add", "").trim()
+            val port = o.optInt("port", o.optString("port", "0").toIntOrNull() ?: 0)
+            val uuid = o.optString("id", "").trim()
+            if (host.isEmpty() || port !in 1..65535 || uuid.isEmpty()) return null
+            val name = o.optString("ps", "").trim().ifEmpty { "VMess $host:$port" }
+            val net = o.optString("net", "tcp").lowercase().let { if (it == "tcp") "raw" else it }
+            val sec = o.optString("tls", "").lowercase().let { if (it == "tls") "tls" else "none" }
+            val sni = o.optString("sni", o.optString("host", "")).trim()
+            val path = o.optString("path", "").trim()
+            val hostHdr = o.optString("host", "").trim()
+            val fp = o.optString("fp", "").trim()
+            val alpn = o.optString("alpn", "").trim()
+            val key = "vmess|$host|$port|$uuid|$net|$sec|$sni|$path"
+            return VlessNode(
+                id = key,
+                rawUri = uri,
+                protocol = "vmess",
+                name = name,
+                host = host,
+                port = port,
+                credential = uuid,
+                security = sec,
+                network = net,
+                sni = sni,
+                fingerprint = fp,
+                alpn = alpn,
+                path = path,
+                hostHeader = hostHdr,
+                sourceName = sourceName,
+                tier = VlessTier.TROJAN_OTHER,
+                score = VlessTier.TROJAN_OTHER.scoreBonus
+            )
+        } catch (_: Exception) {
+            return null
+        }
+    }
+
+    fun classifyTier(proto: String, network: String, security: String, flow: String, port: Int): VlessTier {
+        if (proto == "vless") {
+            if (security == "reality") {
+                return if (flow.contains("xtls-rprx-vision", ignoreCase = true)) {
+                    VlessTier.REALITY_VISION
+                } else {
+                    VlessTier.REALITY_OTHER
+                }
+            }
+            if (network == "xhttp" || network == "splithttp") {
+                return VlessTier.XHTTP_LTE
+            }
+            if (network == "ws" || network == "grpc" || network == "httpupgrade") {
+                return VlessTier.WS_GRPC_TLS
+            }
+            if (security == "tls" && (network == "raw" || network == "tcp") && port == 443) {
+                return VlessTier.NAKED_TLS_443
+            }
+        }
+        if (proto == "trojan" && (network == "ws" || network == "grpc" || network == "xhttp")) {
+            return VlessTier.WS_GRPC_TLS
+        }
+        return VlessTier.TROJAN_OTHER
+    }
+
+    fun computeScore(node: VlessNode, preferMobileReality: Boolean): Int {
+        if (!node.ok && node.effectivePingMs() >= 9000) return -10000
+        val ping = node.effectivePingMs().coerceIn(10, 5000)
+        val pingPoints = ((3500 - ping).coerceAtLeast(0)) / 4
+        val coveragePoints = node.passedTargets * 320
+        val tierPoints = if (preferMobileReality) node.tier.scoreBonus else (if (node.tier.isNakedTls443) -40 else 100)
+        val realVerifiedBonus = if (node.realPingMs in 1..8999) 400 else 0
+        return realVerifiedBonus + coveragePoints + tierPoints + pingPoints
+    }
+
+    fun sortPool(
+        nodes: List<VlessNode>,
+        sortMode: VlessSortMode,
+        preferMobileReality: Boolean
+    ): List<VlessNode> {
+        val rescored = nodes.map { it.copy(score = computeScore(it, preferMobileReality)) }
+        return when (sortMode) {
+            VlessSortMode.BY_RATING -> rescored.sortedWith(
+                compareByDescending<VlessNode> { it.ok }
+                    .thenByDescending { it.score }
+                    .thenBy { it.effectivePingMs() }
+            )
+            VlessSortMode.BY_PING -> rescored.sortedWith(
+                compareByDescending<VlessNode> { it.ok }
+                    .thenBy { it.effectivePingMs() }
+                    .thenByDescending { it.passedTargets }
+                    .thenBy { it.tier.rank }
+            )
+            VlessSortMode.BY_COVERAGE -> rescored.sortedWith(
+                compareByDescending<VlessNode> { it.ok }
+                    .thenByDescending { it.passedTargets }
+                    .thenBy { if (preferMobileReality) it.tier.rank else 0 }
+                    .thenBy { it.effectivePingMs() }
+            )
+        }
+    }
+
+    private fun isIpv4(s: String): Boolean {
+        val parts = s.split('.')
+        if (parts.size != 4) return false
+        return parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
+    }
+
+    fun buildSingleRunConfigJson(
+        node: VlessNode,
+        socksPort: Int = LOCAL_VLESS_SOCKS_PORT,
+        bypassRuDirect: Boolean = true
+    ): String {
+        val root = JSONObject()
+        root.put("log", JSONObject().put("loglevel", "warning"))
+
+        val dnsServers = JSONArray()
+        if (!isIpv4(node.host) && !node.host.contains(':')) {
+            dnsServers.put(
+                JSONObject().apply {
+                    put("address", "77.88.8.8")
+                    put("domains", JSONArray().put("full:${node.host}"))
+                    put("skipFallback", true)
+                }
+            )
+        }
+        dnsServers.put("1.1.1.1")
+        dnsServers.put("8.8.8.8")
+        root.put(
+            "dns",
+            JSONObject().apply {
+                put("servers", dnsServers)
+                put("queryStrategy", "UseIPv4")
+            }
+        )
+
+        val inbounds = JSONArray()
+        inbounds.put(
+            JSONObject().apply {
+                put("tag", "socks-in")
+                put("listen", "127.0.0.1")
+                put("port", socksPort)
+                put("protocol", "socks")
+                put(
+                    "settings",
+                    JSONObject().apply {
+                        put("auth", "noauth")
+                        put("udp", true)
+                        put("ip", "127.0.0.1")
+                    }
+                )
+                put(
+                    "sniffing",
+                    JSONObject().apply {
+                        put("enabled", true)
+                        put("destOverride", JSONArray().put("http").put("tls").put("quic"))
+                        put("routeOnly", false)
+                    }
+                )
+            }
+        )
+        root.put("inbounds", inbounds)
+
+        val outbounds = JSONArray()
+        outbounds.put(buildOutboundJson(node, "proxy"))
+        outbounds.put(JSONObject().apply { put("tag", "dns-out"); put("protocol", "dns") })
+        outbounds.put(
+            JSONObject().apply {
+                put("tag", "direct")
+                put("protocol", "freedom")
+                put("settings", JSONObject().put("domainStrategy", "UseIPv4"))
+            }
+        )
+        root.put("outbounds", outbounds)
+
+        val rules = JSONArray()
+        rules.put(
+            JSONObject().apply {
+                put("type", "field")
+                put("ip", JSONArray().put("10.215.0.2/32").put("10.215.0.3/32"))
+                put("port", "53")
+                put("outboundTag", "dns-out")
+            }
+        )
+        rules.put(
+            JSONObject().apply {
+                put("type", "field")
+                put("ip", JSONArray().put("77.88.8.8/32").put("77.88.8.1/32"))
+                put("port", "53")
+                put("outboundTag", "direct")
+            }
+        )
+        rules.put(
+            JSONObject().apply {
+                put("type", "field")
+                put(
+                    "ip",
+                    JSONArray()
+                        .put("127.0.0.0/8")
+                        .put("10.0.0.0/8")
+                        .put("172.16.0.0/12")
+                        .put("192.168.0.0/16")
+                )
+                put("outboundTag", "direct")
+            }
+        )
+        if (bypassRuDirect) {
+            rules.put(
+                JSONObject().apply {
+                    put("type", "field")
+                    put("domain", JSONArray().put("regexp:^.+\\.(ru|su|xn--p1ai)$"))
+                    put("outboundTag", "direct")
+                }
+            )
+        }
+        root.put(
+            "routing",
+            JSONObject().apply {
+                put("domainStrategy", "AsIs")
+                put("rules", rules)
+            }
+        )
+        return root.toString()
+    }
+
+    fun buildBatchTestConfigJson(nodes: List<VlessNode>, basePort: Int = BATCH_TEST_BASE_PORT): String {
+        val root = JSONObject()
+        root.put("log", JSONObject().put("loglevel", "none"))
+        root.put(
+            "dns",
+            JSONObject().apply {
+                put("servers", JSONArray().put("77.88.8.8").put("1.1.1.1"))
+                put("queryStrategy", "UseIPv4")
+            }
+        )
+
+        val inbounds = JSONArray()
+        val outbounds = JSONArray()
+        val rules = JSONArray()
+
+        for (i in nodes.indices) {
+            val inTag = "in_$i"
+            val outTag = "out_$i"
+            inbounds.put(
+                JSONObject().apply {
+                    put("tag", inTag)
+                    put("listen", "127.0.0.1")
+                    put("port", basePort + i)
+                    put("protocol", "socks")
+                    put("settings", JSONObject().put("auth", "noauth").put("udp", false))
+                }
+            )
+            outbounds.put(buildOutboundJson(nodes[i], outTag))
+            rules.put(
+                JSONObject().apply {
+                    put("type", "field")
+                    put("inboundTag", JSONArray().put(inTag))
+                    put("outboundTag", outTag)
+                }
+            )
+        }
+
+        root.put("inbounds", inbounds)
+        root.put("outbounds", outbounds)
+        root.put(
+            "routing",
+            JSONObject().apply {
+                put("domainStrategy", "AsIs")
+                put("rules", rules)
+            }
+        )
+        return root.toString()
+    }
+
+    fun buildOutboundJson(node: VlessNode, tag: String): JSONObject {
+        val out = JSONObject()
+        out.put("tag", tag)
+
+        when (node.protocol) {
+            "vless" -> {
+                out.put("protocol", "vless")
+                val user = JSONObject().apply {
+                    put("id", node.credential)
+                    put("encryption", node.encryption.ifBlank { "none" })
+                    val allowFlow = (node.network == "raw" || node.network == "tcp") &&
+                        (node.security == "reality" || node.security == "tls")
+                    if (allowFlow && node.flow.isNotEmpty()) {
+                        put("flow", node.flow)
+                    }
+                }
+                val vnext = JSONObject().apply {
+                    put("address", node.host)
+                    put("port", node.port)
+                    put("users", JSONArray().put(user))
+                }
+                out.put("settings", JSONObject().put("vnext", JSONArray().put(vnext)))
+                out.put("streamSettings", buildStreamSettings(node))
+            }
+            "trojan" -> {
+                out.put("protocol", "trojan")
+                val srv = JSONObject().apply {
+                    put("address", node.host)
+                    put("port", node.port)
+                    put("password", node.credential)
+                }
+                out.put("settings", JSONObject().put("servers", JSONArray().put(srv)))
+                out.put("streamSettings", buildStreamSettings(node))
+            }
+            "shadowsocks" -> {
+                out.put("protocol", "shadowsocks")
+                val srv = JSONObject().apply {
+                    put("address", node.host)
+                    put("port", node.port)
+                    put("method", node.ssMethod.ifBlank { "aes-256-gcm" })
+                    put("password", node.credential)
+                }
+                out.put("settings", JSONObject().put("servers", JSONArray().put(srv)))
+            }
+            "vmess" -> {
+                out.put("protocol", "vmess")
+                val user = JSONObject().apply {
+                    put("id", node.credential)
+                    put("security", "auto")
+                }
+                val vnext = JSONObject().apply {
+                    put("address", node.host)
+                    put("port", node.port)
+                    put("users", JSONArray().put(user))
+                }
+                out.put("settings", JSONObject().put("vnext", JSONArray().put(vnext)))
+                out.put("streamSettings", buildStreamSettings(node))
+            }
+            else -> out.put("protocol", "freedom")
+        }
+        return out
+    }
+
+    private fun buildStreamSettings(node: VlessNode): JSONObject {
+        val ss = JSONObject()
+        val net = when (node.network) {
+            "tcp", "" -> "raw"
+            "splithttp" -> "xhttp"
+            else -> node.network
+        }
+        ss.put("network", net)
+        ss.put("security", node.security.ifBlank { "none" })
+
+        val effectiveSni = node.sni.ifBlank { node.hostHeader.ifBlank { node.host } }
+        val effectiveFp = node.fingerprint.ifBlank { "chrome" }
+
+        if (node.security == "reality") {
+            ss.put(
+                "realitySettings",
+                JSONObject().apply {
+                    put("serverName", effectiveSni)
+                    put("fingerprint", effectiveFp)
+                    put("publicKey", node.publicKey)
+                    put("shortId", node.shortId)
+                    put("spiderX", node.spiderX.ifBlank { "/" })
+                }
+            )
+        } else if (node.security == "tls") {
+            val tls = JSONObject().apply {
+                put("serverName", effectiveSni)
+                put("fingerprint", effectiveFp)
+                put("allowInsecure", false)
+            }
+            if (node.alpn.isNotEmpty()) {
+                val arr = JSONArray()
+                for (a in node.alpn.split(',').map { it.trim() }.filter { it.isNotEmpty() }) {
+                    arr.put(a)
+                }
+                if (arr.length() > 0) tls.put("alpn", arr)
+            }
+            ss.put("tlsSettings", tls)
+        }
+
+        when (net) {
+            "xhttp" -> {
+                val xh = JSONObject().apply {
+                    if (node.hostHeader.isNotEmpty()) put("host", node.hostHeader)
+                    put("path", node.path.ifBlank { "/" })
+                    if (node.mode.isNotEmpty()) put("mode", node.mode)
+                }
+                if (node.extraJson.startsWith("{")) {
+                    try {
+                        xh.put("extra", JSONObject(node.extraJson))
+                    } catch (_: Exception) {
+                    }
+                }
+                ss.put("xhttpSettings", xh)
+            }
+            "ws" -> {
+                val ws = JSONObject().apply {
+                    put("path", node.path.ifBlank { "/" })
+                    val h = node.hostHeader.ifBlank { node.sni }
+                    if (h.isNotEmpty()) put("host", h)
+                }
+                ss.put("wsSettings", ws)
+            }
+            "grpc" -> {
+                val grpc = JSONObject().apply {
+                    put("serviceName", node.path.trimStart('/'))
+                    if (node.mode.equals("multi", ignoreCase = true)) {
+                        put("multiMode", true)
+                    }
+                }
+                ss.put("grpcSettings", grpc)
+            }
+            "httpupgrade" -> {
+                val hu = JSONObject().apply {
+                    put("path", node.path.ifBlank { "/" })
+                    val h = node.hostHeader.ifBlank { node.sni }
+                    if (h.isNotEmpty()) put("host", h)
+                }
+                ss.put("httpupgradeSettings", hu)
+            }
+        }
+        return ss
+    }
+
+    private fun parseQueryParams(query: String): Map<String, String> {
+        if (query.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        for (pair in query.split('&')) {
+            if (pair.isEmpty()) continue
+            val eq = pair.indexOf('=')
+            val k = if (eq >= 0) urlDecodeSafe(pair.substring(0, eq)).trim() else urlDecodeSafe(pair).trim()
+            val v = if (eq >= 0) urlDecodeSafe(pair.substring(eq + 1)).trim() else ""
+            if (k.isNotEmpty()) map[k] = v
+        }
+        return map
+    }
+
+    private fun splitHostPort(hp: String): Pair<String, Int>? {
+        val s = hp.trim()
+        if (s.startsWith("[")) {
+            val end = s.indexOf(']')
+            if (end <= 1) return null
+            val host = s.substring(1, end)
+            val port = s.substring(end + 1).removePrefix(":").toIntOrNull() ?: return null
+            return host to port
+        }
+        val colon = s.lastIndexOf(':')
+        if (colon <= 0) return null
+        val host = s.substring(0, colon).trim()
+        val port = s.substring(colon + 1).trim().toIntOrNull() ?: return null
+        return host to port
+    }
+
+    private fun urlDecodeSafe(s: String): String {
+        if (s.isEmpty()) return ""
+        return try {
+            URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
+        } catch (_: Exception) {
+            s
+        }
+    }
+
+    private fun tryDecodeBase64(raw: String): String? {
+        val clean = raw.replace("\r", "").replace("\n", "").trim()
+        if (clean.length < 8) return null
+        val padded = when (clean.length % 4) {
+            2 -> "$clean=="
+            3 -> "$clean="
+            else -> clean
+        }
+        return try {
+            val bytes = Base64.decode(padded, Base64.DEFAULT)
+            val txt = String(bytes, Charsets.UTF_8)
+            if (txt.contains("://") || txt.trimStart().startsWith("{")) txt else null
+        } catch (_: Exception) {
+            try {
+                val bytes = Base64.decode(padded, Base64.URL_SAFE)
+                val txt = String(bytes, Charsets.UTF_8)
+                if (txt.contains("://") || txt.trimStart().startsWith("{")) txt else null
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
