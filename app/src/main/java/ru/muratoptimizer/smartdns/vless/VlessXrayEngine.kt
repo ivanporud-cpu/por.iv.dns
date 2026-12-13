@@ -2,6 +2,11 @@ package ru.muratoptimizer.smartdns.vless
 
 import android.content.Context
 import ru.muratoptimizer.smartdns.AppSettings
+import ru.muratoptimizer.smartdns.WifiProfileMonitor
+import java.util.Collections
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.io.DataInputStream
 import java.io.File
 import java.net.InetSocketAddress
@@ -111,19 +116,44 @@ class VlessXrayEngine(
 
         var launched = false
         var lastErr = "Не удалось запустить Xray"
-        val maxInitialTries = minOf(reservePool.size, 8)
-        for (attempt in 0 until maxInitialTries) {
+
+        // Сначала проверяем предпочтительный узел быстрым TCP-пингом (1.2с):
+        // если он доступен на текущем операторе — стартуем мгновенно!
+        val prefNode = reservePool[startIdx]
+        val initialIndices: List<Int> = if (quickTcpCheck(prefNode.host, prefNode.port, 1200) > 0) {
+            listOf(startIdx)
+        } else {
+            publishState("⚡ Ищу доступные на этом операторе узлы (из ${reservePool.size})…")
+            val allOrdered = buildList {
+                for (off in 0 until reservePool.size) add((startIdx + off) % reservePool.size)
+            }
+            val tcpLive = findTcpReachableIndices(allOrdered, maxToReturn = 12, chunkSize = 60)
+            if (tcpLive.isNotEmpty()) tcpLive else listOf(startIdx)
+        }
+
+        for (idx in initialIndices) {
             if (!running.get()) return false to "Остановлено пользователем"
-            val idx = (startIdx + attempt) % reservePool.size
             val cand = reservePool[idx]
             val (ok, err) = launchXrayForNode(bin, cand, idx)
             if (ok) {
-                launched = true
-                break
+                // Если мы выбирали из резерва (не со старта на проверенном), сразу проверим сквозной HTTPS!
+                if (initialIndices.size == 1 || probeLocalXrayTunnel(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, 3200) > 0) {
+                    launched = true
+                    break
+                } else {
+                    failedCooldownUntil[cand.id] = System.currentTimeMillis() + 90_000L
+                }
             } else {
                 lastErr = err
                 failedCooldownUntil[cand.id] = System.currentTimeMillis() + 60_000L
             }
+        }
+        // Даже если сквозной тест на первом проходе не успел — оставляем запущенным первый TCP-живой,
+        // чтобы .ru/белые списки работали напрямую через DNS оператора, а Watchdog продолжил перебор!
+        if (!launched && running.get() && initialIndices.isNotEmpty()) {
+            val fallbackIdx = initialIndices.first()
+            val (ok, err) = launchXrayForNode(bin, reservePool[fallbackIdx], fallbackIdx)
+            if (ok) launched = true else lastErr = err
         }
 
         if (!launched) {
@@ -239,10 +269,13 @@ class VlessXrayEngine(
         killCurrentProcess()
         return try {
             val cfgFile = File(context.cacheDir, "xray_active.json")
+            val sysDns = WifiProfileMonitor.getUnderlyingIpv4DnsServers(context)
+            AppSettings.logI("VLESS", "DNS оператора для прямых/.ru: ${sysDns.ifEmpty { listOf("77.88.8.8") }.joinToString(",")}")
             val json = VlessCatalog.buildSingleRunConfigJson(
                 node = node,
                 socksPort = VlessCatalog.LOCAL_VLESS_SOCKS_PORT,
-                bypassRuDirect = bypassRuDirect
+                bypassRuDirect = bypassRuDirect,
+                systemDnsIps = sysDns
             )
             cfgFile.writeText(json)
 
@@ -362,14 +395,15 @@ class VlessXrayEngine(
             val nonCool = orderedIndices.filter { (failedCooldownUntil[reservePool[it].id] ?: 0L) <= now }
             val candidates = if (nonCool.isNotEmpty()) nonCool else orderedIndices
 
-            publishState("⟳ $reason — ищу живой резерв (всего ${reservePool.size})…")
+            publishState("⟳ $reason — быстрый TCP-отбор живых из ${candidates.size} резервов…")
+            val tcpReachable = findTcpReachableIndices(candidates, maxToReturn = 24, chunkSize = 60)
+            val toTry = if (tcpReachable.isNotEmpty()) tcpReachable else candidates.take(10)
+
             var switched = false
-            val maxChecks = minOf(candidates.size, 40)
-            for (i in 0 until maxChecks) {
+            for (idx in toTry) {
                 if (!running.get()) return
-                val idx = candidates[i]
                 val cand = reservePool[idx]
-                publishState("⟳ Проверка резерва #${idx + 1}/$total: ${cand.name.take(20)}…")
+                publishState("⟳ Тест резерва #${idx + 1}/$total: ${cand.name.take(20)}…")
                 val (ok, _) = launchXrayForNode(bin, cand, idx)
                 if (!ok) {
                     failedCooldownUntil[cand.id] = System.currentTimeMillis() + 90_000L
@@ -388,11 +422,63 @@ class VlessXrayEngine(
                 }
             }
             if (!switched && running.get()) {
-                publishState("⚠ Проверено $maxChecks резервов — нет пинга (запустите «Проверить пинг»)")
+                publishState("⚠ Живой VLESS пока не найден (.ru работают напрямую) — нажмите «⚡ Проверить пинг»")
             }
         } finally {
             switching.set(false)
         }
+    }
+
+    private fun quickTcpCheck(host: String, port: Int, timeoutMs: Int): Int {
+        val t0 = System.nanoTime()
+        return try {
+            Socket().use { s ->
+                s.connect(InetSocketAddress(host, port), timeoutMs)
+                maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
+            }
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
+    /**
+     * Быстрый параллельный TCP-фильтр по всему пулу резерва (чанками по chunkSize в 24 потока).
+     * Мгновенно отсекает IP, заблокированные белыми списками мобильного оператора, не тратя по 4 сек на запуск Xray.
+     */
+    private fun findTcpReachableIndices(
+        orderedIndices: List<Int>,
+        maxToReturn: Int = 20,
+        chunkSize: Int = 60
+    ): List<Int> {
+        val found = ArrayList<Int>()
+        var offset = 0
+        while (offset < orderedIndices.size && found.size < maxToReturn && running.get()) {
+            val end = minOf(offset + chunkSize, orderedIndices.size)
+            val chunk = orderedIndices.subList(offset, end)
+            val hits = Collections.synchronizedList(mutableListOf<Pair<Int, Int>>()) // (origOrder, poolIdx)
+            val ex = Executors.newFixedThreadPool(minOf(24, chunk.size))
+            try {
+                val tasks = chunk.mapIndexed { posInChunk, poolIdx ->
+                    Callable {
+                        if (!running.get()) return@Callable
+                        val n = reservePool.getOrNull(poolIdx) ?: return@Callable
+                        if (quickTcpCheck(n.host, n.port, 1200) > 0) {
+                            hits.add(posInChunk to poolIdx)
+                        }
+                    }
+                }
+                ex.invokeAll(tasks, 4, TimeUnit.SECONDS)
+            } finally {
+                ex.shutdownNow()
+            }
+            // Сохраняем исходный порядок убывания рейтинга!
+            for ((_, poolIdx) in hits.sortedBy { it.first }) {
+                found.add(poolIdx)
+                if (found.size >= maxToReturn) break
+            }
+            offset = end
+        }
+        return found
     }
 
     private fun awaitSocksPortOpen(port: Int, proc: Process, timeoutMs: Long): Boolean {

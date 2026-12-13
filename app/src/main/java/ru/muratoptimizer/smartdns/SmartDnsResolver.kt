@@ -49,6 +49,12 @@ class SmartDnsResolver(
 
     @Volatile
     private var pinnedRoutes: Map<String, RankedHost> = emptyMap()
+    @Volatile
+    private var systemDirectDnsIps: List<String> = emptyList()
+
+    fun updateSystemDirectDns(ips: List<String>) {
+        systemDirectDnsIps = ips.filter { it.isNotBlank() && !it.startsWith("127.") && it != "10.215.0.2" && it != "10.215.0.3" }.distinct()
+    }
 
     private val dohSemaphore = Semaphore(6, true)
     private val racePool = Executors.newCachedThreadPool()
@@ -640,9 +646,11 @@ class SmartDnsResolver(
     }
 
     private fun forwardDirectUdp(queryWire: ByteArray, primaryDns: String): ByteArray? {
-        val servers = listOf(primaryDns.ifBlank { "77.88.8.8" }, "1.1.1.1").distinct()
+        // Сначала пробуем реальные DNS оператора/Wi-Fi (работают даже в мобильных белых списках!),
+        // затем Yandex DNS и Cloudflare.
+        val servers = (systemDirectDnsIps + listOf(primaryDns.ifBlank { "77.88.8.8" }, "1.1.1.1")).distinct()
         for (srv in servers) {
-            val (resp, err) = queryUdpRaw(srv, queryWire, timeoutMs = 2200)
+            val (resp, err) = queryUdpRaw(srv, queryWire, timeoutMs = 1800)
             if (resp != null) return resp
             val qHost = DnsCodec.parseQuestion(queryWire)?.qName ?: "?"
             AppSettings.logW("UDP", "Прямой DNS $srv не ответил для $qHost: $err")

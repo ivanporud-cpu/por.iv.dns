@@ -422,26 +422,89 @@ object VlessCatalog {
         return parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
     }
 
+    private val RU_WHITELIST_DOMAIN_PATTERNS: List<String> = listOf(
+        "regexp:^.+\\.(ru|su|xn--p1ai)$",
+        "domain:vk.com",
+        "domain:vk.me",
+        "domain:userapi.com",
+        "domain:vkuser.net",
+        "domain:vk-cdn.net",
+        "domain:yandex.net",
+        "domain:yandex.com",
+        "domain:yastatic.net",
+        "domain:ok.ru",
+        "domain:mail.ru",
+        "domain:sberbank.ru",
+        "domain:gosuslugi.ru",
+        "domain:ozon.ru",
+        "domain:wildberries.ru",
+        "domain:wb.ru",
+        "domain:wbbasket.ru",
+        "domain:avito.ru",
+        "domain:max.ru",
+        "domain:rutube.ru",
+        "domain:2gis.ru",
+        "domain:mos.ru"
+    )
+
     fun buildSingleRunConfigJson(
         node: VlessNode,
         socksPort: Int = LOCAL_VLESS_SOCKS_PORT,
-        bypassRuDirect: Boolean = true
+        bypassRuDirect: Boolean = true,
+        systemDnsIps: List<String> = emptyList()
     ): String {
         val root = JSONObject()
         root.put("log", JSONObject().put("loglevel", "warning"))
 
-        val dnsServers = JSONArray()
-        if (!isIpv4(node.host) && !node.host.contains(':')) {
-            dnsServers.put(
-                JSONObject().apply {
-                    put("address", "77.88.8.8")
-                    put("domains", JSONArray().put("full:${node.host}"))
-                    put("skipFallback", true)
-                }
-            )
+        // Реальные IPv4 DNS мобильного оператора / Wi-Fi из LinkProperties + 77.88.8.8 в запас
+        val cleanDirectDns = systemDnsIps
+            .map { it.trim() }
+            .filter { isIpv4(it) && !it.startsWith("127.") && it != "10.215.0.2" && it != "10.215.0.3" }
+            .distinct()
+        val directDnsList = if (cleanDirectDns.isNotEmpty()) {
+            (cleanDirectDns + "77.88.8.8").distinct().take(3)
+        } else {
+            listOf("77.88.8.8", "77.88.8.1")
         }
-        dnsServers.put("1.1.1.1")
-        dnsServers.put("8.8.8.8")
+
+        val dnsServers = JSONArray()
+
+        // 1. Домены самого VLESS-сервера (если задан доменом) + все российские/белосписочные домены
+        //    резолвятся СТРОГО напрямую через DNS оператора (skipFallback=true),
+        //    поэтому .ru / VK / Госуслуги / Яндекс / банки открываются ВСЕГДА, даже если VLESS-узел переподключается!
+        val directDomainsArr = JSONArray()
+        if (!isIpv4(node.host) && !node.host.contains(':')) {
+            directDomainsArr.put("full:${node.host}")
+        }
+        if (bypassRuDirect) {
+            for (pat in RU_WHITELIST_DOMAIN_PATTERNS) {
+                directDomainsArr.put(pat)
+            }
+        }
+        if (directDomainsArr.length() > 0) {
+            for (dIp in directDnsList) {
+                dnsServers.put(
+                    JSONObject().apply {
+                        put("address", dIp)
+                        put("port", 53)
+                        put("domains", directDomainsArr)
+                        put("skipFallback", true)
+                    }
+                )
+            }
+        }
+
+        // 2. Все зарубежные домены резолвим по TCP (tcp://1.1.1.1 и tcp://8.8.8.8) через VLESS-туннель!
+        //    DNS-over-TCP работает поверх 100% VLESS-транспортов (Reality, XHTTP, WS, gRPC),
+        //    даже если бесплатный сервер режет или не пробрасывает UDP:53!
+        dnsServers.put("tcp://1.1.1.1")
+        dnsServers.put("tcp://8.8.8.8")
+
+        // 3. Финальный запасной DNS — прямой DNS оператора (если туннель временно недоступен)
+        for (dIp in directDnsList.take(1)) {
+            dnsServers.put(dIp)
+        }
+
         root.put(
             "dns",
             JSONObject().apply {
@@ -490,6 +553,7 @@ object VlessCatalog {
         root.put("outbounds", outbounds)
 
         val rules = JSONArray()
+        // Перехват виртуальных DNS Android TUN (10.215.0.2 / 10.215.0.3:53) в Xray dns-out
         rules.put(
             JSONObject().apply {
                 put("type", "field")
@@ -498,14 +562,20 @@ object VlessCatalog {
                 put("outboundTag", "dns-out")
             }
         )
+        // Прямой выход к DNS оператора связи и Yandex DNS (чтобы резолв .ru и домена VLESS никогда не уходил в proxy!)
+        val directDnsCidrs = JSONArray()
+        for (dIp in (directDnsList + listOf("77.88.8.8", "77.88.8.1")).distinct()) {
+            directDnsCidrs.put("$dIp/32")
+        }
         rules.put(
             JSONObject().apply {
                 put("type", "field")
-                put("ip", JSONArray().put("77.88.8.8/32").put("77.88.8.1/32"))
+                put("ip", directDnsCidrs)
                 put("port", "53")
                 put("outboundTag", "direct")
             }
         )
+        // Локальные подсети напрямую
         rules.put(
             JSONObject().apply {
                 put("type", "field")
@@ -520,11 +590,14 @@ object VlessCatalog {
                 put("outboundTag", "direct")
             }
         )
+        // Все российские и белосписочные домены (VK, Яндекс, Госуслуги, банки, маркетплейсы) — напрямую мимо прокси!
         if (bypassRuDirect) {
+            val ruDomainArr = JSONArray()
+            for (pat in RU_WHITELIST_DOMAIN_PATTERNS) ruDomainArr.put(pat)
             rules.put(
                 JSONObject().apply {
                     put("type", "field")
-                    put("domain", JSONArray().put("regexp:^.+\\.(ru|su|xn--p1ai)$"))
+                    put("domain", ruDomainArr)
                     put("outboundTag", "direct")
                 }
             )
@@ -539,13 +612,23 @@ object VlessCatalog {
         return root.toString()
     }
 
-    fun buildBatchTestConfigJson(nodes: List<VlessNode>, basePort: Int = BATCH_TEST_BASE_PORT): String {
+    fun buildBatchTestConfigJson(
+        nodes: List<VlessNode>,
+        basePort: Int = BATCH_TEST_BASE_PORT,
+        systemDnsIps: List<String> = emptyList()
+    ): String {
         val root = JSONObject()
         root.put("log", JSONObject().put("loglevel", "none"))
+        val dnsArr = JSONArray()
+        for (ip in systemDnsIps.filter { isIpv4(it) && !it.startsWith("127.") }.distinct().take(2)) {
+            dnsArr.put(ip)
+        }
+        dnsArr.put("77.88.8.8")
+        dnsArr.put("1.1.1.1")
         root.put(
             "dns",
             JSONObject().apply {
-                put("servers", JSONArray().put("77.88.8.8").put("1.1.1.1"))
+                put("servers", dnsArr)
                 put("queryStrategy", "UseIPv4")
             }
         )

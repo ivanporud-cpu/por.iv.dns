@@ -9,6 +9,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
+import java.net.Inet4Address
 import android.os.Build
 import androidx.core.content.ContextCompat
 
@@ -184,6 +185,49 @@ class WifiProfileMonitor(private val context: Context) {
                 foundEthernet -> ActiveNetworkIdentity(ActiveNetKind.ETHERNET)
                 foundMobile -> ActiveNetworkIdentity(ActiveNetKind.MOBILE)
                 else -> ActiveNetworkIdentity(ActiveNetKind.NONE)
+            }
+        }
+
+        /**
+         * Читает реальные IPv4 DNS-серверы активной физической сети (мобильного оператора или Wi-Fi)
+         * из LinkProperties, исключая наш виртуальный VPN DNS (10.215.0.2/3) и loopback.
+         * Критично при мобильных «белых списках», когда 77.88.8.8 / 1.1.1.1 / 8.8.8.8 заблокированы,
+         * а резолвит только собственный DNS оператора связи!
+         */
+        @Suppress("DEPRECATION")
+        fun getUnderlyingIpv4DnsServers(context: Context): List<String> {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
+            val wifiDns = LinkedHashSet<String>()
+            val ethDns = LinkedHashSet<String>()
+            val mobileDns = LinkedHashSet<String>()
+            try {
+                for (net in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                    val lp = cm.getLinkProperties(net) ?: continue
+                    val targetSet = when {
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> wifiDns
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> ethDns
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> mobileDns
+                        else -> continue
+                    }
+                    for (addr in lp.dnsServers) {
+                        if (addr !is Inet4Address) continue
+                        val ip = addr.hostAddress?.trim().orEmpty()
+                        if (ip.isEmpty() || ip.startsWith("127.") || ip == "0.0.0.0" ||
+                            ip == "10.215.0.2" || ip == "10.215.0.3"
+                        ) continue
+                        targetSet.add(ip)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            return when {
+                wifiDns.isNotEmpty() -> wifiDns.toList()
+                ethDns.isNotEmpty() -> ethDns.toList()
+                mobileDns.isNotEmpty() -> mobileDns.toList()
+                else -> emptyList()
             }
         }
     }

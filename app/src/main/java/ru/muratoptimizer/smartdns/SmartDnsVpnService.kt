@@ -94,7 +94,8 @@ class SmartDnsVpnService : VpnService() {
                 val pins = AppSettings.loadRankedRoutes(this)
                 currentSettings = cfg
                 resolver.updatePinnedRoutes(pins)
-                resolver.clearCache()
+                resolver.updateSystemDirectDns(WifiProfileMonitor.getUnderlyingIpv4DnsServers(this))
+        resolver.clearCache()
                 val nextFp = cfg.tunnelFingerprint()
                 AppSettings.logI("VPN", "Перезагрузка настроек: engines=${cfg.activeEngineSummary()}, dnsStrat=${cfg.activeStrategyName.ifBlank { "auto" }}, pins=${pins.size}, wl=${cfg.useAppWhitelist}(${cfg.whitelistedApps.size})")
                 if (running.get()) {
@@ -283,6 +284,7 @@ class SmartDnsVpnService : VpnService() {
             AppSettings.save(this, cfg)
         }
 
+        resolver.updateSystemDirectDns(WifiProfileMonitor.getUnderlyingIpv4DnsServers(this))
         val gen = vpnGeneration.incrementAndGet()
         startForegroundSafe()
         registerWakeAndNetworkWatchers()

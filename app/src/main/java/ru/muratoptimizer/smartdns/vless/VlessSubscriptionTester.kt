@@ -4,6 +4,7 @@ import android.content.Context
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import ru.muratoptimizer.smartdns.AppSettings
+import ru.muratoptimizer.smartdns.WifiProfileMonitor
 import java.io.DataInputStream
 import java.io.File
 import java.net.InetSocketAddress
@@ -366,7 +367,7 @@ object VlessSubscriptionTester {
         val cfgFile = File(context.cacheDir, "xray_batch_test.json")
         var proc: Process? = null
         try {
-            cfgFile.writeText(VlessCatalog.buildBatchTestConfigJson(batch, VlessCatalog.BATCH_TEST_BASE_PORT))
+            cfgFile.writeText(VlessCatalog.buildBatchTestConfigJson(batch, VlessCatalog.BATCH_TEST_BASE_PORT, WifiProfileMonitor.getUnderlyingIpv4DnsServers(context)))
             val pb = ProcessBuilder(xrayBin.absolutePath, "run", "-c", cfgFile.absolutePath)
             pb.directory(context.cacheDir)
             pb.redirectErrorStream(true)
