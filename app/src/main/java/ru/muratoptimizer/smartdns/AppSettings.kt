@@ -309,15 +309,15 @@ object AppSettings {
     var isLoggingEnabled: Boolean = false
 
     fun logI(tag: String, msg: String) {
-        if (isLoggingEnabled) DiagLogger.i(tag, msg)
+        DiagLogger.i(tag, msg)
     }
 
     fun logW(tag: String, msg: String) {
-        if (isLoggingEnabled) DiagLogger.w(tag, msg)
+        DiagLogger.w(tag, msg)
     }
 
     fun logE(tag: String, msg: String) {
-        if (isLoggingEnabled) DiagLogger.e(tag, msg)
+        DiagLogger.e(tag, msg)
     }
 
     fun logD(tag: String, msg: String) {
@@ -325,7 +325,7 @@ object AppSettings {
     }
 
     fun logNet(context: Context, tag: String) {
-        if (isLoggingEnabled) DiagLogger.logNetworkSnapshot(context, tag)
+        DiagLogger.logNetworkSnapshot(context, tag)
     }
     private const val KEY_LAST_UPDATE_CHECK = "last_update_check_ms"
     private const val KEY_EXCLUDE_GEMINI_IN_ALL = "exclude_gemini_in_all"

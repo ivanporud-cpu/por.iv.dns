@@ -134,7 +134,6 @@ open class DpiNativeService : Service() {
                     val tunnelConfig = buildString {
                         appendLine("tunnel:")
                         appendLine("  mtu: $tunMtu")
-                        appendLine("  ipv4: 10.215.0.1")
                         appendLine("misc:")
                         appendLine("  task-stack-size: 86016")
                         appendLine("  connect-timeout: 8000")

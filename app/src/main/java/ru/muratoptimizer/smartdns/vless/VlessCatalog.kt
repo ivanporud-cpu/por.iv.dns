@@ -531,10 +531,11 @@ object VlessCatalog {
         socksPort: Int = LOCAL_VLESS_SOCKS_PORT,
         bypassRuDirect: Boolean = true,
         systemDnsIps: List<String> = emptyList(),
-        localNativeDnsPort: Int = 1053
+        localNativeDnsPort: Int = 1053,
+        preResolvedHostIp: String = ""
     ): String {
         val root = JSONObject()
-        root.put("log", JSONObject().put("loglevel", "warning"))
+        root.put("log", JSONObject().put("loglevel", "info"))
 
         val cleanDirectDns = systemDnsIps
             .map { it.trim() }
@@ -580,7 +581,7 @@ object VlessCatalog {
         dnsServers.put("tcp://1.1.1.1")
         dnsServers.put("tcp://8.8.8.8")
 
-        // 3. Гарантированный локальный запасной резолвер (нативный DNS оператора через 127.0.0.1:1053)
+        // 3. Запасной локальный резолвер (нативный DNS оператора через 127.0.0.1:1053)
         dnsServers.put(
             JSONObject().apply {
                 put("address", "127.0.0.1")
@@ -588,13 +589,15 @@ object VlessCatalog {
             }
         )
 
-        root.put(
-            "dns",
-            JSONObject().apply {
-                put("servers", dnsServers)
-                put("queryStrategy", "UseIPv4")
-            }
-        )
+        val dnsObj = JSONObject().apply {
+            put("tag", "dns-module")
+            put("servers", dnsServers)
+            put("queryStrategy", "UseIPv4")
+        }
+        if (!isIpv4(node.host) && !node.host.contains(':') && isIpv4(preResolvedHostIp)) {
+            dnsObj.put("hosts", JSONObject().put(node.host, preResolvedHostIp))
+        }
+        root.put("dns", dnsObj)
 
         val inbounds = JSONArray()
         inbounds.put(
@@ -629,7 +632,8 @@ object VlessCatalog {
             JSONObject().apply {
                 put("tag", "dns-out")
                 put("protocol", "dns")
-                put("settings", JSONObject().put("nonIPQuery", "drop"))
+                // "reject" сразу отвечает NOERROR/NOTIMP на HTTPS(65)/SVCB(64) вместо молчаливого "drop" (убирает зависания Chrome!)
+                put("settings", JSONObject().put("nonIPQuery", "reject"))
             }
         )
         outbounds.put(
@@ -639,10 +643,17 @@ object VlessCatalog {
                 put("settings", JSONObject().put("domainStrategy", "UseIPv4"))
             }
         )
+        outbounds.put(
+            JSONObject().apply {
+                put("tag", "block")
+                put("protocol", "blackhole")
+                put("settings", JSONObject().put("response", JSONObject().put("type", "none")))
+            }
+        )
         root.put("outbounds", outbounds)
 
         val rules = JSONArray()
-        // Перехват виртуальных DNS Android TUN (10.215.0.2 / 10.215.0.3:53) в Xray dns-out
+        // 1. Перехват виртуальных DNS Android TUN (10.215.0.2 / 10.215.0.3:53) в Xray dns-out
         rules.put(
             JSONObject().apply {
                 put("type", "field")
@@ -651,7 +662,25 @@ object VlessCatalog {
                 put("outboundTag", "dns-out")
             }
         )
-        // Прямой доступ к нашему локальному DNS-мосту 127.0.0.1:1053 и DNS оператора
+        // 2. Блокируем QUIC (UDP:443), чтобы Chrome/YouTube мгновенно переходили на TCP:443 (XHTTP/WS не пробрасывают UDP:443!)
+        rules.put(
+            JSONObject().apply {
+                put("type", "field")
+                put("network", "udp")
+                put("port", "443")
+                put("outboundTag", "block")
+            }
+        )
+        // 3. Явный маршрут для внутреннего dns-module к зарубежным TCP DNS через proxy
+        rules.put(
+            JSONObject().apply {
+                put("type", "field")
+                put("inboundTag", JSONArray().put("dns-module"))
+                put("ip", JSONArray().put("1.1.1.1/32").put("8.8.8.8/32"))
+                put("outboundTag", "proxy")
+            }
+        )
+        // 4. Прямой доступ к нашему локальному DNS-мосту 127.0.0.1:1053 и DNS оператора
         val directDnsCidrs = JSONArray().put("127.0.0.1/32")
         for (dIp in (cleanDirectDns + listOf("77.88.8.8", "77.88.8.1")).distinct()) {
             directDnsCidrs.put("$dIp/32")
@@ -664,7 +693,7 @@ object VlessCatalog {
                 put("outboundTag", "direct")
             }
         )
-        // Локальные подсети напрямую
+        // 5. Локальные подсети напрямую
         rules.put(
             JSONObject().apply {
                 put("type", "field")
@@ -679,6 +708,7 @@ object VlessCatalog {
                 put("outboundTag", "direct")
             }
         )
+        // 6. Российские и белосписочные домены напрямую (если включён тумблер .ru напрямую)
         if (bypassRuDirect) {
             val ruDomainArr = JSONArray()
             for (pat in RU_WHITELIST_DOMAIN_PATTERNS) ruDomainArr.put(pat)

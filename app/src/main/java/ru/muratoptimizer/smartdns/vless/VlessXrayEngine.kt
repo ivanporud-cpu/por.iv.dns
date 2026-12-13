@@ -32,6 +32,33 @@ class VlessXrayEngine(
 ) {
 
     companion object {
+        private val xrayLogLock = Any()
+        private val xrayLogRing = ArrayDeque<String>(256)
+        private const val MAX_XRAY_LOG_LINES = 400
+
+        @Volatile
+        var lastGeneratedConfigJson: String = ""
+            private set
+
+        @Volatile
+        var lastStartErrorDetail: String = ""
+            private set
+
+        @Volatile
+        var lastXrayExitCode: Int = Int.MIN_VALUE
+            private set
+
+        fun appendXrayLog(line: String) {
+            val ts = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
+            val entry = "$ts | $line"
+            synchronized(xrayLogLock) {
+                xrayLogRing.addLast(entry)
+                while (xrayLogRing.size > MAX_XRAY_LOG_LINES) xrayLogRing.removeFirst()
+            }
+        }
+
+        fun recentXrayLogs(): List<String> = synchronized(xrayLogLock) { xrayLogRing.toList() }
+
         fun findXrayBinary(context: Context): File? {
             val nativeDir = context.applicationInfo.nativeLibraryDir ?: return null
             val bin = File(nativeDir, "libxray.so")
@@ -287,14 +314,21 @@ class VlessXrayEngine(
         return try {
             val cfgFile = File(context.cacheDir, "xray_active.json")
             val sysDns = WifiProfileMonitor.getUnderlyingIpv4DnsServers(context)
-            AppSettings.logI("VLESS", "DNS оператора для прямых/.ru: ${sysDns.ifEmpty { listOf("77.88.8.8") }.joinToString(",")}")
+            val preResolvedIp = resolveServerHostIpv4(node.host)
+            AppSettings.logI(
+                "VLESS",
+                "Запуск Xray #${idx + 1}: ${node.name} (${node.host}:${node.port}, resolved=$preResolvedIp, proto=${node.protocol}/${node.network}/${node.security}, sni=${node.sni}, sysDns=${sysDns.joinToString(",")})"
+            )
             val json = VlessCatalog.buildSingleRunConfigJson(
                 node = node,
                 socksPort = VlessCatalog.LOCAL_VLESS_SOCKS_PORT,
                 bypassRuDirect = bypassRuDirect,
-                systemDnsIps = sysDns
+                systemDnsIps = sysDns,
+                preResolvedHostIp = preResolvedIp
             )
+            lastGeneratedConfigJson = json
             cfgFile.writeText(json)
+            appendXrayLog("=== LAUNCH #${idx + 1} ${node.host}:${node.port} (${node.network}/${node.security} sni=${node.sni}) ===")
 
             val pb = ProcessBuilder(bin.absolutePath, "run", "-c", cfgFile.absolutePath)
             pb.directory(context.cacheDir)
@@ -308,23 +342,31 @@ class VlessXrayEngine(
                 try {
                     proc.inputStream.bufferedReader().useLines { lines ->
                         for (l in lines) {
-                            if (lastLines.size > 12) lastLines.removeAt(0)
+                            appendXrayLog(l)
+                            if (lastLines.size > 20) lastLines.removeAt(0)
                             lastLines.add(l)
-                            if (l.contains("Failed", ignoreCase = true) || l.contains("error", ignoreCase = true)) {
-                                AppSettings.logW("XRAY", l.take(180))
+                            if (l.contains("Failed", ignoreCase = true) || l.contains("error", ignoreCase = true) || l.contains("rejected", ignoreCase = true)) {
+                                AppSettings.logW("XRAY", l.take(220))
                             }
                         }
                     }
+                    val ec = try { proc.waitFor() } catch (_: Exception) { -999 }
+                    lastXrayExitCode = ec
+                    appendXrayLog("=== XRAY EXITED code=$ec ===")
                 } catch (_: Exception) {
                 }
             }
 
-            val ready = awaitSocksPortOpen(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, proc, timeoutMs = 4000L)
+            val ready = awaitSocksPortOpen(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, proc, timeoutMs = 4500L)
             if (!ready) {
+                val tail = lastLines.takeLast(3).joinToString(" | ").take(180)
+                    .ifBlank { "порт :${VlessCatalog.LOCAL_VLESS_SOCKS_PORT} не открылся (alive=${proc.isAlive})" }
+                lastStartErrorDetail = tail
+                AppSettings.logE("XRAY", "Xray не поднялся: $tail")
                 killCurrentProcess()
-                val tail = lastLines.lastOrNull()?.take(90) ?: "порт :${VlessCatalog.LOCAL_VLESS_SOCKS_PORT} не открылся"
                 return false to tail
             }
+            lastStartErrorDetail = ""
 
             activeNode = node
             activeIdx = idx
@@ -506,6 +548,18 @@ class VlessXrayEngine(
             offset = end
         }
         return null
+    }
+
+    private fun resolveServerHostIpv4(host: String): String {
+        val h = host.trim()
+        if (h.matches(Regex("^\d+\.\d+\.\d+\.\d+$")) || h.contains(':')) return ""
+        return try {
+            val net = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
+            val addrs = if (net != null) net.getAllByName(h) else java.net.InetAddress.getAllByName(h)
+            addrs.filterIsInstance<java.net.Inet4Address>().firstOrNull()?.hostAddress.orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     private fun quickTcpCheck(host: String, port: Int, timeoutMs: Int): Int {

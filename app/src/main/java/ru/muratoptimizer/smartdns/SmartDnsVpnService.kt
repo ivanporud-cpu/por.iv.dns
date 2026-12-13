@@ -410,6 +410,9 @@ class SmartDnsVpnService : VpnService() {
         try {
             val id = WifiProfileMonitor.queryCurrentNetwork(this, caps)
             if (id.kind == ActiveNetKind.NONE) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                try { setUnderlyingNetworks(null) } catch (_: Exception) {}
+            }
 
             // 1. Автопереключение профиля провайдера
             val matched = when (id.kind) {
@@ -566,6 +569,9 @@ class SmartDnsVpnService : VpnService() {
             VpnStateBus.setRunning(false, error = "Не удалось запустить локальный DNS 127.0.0.1:1053")
             stopVpn(stopServiceSelf = true)
             return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+            try { setUnderlyingNetworks(null) } catch (_: Exception) {}
         }
         localDnsServer = dnsSrv
         tunInterface = pfd

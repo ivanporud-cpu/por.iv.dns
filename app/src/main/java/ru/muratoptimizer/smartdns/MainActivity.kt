@@ -4338,7 +4338,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun exportReport(isFullDiagLog: Boolean, triggerBtn: TextView, origLabel: String) {
         triggerBtn.isEnabled = false
-        triggerBtn.text = "Сохранение…"
+        triggerBtn.text = if (isFullDiagLog) "Диагностика…" else "Сохранение…"
 
         val cfgSnap = settings
         uiScope.launch {
