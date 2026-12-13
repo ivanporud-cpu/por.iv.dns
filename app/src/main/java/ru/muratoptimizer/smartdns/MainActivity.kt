@@ -442,6 +442,7 @@ class MainActivity : AppCompatActivity() {
     }
     private val fullAutoSetupCancelFlag = AtomicBoolean(false)
     private var wifiMonitor: WifiProfileMonitor? = null
+    private var activeNetToast: Toast? = null
     private var currentNetworkIdentity: ActiveNetworkIdentity = ActiveNetworkIdentity(ActiveNetKind.NONE)
     private val promptedUnknownSsids = HashSet<String>()
     private var unknownWifiDialogShowing: Boolean = false
@@ -2683,8 +2684,40 @@ class MainActivity : AppCompatActivity() {
         tvWifiBindState.text = if (totalBound > 0) "Wi-Fi: $totalBound ›" else "НАСТРОИТЬ ›"
     }
 
+    private fun showNetSwitchToast(text: String, duration: Int = Toast.LENGTH_SHORT) {
+        try { activeNetToast?.cancel() } catch (_: Exception) {}
+        val t = Toast.makeText(this, text, duration)
+        activeNetToast = t
+        t.show()
+    }
+
     private fun onActiveNetworkChanged(netId: ActiveNetworkIdentity, fromUserAction: Boolean) {
         currentNetworkIdentity = netId
+
+        // Если фоновый VPN-сервис уже переключил профиль или БС/VLESS — синхронизируем UI без повторного перезапуска
+        val diskSettings = AppSettings.load(this)
+        val bgChangedProfile = diskSettings.activeProfileId != settings.activeProfileId
+        val bgChangedVless = diskSettings.vlessEnabled != settings.vlessEnabled
+        if (bgChangedProfile || bgChangedVless) {
+            settings = diskSettings
+            profiles = AppSettings.loadProfiles(this)
+            if (bgChangedProfile) {
+                aiResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.AI), aiSortMode)
+                webResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.WEB), webSortMode)
+                dpiResults = DpiCatalog.sortDpiResults(AppSettings.loadDpiScanResults(this), dpiSortMode == StrategySortMode.BY_PING)
+                tgBots = AppSettings.loadTelegramBots(this)
+                tgSocksPool = AppSettings.loadTelegramSocksPool(this)
+                tgMtprotoPool = AppSettings.loadTelegramMtprotoPool(this)
+                renderProfileSpinner()
+                renderDnsScanTab(StrategyScope.AI, selectActive = true)
+                renderDnsScanTab(StrategyScope.WEB, selectActive = true)
+                renderDpiScanTab(selectActive = true)
+                renderTelegramTab()
+            }
+            renderSettings()
+            renderVlessTab(selectActive = true)
+            updateServiceStatusTiles()
+        }
         renderWifiStatusLine()
 
         // Даже если имя Wi-Fi скрыто без разрешения геолокации, авто-переключение БС (Wi-Fi=ВЫКЛ, Мобильная=ВКЛ) и Wi-Fi синк работают!
@@ -2715,7 +2748,9 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     AppSettings.logI("WIFI", "Обнаружен Wi-Fi «$ssid» — автопереключение на профиль «${matched.name}»")
                     switchToProfile(matched.id, silentToast = true, isManual = false)
-                    Toast.makeText(this, "📶 Wi-Fi «$ssid» → профиль «${matched.name}»", Toast.LENGTH_LONG).show()
+                    showNetSwitchToast("📶 Wi-Fi «$ssid» → профиль «${matched.name}»", Toast.LENGTH_SHORT)
+                } else if (bgChangedProfile && matched.id == settings.activeProfileId) {
+                    showNetSwitchToast("📶 Wi-Fi «$ssid» → профиль «${matched.name}»", Toast.LENGTH_SHORT)
                 }
             } else if (!fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning && !dpiVideoScanRunning &&
                 !unknownWifiDialogShowing && AppSettings.isInitialAutoSetupDone(this)
@@ -2733,10 +2768,11 @@ class MainActivity : AppCompatActivity() {
             ) {
                 AppSettings.logI("WIFI", "Переход на мобильную сеть — автопереключение на профиль «${mob.name}»")
                 switchToProfile(mob.id, silentToast = true, isManual = false)
-                Toast.makeText(this, "📱 Мобильная сеть → профиль «${mob.name}»", Toast.LENGTH_SHORT).show()
+                showNetSwitchToast("📱 Мобильная сеть → профиль «${mob.name}»", Toast.LENGTH_SHORT)
+            } else if (bgChangedProfile && mob != null && mob.id == settings.activeProfileId) {
+                showNetSwitchToast("📱 Мобильная сеть → профиль «${mob.name}»", Toast.LENGTH_SHORT)
             }
         }
-
     }
 
     private fun showNewWifiProfileDialog(ssid: String) {

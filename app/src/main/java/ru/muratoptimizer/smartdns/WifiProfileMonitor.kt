@@ -9,9 +9,11 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
-import java.net.Inet4Address
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
+import java.net.Inet4Address
 
 enum class ActiveNetKind {
     WIFI,
@@ -48,40 +50,87 @@ data class ActiveNetworkIdentity(
 class WifiProfileMonitor(private val context: Context) {
 
     private var callback: ConnectivityManager.NetworkCallback? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingEmitRunnable: Runnable? = null
 
-    fun start(onChanged: (ActiveNetworkIdentity) -> Unit) {
+    @Volatile
+    private var lastEmittedIdentity: ActiveNetworkIdentity? = null
+
+    @Volatile
+    private var latestWifiHintCaps: NetworkCapabilities? = null
+
+    fun start(debounceMs: Long = DEFAULT_SWITCH_DEBOUNCE_MS, onChanged: (ActiveNetworkIdentity) -> Unit) {
         stop()
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+
+        fun scheduleSettledCheck() {
+            mainHandler.post {
+                pendingEmitRunnable?.let { mainHandler.removeCallbacks(it) }
+                val task = Runnable {
+                    pendingEmitRunnable = null
+                    if (callback == null) return@Runnable
+                    val settled = queryCurrentNetwork(context, latestWifiHintCaps)
+                    if (settled.kind != ActiveNetKind.WIFI) {
+                        latestWifiHintCaps = null
+                    }
+                    if (settled != lastEmittedIdentity) {
+                        lastEmittedIdentity = settled
+                        onChanged(settled)
+                    }
+                }
+                pendingEmitRunnable = task
+                mainHandler.postDelayed(task, debounceMs.coerceAtLeast(300L))
+            }
+        }
+
         val cb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
                 override fun onAvailable(network: Network) {
-                    onChanged(queryCurrentNetwork(context, cm.getNetworkCapabilities(network)))
+                    val caps = try { cm.getNetworkCapabilities(network) } catch (_: Exception) { null }
+                    if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    ) {
+                        latestWifiHintCaps = caps
+                        rememberWifiSsidFromCaps(caps)
+                    }
+                    scheduleSettledCheck()
                 }
 
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                        onChanged(extractIdentity(context, caps))
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        latestWifiHintCaps = caps
+                        rememberWifiSsidFromCaps(caps)
                     }
+                    scheduleSettledCheck()
                 }
 
                 override fun onLost(network: Network) {
-                    onChanged(queryCurrentNetwork(context, null))
+                    scheduleSettledCheck()
                 }
             }
         } else {
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    onChanged(queryCurrentNetwork(context, cm.getNetworkCapabilities(network)))
+                    val caps = try { cm.getNetworkCapabilities(network) } catch (_: Exception) { null }
+                    if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    ) {
+                        latestWifiHintCaps = caps
+                    }
+                    scheduleSettledCheck()
                 }
 
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                        onChanged(extractIdentity(context, caps))
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        latestWifiHintCaps = caps
                     }
+                    scheduleSettledCheck()
                 }
 
                 override fun onLost(network: Network) {
-                    onChanged(queryCurrentNetwork(context, null))
+                    scheduleSettledCheck()
                 }
             }
         }
@@ -96,10 +145,16 @@ class WifiProfileMonitor(private val context: Context) {
         } catch (e: Exception) {
             AppSettings.logW("WIFI", "Не удалось зарегистрировать WifiProfileMonitor: ${e.message}")
         }
-        onChanged(queryCurrentNetwork(context, null))
+
+        // Начальное состояние отдаём сразу без задержки (запоминаем, чтобы не было дубля через 2.5с)
+        val initial = queryCurrentNetwork(context, latestWifiHintCaps)
+        lastEmittedIdentity = initial
+        onChanged(initial)
     }
 
     fun stop() {
+        pendingEmitRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingEmitRunnable = null
         val cb = callback ?: return
         callback = null
         try {
@@ -110,6 +165,11 @@ class WifiProfileMonitor(private val context: Context) {
     }
 
     companion object {
+        const val DEFAULT_SWITCH_DEBOUNCE_MS = 2500L
+
+        @Volatile
+        private var cachedWifiSsid: String = ""
+
         fun hasLocationPermission(context: Context): Boolean {
             return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
                 ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -119,6 +179,15 @@ class WifiProfileMonitor(private val context: Context) {
             val s = (raw ?: "").trim().trim('"').trim()
             if (s.isEmpty() || s.equals("<unknown ssid>", ignoreCase = true) || s == "0x") return ""
             return s
+        }
+
+        fun rememberWifiSsidFromCaps(caps: NetworkCapabilities?) {
+            if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val info = caps.transportInfo as? WifiInfo
+                val ssid = cleanSsid(info?.ssid)
+                if (ssid.isNotEmpty()) cachedWifiSsid = ssid
+            }
         }
 
         fun extractIdentity(context: Context, caps: NetworkCapabilities?): ActiveNetworkIdentity {
@@ -132,6 +201,11 @@ class WifiProfileMonitor(private val context: Context) {
                     }
                     if (ssid.isEmpty()) {
                         ssid = readWifiManagerSsid(context)
+                    }
+                    if (ssid.isEmpty()) {
+                        ssid = cachedWifiSsid
+                    } else {
+                        cachedWifiSsid = ssid
                     }
                     ActiveNetworkIdentity(ActiveNetKind.WIFI, ssid)
                 }
@@ -155,22 +229,33 @@ class WifiProfileMonitor(private val context: Context) {
             }
         }
 
+        /**
+         * Всегда вычисляет приоритетную активную физическую сеть из cm.allNetworks
+         * в строгом порядке: Wi-Fi -> Ethernet -> Mobile.
+         * Это полностью исключает «дребезг», когда на активном Wi-Fi фоновый коллбек
+         * от сотовой сети (Mobile data always active / смена вышки) ложно переключал профиль на Mobile!
+         */
+        @Suppress("DEPRECATION")
         fun queryCurrentNetwork(context: Context, hintCaps: NetworkCapabilities? = null): ActiveNetworkIdentity {
-            if (hintCaps != null && !hintCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                val id = extractIdentity(context, hintCaps)
-                if (id.kind != ActiveNetKind.NONE) return id
+            if (hintCaps != null && !hintCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                hintCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            ) {
+                rememberWifiSsidFromCaps(hintCaps)
             }
-            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return ActiveNetworkIdentity(ActiveNetKind.NONE)
-            // Ищем сначала активную не-VPN сеть (приоритет Wi-Fi -> Ethernet -> Mobile)
-            var foundMobile = false
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+                ?: return ActiveNetworkIdentity(ActiveNetKind.NONE)
+
+            var wifiCaps: NetworkCapabilities? = null
             var foundEthernet = false
+            var foundMobile = false
             try {
                 for (net in cm.allNetworks) {
                     val caps = cm.getNetworkCapabilities(net) ?: continue
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
                     if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                        return extractIdentity(context, caps)
+                        wifiCaps = caps
+                        break
                     }
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
                         foundEthernet = true
@@ -181,19 +266,27 @@ class WifiProfileMonitor(private val context: Context) {
                 }
             } catch (_: Exception) {
             }
-            return when {
-                foundEthernet -> ActiveNetworkIdentity(ActiveNetKind.ETHERNET)
-                foundMobile -> ActiveNetworkIdentity(ActiveNetKind.MOBILE)
-                else -> ActiveNetworkIdentity(ActiveNetKind.NONE)
+
+            if (wifiCaps != null) {
+                // Если hintCaps тоже Wi-Fi (с FLAG_INCLUDE_LOCATION_INFO), сначала пробуем извлечь SSID оттуда
+                val preferredWifiCaps = if (hintCaps != null &&
+                    !hintCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    hintCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                ) hintCaps else wifiCaps
+                return extractIdentity(context, preferredWifiCaps)
             }
+            cachedWifiSsid = ""
+            if (foundEthernet) return ActiveNetworkIdentity(ActiveNetKind.ETHERNET)
+            if (foundMobile) return ActiveNetworkIdentity(ActiveNetKind.MOBILE)
+
+            // Фолбэк на hintCaps, только если allNetworks оказался пустым
+            if (hintCaps != null && !hintCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                val id = extractIdentity(context, hintCaps)
+                if (id.kind != ActiveNetKind.NONE) return id
+            }
+            return ActiveNetworkIdentity(ActiveNetKind.NONE)
         }
 
-        /**
-         * Читает реальные IPv4 DNS-серверы активной физической сети (мобильного оператора или Wi-Fi)
-         * из LinkProperties, исключая наш виртуальный VPN DNS (10.215.0.2/3) и loopback.
-         * Критично при мобильных «белых списках», когда 77.88.8.8 / 1.1.1.1 / 8.8.8.8 заблокированы,
-         * а резолвит только собственный DNS оператора связи!
-         */
         @Suppress("DEPRECATION")
         fun getUnderlyingIpv4DnsServers(context: Context): List<String> {
             val cm = context.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
@@ -231,10 +324,6 @@ class WifiProfileMonitor(private val context: Context) {
             }
         }
 
-        /**
-         * Возвращает активную физическую не-VPN сеть (Wi-Fi / Ethernet / Mobile) для прямого
-         * нативного резолва через Android netd (Network.getAllByName), работающего на IPv4, IPv6-only и 464XLAT.
-         */
         @Suppress("DEPRECATION")
         fun getActiveUnderlyingNetwork(context: Context): Network? {
             val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null

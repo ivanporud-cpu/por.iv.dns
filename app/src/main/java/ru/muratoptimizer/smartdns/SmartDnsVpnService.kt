@@ -64,6 +64,11 @@ class SmartDnsVpnService : VpnService() {
     private val writeLock = Any()
     private var wakeReceiver: BroadcastReceiver? = null
     private var defaultNetCallback: ConnectivityManager.NetworkCallback? = null
+    private var pendingBgNetChange: Runnable? = null
+    @Volatile
+    private var latestBgWifiCaps: NetworkCapabilities? = null
+    @Volatile
+    private var lastHandledBgNetIdentity: ActiveNetworkIdentity? = null
     @Volatile
     private var lastWakeRefreshMs: Long = 0L
 
@@ -297,6 +302,7 @@ class SmartDnsVpnService : VpnService() {
     private fun startVpn() {
         var cfg = currentSettings ?: AppSettings.load(this)
         val netId = WifiProfileMonitor.queryCurrentNetwork(this)
+        lastHandledBgNetIdentity = netId
         val effectiveVless = AppSettings.resolveEffectiveVlessForNetwork(this, cfg, netId.kind)
         if (effectiveVless != cfg.vlessEnabled) {
             AppSettings.logI("VLESS_AUTO", "Авторежим БС при старте (${netId.displayLabel()}): vless=${effectiveVless}")
@@ -351,32 +357,42 @@ class SmartDnsVpnService : VpnService() {
                     object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
                         override fun onAvailable(network: Network) {
                             val caps = try { cm?.getNetworkCapabilities(network) } catch (_: Exception) { null }
-                            handleBackgroundNetworkChange(caps, "NETWORK_AVAILABLE")
+                            if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            ) {
+                                latestBgWifiCaps = caps
+                                WifiProfileMonitor.rememberWifiSsidFromCaps(caps)
+                            }
+                            scheduleDebouncedBackgroundNetworkChange("NETWORK_AVAILABLE")
                         }
 
                         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                                handleBackgroundNetworkChange(caps, "NETWORK_CAPS")
+                            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                                latestBgWifiCaps = caps
+                                WifiProfileMonitor.rememberWifiSsidFromCaps(caps)
                             }
+                            scheduleDebouncedBackgroundNetworkChange("NETWORK_CAPS")
                         }
 
                         override fun onLost(network: Network) {
-                            reloadHandler.postDelayed({
-                                handleBackgroundNetworkChange(null, "NETWORK_LOST")
-                            }, 800L)
+                            scheduleDebouncedBackgroundNetworkChange("NETWORK_LOST")
                         }
                     }
                 } else {
                     object : ConnectivityManager.NetworkCallback() {
                         override fun onAvailable(network: Network) {
                             val caps = try { cm?.getNetworkCapabilities(network) } catch (_: Exception) { null }
-                            handleBackgroundNetworkChange(caps, "NETWORK_AVAILABLE")
+                            if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            ) {
+                                latestBgWifiCaps = caps
+                            }
+                            scheduleDebouncedBackgroundNetworkChange("NETWORK_AVAILABLE")
                         }
 
                         override fun onLost(network: Network) {
-                            reloadHandler.postDelayed({
-                                handleBackgroundNetworkChange(null, "NETWORK_LOST")
-                            }, 800L)
+                            scheduleDebouncedBackgroundNetworkChange("NETWORK_LOST")
                         }
                     }
                 }
@@ -392,6 +408,9 @@ class SmartDnsVpnService : VpnService() {
     }
 
     private fun unregisterWakeAndNetworkWatchers() {
+        pendingBgNetChange?.let { reloadHandler.removeCallbacks(it) }
+        pendingBgNetChange = null
+        latestBgWifiCaps = null
         wakeReceiver?.let {
             try { unregisterReceiver(it) } catch (_: Exception) {}
         }
@@ -406,14 +425,43 @@ class SmartDnsVpnService : VpnService() {
         defaultNetCallback = null
     }
 
-    private fun handleBackgroundNetworkChange(caps: NetworkCapabilities?, reason: String) {
+    /**
+     * Антидребезг фоновой смены сети (2.5 секунды):
+     * ждём стабилизации Android ConnectivityManager (Wi-Fi <-> 4G/5G), чтобы профиль и БС/VLESS
+     * переключались ровно один раз без каскадных перезапусков туннеля.
+     */
+    private fun scheduleDebouncedBackgroundNetworkChange(reason: String) {
+        if (!running.get()) return
+        reloadHandler.post {
+            pendingBgNetChange?.let { reloadHandler.removeCallbacks(it) }
+            val task = Runnable {
+                pendingBgNetChange = null
+                applySettledBackgroundNetworkChange(reason)
+            }
+            pendingBgNetChange = task
+            reloadHandler.postDelayed(task, WifiProfileMonitor.DEFAULT_SWITCH_DEBOUNCE_MS)
+        }
+    }
+
+    private fun applySettledBackgroundNetworkChange(reason: String) {
         if (!running.get()) return
         try {
-            val id = WifiProfileMonitor.queryCurrentNetwork(this, caps)
+            val id = WifiProfileMonitor.queryCurrentNetwork(this, latestBgWifiCaps)
+            if (id.kind != ActiveNetKind.WIFI) {
+                latestBgWifiCaps = null
+            }
             if (id.kind == ActiveNetKind.NONE) return
+
+            val prevId = lastHandledBgNetIdentity
+            val networkActuallyChanged = prevId == null || prevId != id
+            lastHandledBgNetIdentity = id
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
                 try { setUnderlyingNetworks(null) } catch (_: Exception) {}
             }
+
+            val netKey = id.networkKey()
+            val autoSwitchBlocked = netKey.isNotEmpty() && AppSettings.isAutoSwitchBlockedForNetwork(this, netKey)
 
             // 1. Автопереключение профиля провайдера
             val matched = when (id.kind) {
@@ -421,9 +469,9 @@ class SmartDnsVpnService : VpnService() {
                 ActiveNetKind.MOBILE -> AppSettings.findMobileProfile(this)
                 else -> null
             }
-            val curId = currentSettings?.activeProfileId ?: AppSettings.getActiveProfileId(this)
+            val curId = AppSettings.getActiveProfileId(this)
             var needReload = false
-            if (matched != null && matched.id != curId) {
+            if (!autoSwitchBlocked && matched != null && matched.id != curId) {
                 AppSettings.logI("WIFI", "Автопереключение профиля в фоне (${id.displayLabel()}) → ${matched.name}")
                 AppSettings.switchProfile(this, matched.id)
                 needReload = true
@@ -450,6 +498,9 @@ class SmartDnsVpnService : VpnService() {
 
             if (needReload) {
                 reloadHandler.post { scheduleDebouncedTunnelRestart() }
+                return
+            }
+            if (!networkActuallyChanged) {
                 return
             }
         } catch (_: Exception) {
