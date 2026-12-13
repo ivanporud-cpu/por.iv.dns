@@ -354,6 +354,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rowUpdates: LinearLayout
     private lateinit var tvUpdateSub: TextView
     private lateinit var tvUpdateState: TextView
+    private lateinit var cardPrivateDnsWarning: LinearLayout
+    private lateinit var tvPrivateDnsWarnText: TextView
+    private lateinit var btnOpenPrivateDnsSettings: TextView
+    private lateinit var rowVlessAutoDetectWl: LinearLayout
+    private lateinit var tvVlessAutoDetectWlState: TextView
+    private lateinit var rowCatafoteAnim: LinearLayout
+    private lateinit var tvCatafoteAnimState: TextView
+    private lateinit var rowAnonymizeLogs: LinearLayout
+    private lateinit var tvAnonymizeLogsState: TextView
     private lateinit var rowLoggingToggle: LinearLayout
     private lateinit var tvLoggingSub: TextView
     private lateinit var tvLoggingState: TextView
@@ -468,7 +477,11 @@ class MainActivity : AppCompatActivity() {
     private val tileCarouselRunnable = object : Runnable {
         override fun run() {
             if (!tileCarouselRunning) return
-            if (activeTabIndex == 0 && !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning) {
+            val screenOn = try {
+                val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                pm?.isInteractive ?: true
+            } catch (_: Exception) { true }
+            if (screenOn && activeTabIndex == 0 && !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning) {
                 val keys = if (VpnStateBus.isRunning() && settings.vlessEnabled) ServiceTileProber.VLESS_CAROUSEL_KEYS else ServiceTileProber.CAROUSEL_KEYS
                 if (keys.isNotEmpty()) {
                     val key = keys[tileCarouselIndex % keys.size]
@@ -695,19 +708,8 @@ class MainActivity : AppCompatActivity() {
         speedHandler.removeCallbacks(speedTickRunnable)
         speedHandler.postDelayed(speedTickRunnable, 1000L)
         startTileCarousel()
-        if (::viewPowerShimmer.isInitialized) viewPowerShimmer.setAnimating(true)
-        val isTvResume = packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK) ||
-            resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        if (::serviceTiles.isInitialized) {
-            for (tv in serviceTiles.values) {
-                if (isTvResume) {
-                    tv.redShimmer?.setAnimating(false)
-                    tv.redShimmer?.visibility = View.GONE
-                } else if (tv.redShimmer?.visibility == View.VISIBLE) {
-                    tv.redShimmer.setAnimating(true)
-                }
-            }
-        }
+        applyCatafoteAnimPreference()
+        updatePrivateDnsWarning()
         updateScanWakeLockState()
     }
 
@@ -1081,6 +1083,15 @@ class MainActivity : AppCompatActivity() {
         rowUpdates = findViewById(R.id.rowUpdates)
         tvUpdateSub = findViewById(R.id.tvUpdateSub)
         tvUpdateState = findViewById(R.id.tvUpdateState)
+        cardPrivateDnsWarning = findViewById(R.id.cardPrivateDnsWarning)
+        tvPrivateDnsWarnText = findViewById(R.id.tvPrivateDnsWarnText)
+        btnOpenPrivateDnsSettings = findViewById(R.id.btnOpenPrivateDnsSettings)
+        rowVlessAutoDetectWl = findViewById(R.id.rowVlessAutoDetectWl)
+        tvVlessAutoDetectWlState = findViewById(R.id.tvVlessAutoDetectWlState)
+        rowCatafoteAnim = findViewById(R.id.rowCatafoteAnim)
+        tvCatafoteAnimState = findViewById(R.id.tvCatafoteAnimState)
+        rowAnonymizeLogs = findViewById(R.id.rowAnonymizeLogs)
+        tvAnonymizeLogsState = findViewById(R.id.tvAnonymizeLogsState)
         rowLoggingToggle = findViewById(R.id.rowLoggingToggle)
         tvLoggingSub = findViewById(R.id.tvLoggingSub)
         tvLoggingState = findViewById(R.id.tvLoggingState)
@@ -1694,6 +1705,43 @@ class MainActivity : AppCompatActivity() {
         }
         rowQuickTile.setOnClickListener { onQuickTileRowClicked() }
         rowUpdates.setOnClickListener { showUpdateMenuDialog() }
+        btnOpenPrivateDnsSettings.setOnClickListener {
+            try {
+                awaitingExternalResult = true
+                startActivity(Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS))
+            } catch (_: Exception) {
+                try {
+                    awaitingExternalResult = true
+                    startActivity(Intent(android.provider.Settings.ACTION_SETTINGS))
+                } catch (_: Exception) {}
+            }
+        }
+        rowVlessAutoDetectWl.setOnClickListener {
+            val next = !settings.vlessAutoDetectWhitelist
+            updateSettings(settings.copy(vlessAutoDetectWhitelist = next), reloadVpn = false)
+            renderSettings()
+            Toast.makeText(
+                this,
+                if (next) "Авто-детектор БС на LTE включён" else "Авто-детектор БС на LTE выключен",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        rowCatafoteAnim.setOnClickListener {
+            val next = !settings.catafoteAnimEnabled
+            updateSettings(settings.copy(catafoteAnimEnabled = next), reloadVpn = false)
+            renderSettings()
+            applyCatafoteAnimPreference()
+            Toast.makeText(
+                this,
+                if (next) "Анимация катафотов включена" else "Статичный режим (экономия батареи)",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        rowAnonymizeLogs.setOnClickListener {
+            val next = !settings.anonymizeLogs
+            updateSettings(settings.copy(anonymizeLogs = next), reloadVpn = false)
+            renderSettings()
+        }
         rowLoggingToggle.setOnClickListener {
             val next = !settings.loggingEnabled
             if (next) {
@@ -2357,6 +2405,9 @@ class MainActivity : AppCompatActivity() {
             "ВЫКЛ — только базовая проверка TLS (без автосмены по зависанию медиа)"
         }
         setToggleLabel(tvLoggingState, settings.loggingEnabled)
+        if (::tvVlessAutoDetectWlState.isInitialized) setToggleLabel(tvVlessAutoDetectWlState, settings.vlessAutoDetectWhitelist)
+        if (::tvCatafoteAnimState.isInitialized) setToggleLabel(tvCatafoteAnimState, settings.catafoteAnimEnabled)
+        if (::tvAnonymizeLogsState.isInitialized) setToggleLabel(tvAnonymizeLogsState, settings.anonymizeLogs)
         tvLoggingSub.text = if (settings.loggingEnabled) {
             "ВКЛ — запись DNS-запросов и событий для диагностики"
         } else {
@@ -2429,7 +2480,7 @@ class MainActivity : AppCompatActivity() {
         val isTvMode = packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK) ||
             resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
         tile.redShimmer?.let { sh ->
-            if (isTvMode) {
+            if (isTvMode || !settings.catafoteAnimEnabled) {
                 sh.setAnimating(false)
                 sh.visibility = View.GONE
             } else {
@@ -2785,12 +2836,34 @@ class MainActivity : AppCompatActivity() {
         renderWifiStatusLine()
 
         // Даже если имя Wi-Fi скрыто без разрешения геолокации, авто-переключение БС (Wi-Fi=ВЫКЛ, Мобильная=ВКЛ) и Wi-Fi синк работают!
+        updatePrivateDnsWarning()
         if (settings.vlessAutoNetworkSwitch && netId.kind != ActiveNetKind.NONE) {
-            val desiredVless = AppSettings.resolveEffectiveVlessForNetwork(this, settings, netId.kind)
-            if (desiredVless != settings.vlessEnabled) {
-                AppSettings.logI("VLESS_AUTO", "Сеть ${netId.displayLabel()} -> авторежим БС/VLESS: ${if (desiredVless) "ВКЛ" else "ВЫКЛ"}")
-                updateSettings(settings.copy(vlessEnabled = desiredVless), reloadVpn = VpnStateBus.isRunning())
-                renderVlessTab(selectActive = true)
+            if (netId.kind == ActiveNetKind.MOBILE && settings.vlessAutoDetectWhitelist && AppSettings.getVlessManualOverrideTransport(this).isEmpty()) {
+                uiScope.launch {
+                    val wlRes = withContext(Dispatchers.IO) {
+                        ru.muratoptimizer.smartdns.vless.WhitelistDetector.detectBlocking(this@MainActivity)
+                    }
+                    val desiredVless = when (wlRes) {
+                        ru.muratoptimizer.smartdns.vless.WhitelistDetector.Result.WHITELIST_DETECTED -> true
+                        ru.muratoptimizer.smartdns.vless.WhitelistDetector.Result.OPEN_INTERNET -> false
+                        ru.muratoptimizer.smartdns.vless.WhitelistDetector.Result.INCONCLUSIVE ->
+                            AppSettings.resolveEffectiveVlessForNetwork(this@MainActivity, settings, netId.kind)
+                    }
+                    if (desiredVless != settings.vlessEnabled) {
+                        AppSettings.logI("BS_DETECT", "LTE авто-детектор ($wlRes) -> БС/VLESS: ${if (desiredVless) "ВКЛ" else "ВЫКЛ"}")
+                        updateSettings(settings.copy(vlessEnabled = desiredVless), reloadVpn = VpnStateBus.isRunning())
+                        renderVlessTab(selectActive = true)
+                        PorivNetBsTileService.requestTileRefresh(this@MainActivity)
+                    }
+                }
+            } else {
+                val desiredVless = AppSettings.resolveEffectiveVlessForNetwork(this, settings, netId.kind)
+                if (desiredVless != settings.vlessEnabled) {
+                    AppSettings.logI("VLESS_AUTO", "Сеть ${netId.displayLabel()} -> авторежим БС/VLESS: ${if (desiredVless) "ВКЛ" else "ВЫКЛ"}")
+                    updateSettings(settings.copy(vlessEnabled = desiredVless), reloadVpn = VpnStateBus.isRunning())
+                    renderVlessTab(selectActive = true)
+                    PorivNetBsTileService.requestTileRefresh(this)
+                }
             }
         }
         if (netId.kind == ActiveNetKind.WIFI || netId.kind == ActiveNetKind.ETHERNET) {
@@ -3179,9 +3252,58 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyPowerShimmer(isRunning: Boolean) {
         if (!::viewPowerShimmer.isInitialized) return
-        viewPowerShimmer.visibility = View.VISIBLE
-        viewPowerShimmer.mode = if (isRunning) CatafoteWaveView.Mode.POWER_ON else CatafoteWaveView.Mode.POWER_OFF
+        if (!settings.catafoteAnimEnabled) {
+            viewPowerShimmer.setAnimating(false)
+            viewPowerShimmer.visibility = View.GONE
+        } else {
+            viewPowerShimmer.visibility = View.VISIBLE
+            viewPowerShimmer.mode = if (isRunning) CatafoteWaveView.Mode.POWER_ON else CatafoteWaveView.Mode.POWER_OFF
+            viewPowerShimmer.setAnimating(true)
+        }
         PorivNetWidgetProvider.requestUpdateAll(this)
+        PorivNetBsTileService.requestTileRefresh(this)
+    }
+
+    private fun applyCatafoteAnimPreference() {
+        val enabled = settings.catafoteAnimEnabled
+        if (::viewPowerShimmer.isInitialized) {
+            if (enabled) {
+                viewPowerShimmer.visibility = View.VISIBLE
+                viewPowerShimmer.setAnimating(true)
+            } else {
+                viewPowerShimmer.setAnimating(false)
+                viewPowerShimmer.visibility = View.GONE
+            }
+        }
+        val isTv = packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK) ||
+            resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        if (::serviceTiles.isInitialized) {
+            for (tv in serviceTiles.values) {
+                if (!enabled || isTv) {
+                    tv.redShimmer?.setAnimating(false)
+                    tv.redShimmer?.visibility = View.GONE
+                } else {
+                    tv.redShimmer?.visibility = View.VISIBLE
+                    tv.redShimmer?.setAnimating(true)
+                }
+            }
+        }
+    }
+
+    private fun updatePrivateDnsWarning() {
+        if (!::cardPrivateDnsWarning.isInitialized) return
+        val mode = try {
+            android.provider.Settings.Global.getString(contentResolver, "private_dns_mode").orEmpty().trim()
+        } catch (_: Exception) { "" }
+        val host = try {
+            android.provider.Settings.Global.getString(contentResolver, "private_dns_specifier").orEmpty().trim()
+        } catch (_: Exception) { "" }
+        if (mode.equals("hostname", ignoreCase = true) && host.isNotEmpty()) {
+            tvPrivateDnsWarnText.text = "⚠ Включён системный «Частный DNS» ($host) — может мешать локальному TUN"
+            cardPrivateDnsWarning.visibility = View.VISIBLE
+        } else {
+            cardPrivateDnsWarning.visibility = View.GONE
+        }
     }
 
     private fun renderRuntime(snap: VpnRuntimeSnapshot) {
@@ -4497,8 +4619,9 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     DiagLogger.buildJournalTxt(this@MainActivity, cfgSnap)
                 }
+                val finalTxt = if (cfgSnap.anonymizeLogs) LogExporter.anonymizeReport(txt) else txt
                 val prefix = if (isFullDiagLog) "porivnet_full_log" else "porivnet_dns_journal"
-                LogExporter.saveTextReport(this@MainActivity, prefix, txt)
+                LogExporter.saveTextReport(this@MainActivity, prefix, finalTxt)
             }
             triggerBtn.isEnabled = true
             triggerBtn.text = origLabel

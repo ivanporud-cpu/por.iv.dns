@@ -23,6 +23,19 @@ data class ExportResult(
 
 object LogExporter {
 
+
+    fun anonymizeReport(raw: String): String {
+        var out = raw
+        out = out.replace(Regex("""(Wi-Fi[:\s]+["«]?)([^"»\n,·|]+)"""), "$1[скрыто]")
+        out = out.replace(Regex("""(SSID[=:\s]+)([^\s,\n|;]+)""", RegexOption.IGNORE_CASE), "$1[скрыто]")
+        out = out.replace(Regex("""(привязан:\s*)([^\n]+)"""), "$1[скрыто]")
+        out = out.replace(Regex("""[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"""), "[uuid-скрыт]")
+        out = out.replace(Regex("""\b(com|ru|org|net|io|me)\.[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+\b""")) { m ->
+            if (m.value.startsWith("ru.muratoptimizer.")) m.value else "[app-скрыто]"
+        }
+        return "[ОБЕЗЛИЧЕННЫЙ ЛОГ: Wi-Fi, UUID и список приложений скрыты]\n\n$out"
+    }
+
     fun makeFileName(prefix: String): String {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         return "${prefix}_$stamp.txt"

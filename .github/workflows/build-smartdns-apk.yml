@@ -82,13 +82,31 @@ jobs:
               return 0
             fi
             local zfile="${TMP_XRAY}/${abi}.zip"
+            local used_asset="${zip_name}"
             if ! curl -fsSL "${BASE_URL}/${zip_name}" -o "$zfile"; then
               echo "Fallback asset for ${abi}: ${fallback_zip}"
+              used_asset="${fallback_zip}"
               curl -fsSL "${BASE_URL}/${fallback_zip}" -o "$zfile"
+            fi
+            local dgst_file="${TMP_XRAY}/${abi}.dgst"
+            if curl -fsSL "${BASE_URL}/${used_asset}.dgst" -o "$dgst_file"; then
+              local expected_sha
+              expected_sha=$(grep -iE "^SHA2-256=" "$dgst_file" | head -n 1 | cut -d'=' -f2 | tr -d ' \r\n')
+              local actual_sha
+              actual_sha=$(sha256sum "$zfile" | awk '{print $1}')
+              if [ -n "$expected_sha" ] && [ "$expected_sha" != "$actual_sha" ]; then
+                echo "ERROR: SHA-256 mismatch for ${used_asset}! expected=${expected_sha} actual=${actual_sha}"
+                exit 1
+              fi
+              echo "[OK] SHA-256 verified for ${used_asset}: ${actual_sha}"
+            else
+              echo "[WARN] .dgst not found for ${used_asset}, printing local SHA-256:"
+              sha256sum "$zfile"
             fi
             unzip -oj "$zfile" xray -d "${TMP_XRAY}/${abi}"
             mv "${TMP_XRAY}/${abi}/xray" "${dst_dir}/libxray.so"
             chmod 755 "${dst_dir}/libxray.so"
+            sha256sum "${dst_dir}/libxray.so"
             ls -lh "${dst_dir}/libxray.so"
           }
 
@@ -114,6 +132,10 @@ jobs:
           fi
 
       - name: Build Release APK (auto-increment version)
+        env:
+          SIGNING_STORE_PASS: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_PASS: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
         run: |
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew

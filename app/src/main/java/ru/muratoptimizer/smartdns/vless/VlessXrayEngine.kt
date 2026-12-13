@@ -338,12 +338,29 @@ class VlessXrayEngine(
                 "VLESS",
                 "Запуск Xray #${idx + 1}: ${node.name} (${node.host}:${node.port}, resolved=$preResolvedIp, proto=${node.protocol}/${node.network}/${node.security}, sni=${node.sni}, sysDns=${sysDns.joinToString(",")})"
             )
+            val hotBackups = reservePool
+                .filter { it.id != node.id }
+                .sortedWith(compareByDescending<VlessNode> { it.ok }.thenBy { it.effectivePingMs().takeIf { p -> p in 1..8999 } ?: 99999 })
+                .take(4)
+            val preMap = HashMap<String, String>()
+            if (preResolvedIp.isNotEmpty()) preMap[node.host] = preResolvedIp
+            for (bn in hotBackups) {
+                if (!preMap.containsKey(bn.host)) {
+                    val ip = resolveServerHostIpv4(bn.host)
+                    if (ip.isNotEmpty()) preMap[bn.host] = ip
+                }
+            }
+            if (hotBackups.isNotEmpty()) {
+                AppSettings.logI("VLESS", "Горячий резерв Xray (observatory/leastPing): +${hotBackups.size} узлов без перезапуска")
+            }
             val json = VlessCatalog.buildSingleRunConfigJson(
                 node = node,
                 socksPort = VlessCatalog.LOCAL_VLESS_SOCKS_PORT,
                 bypassRuDirect = bypassRuDirect,
                 systemDnsIps = sysDns,
-                preResolvedHostIp = preResolvedIp
+                preResolvedHostIp = preResolvedIp,
+                backupNodes = hotBackups,
+                preResolvedMap = preMap
             )
             lastGeneratedConfigJson = json
             cfgFile.writeText(json)
@@ -445,8 +462,17 @@ class VlessXrayEngine(
                         failoverToNext(bin, "потерян пинг (Watchdog)")
                     }
 
-                    // Если был 1-й пропуск — быстро перепроверяем через 3 сек, иначе штатный интервал 12 сек
-                    val sleepMs = if (consecutiveFails == 1) 3000L else 12_000L
+                    val screenOn = try {
+                        val pm = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                        pm?.isInteractive ?: true
+                    } catch (_: Exception) {
+                        true
+                    }
+                    val sleepMs = when {
+                        consecutiveFails == 1 -> 3000L
+                        !screenOn -> 50_000L
+                        else -> 12_000L
+                    }
                     Thread.sleep(sleepMs)
                 } catch (_: InterruptedException) {
                     break

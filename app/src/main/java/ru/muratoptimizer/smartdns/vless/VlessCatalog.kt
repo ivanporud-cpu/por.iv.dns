@@ -547,7 +547,9 @@ object VlessCatalog {
         bypassRuDirect: Boolean = true,
         systemDnsIps: List<String> = emptyList(),
         localNativeDnsPort: Int = 1053,
-        preResolvedHostIp: String = ""
+        preResolvedHostIp: String = "",
+        backupNodes: List<VlessNode> = emptyList(),
+        preResolvedMap: Map<String, String> = emptyMap()
     ): String {
         val root = JSONObject()
         root.put("log", JSONObject().put("loglevel", "info"))
@@ -562,9 +564,21 @@ object VlessCatalog {
         // 1. Хост VLESS-сервера + (если включено) российские/белосписочные домены резолвим через
         //    наш локальный мост 127.0.0.1:1053 (SmartDnsLocalDnsServer -> Android Network.getAllByName),
         //    который работает напрямую через netd мобильного оператора на IPv4, IPv6-only и 464XLAT!
+        val allProxyNodes = buildList {
+            add(node)
+            val seen = HashSet<String>().apply { add(node.id) }
+            for (bn in backupNodes) {
+                if (size >= 5) break
+                if (seen.add(bn.id)) add(bn)
+            }
+        }
+        val useHotStandby = allProxyNodes.size >= 2
+
         val directDomainsArr = JSONArray()
-        if (!isIpv4(node.host) && !node.host.contains(':')) {
-            directDomainsArr.put("full:${node.host}")
+        for (pn in allProxyNodes) {
+            if (!isIpv4(pn.host) && !pn.host.contains(':')) {
+                directDomainsArr.put("full:${pn.host}")
+            }
         }
         if (bypassRuDirect) {
             for (pat in RU_WHITELIST_DOMAIN_PATTERNS) {
@@ -609,8 +623,17 @@ object VlessCatalog {
             put("servers", dnsServers)
             put("queryStrategy", "UseIPv4")
         }
+        val hostsObj = JSONObject()
         if (!isIpv4(node.host) && !node.host.contains(':') && isIpv4(preResolvedHostIp)) {
-            dnsObj.put("hosts", JSONObject().put(node.host, preResolvedHostIp))
+            hostsObj.put(node.host, preResolvedHostIp)
+        }
+        for ((hName, hIp) in preResolvedMap) {
+            if (!isIpv4(hName) && !hName.contains(':') && isIpv4(hIp)) {
+                hostsObj.put(hName, hIp)
+            }
+        }
+        if (hostsObj.length() > 0) {
+            dnsObj.put("hosts", hostsObj)
         }
         root.put("dns", dnsObj)
 
@@ -642,7 +665,13 @@ object VlessCatalog {
         root.put("inbounds", inbounds)
 
         val outbounds = JSONArray()
-        outbounds.put(buildOutboundJson(node, "proxy"))
+        if (useHotStandby) {
+            allProxyNodes.forEachIndexed { idx, pn ->
+                outbounds.put(buildOutboundJson(pn, "proxy-$idx"))
+            }
+        } else {
+            outbounds.put(buildOutboundJson(node, "proxy"))
+        }
         outbounds.put(
             JSONObject().apply {
                 put("tag", "dns-out")
@@ -692,7 +721,7 @@ object VlessCatalog {
                 put("type", "field")
                 put("inboundTag", JSONArray().put("dns-module"))
                 put("ip", JSONArray().put("1.1.1.1/32").put("8.8.8.8/32"))
-                put("outboundTag", "proxy")
+                if (useHotStandby) put("balancerTag", "proxy-balancer") else put("outboundTag", "proxy")
             }
         )
         // 4. Прямой доступ к нашему локальному DNS-мосту 127.0.0.1:1053 и DNS оператора
@@ -735,13 +764,42 @@ object VlessCatalog {
                 }
             )
         }
-        root.put(
-            "routing",
-            JSONObject().apply {
-                put("domainStrategy", "AsIs")
-                put("rules", rules)
+        if (useHotStandby) {
+            root.put(
+                "observatory",
+                JSONObject().apply {
+                    put("subjectSelector", JSONArray().put("proxy-"))
+                    put("probeURL", "https://www.gstatic.com/generate_204")
+                    put("probeInterval", "30s")
+                    put("enableConcurrency", true)
+                }
+            )
+            rules.put(
+                JSONObject().apply {
+                    put("type", "field")
+                    put("network", "tcp,udp")
+                    put("balancerTag", "proxy-balancer")
+                }
+            )
+        }
+        val routingObj = JSONObject().apply {
+            put("domainStrategy", "AsIs")
+            put("rules", rules)
+            if (useHotStandby) {
+                put(
+                    "balancers",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("tag", "proxy-balancer")
+                            put("selector", JSONArray().put("proxy-"))
+                            put("strategy", JSONObject().put("type", "leastPing"))
+                            put("fallbackTag", "proxy-0")
+                        }
+                    )
+                )
             }
-        )
+        }
+        root.put("routing", routingObj)
         return root.toString()
     }
 

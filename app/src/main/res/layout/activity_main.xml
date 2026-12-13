@@ -369,6 +369,42 @@
                         android:textStyle="bold" />
                 </LinearLayout>
             </FrameLayout>
+
+            <!-- Предупреждение о системном Частном DNS -->
+            <LinearLayout
+                android:id="@+id/cardPrivateDnsWarning"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_tile_warn"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="10dp"
+                android:visibility="gone">
+                <TextView
+                    android:id="@+id/tvPrivateDnsWarnText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="⚠ Включён системный «Частный DNS» — может мешать локальному TUN"
+                    android:textColor="#FEF3C7"
+                    android:textSize="11.5sp" />
+                <TextView
+                    android:id="@+id/btnOpenPrivateDnsSettings"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_seg_idle"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:paddingHorizontal="10dp"
+                    android:paddingVertical="6dp"
+                    android:text="Настройки"
+                    android:textColor="#38BDF8"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
             <!-- Быстрое управление БС/VLESS и индикатор активного узла на Главной -->
             <LinearLayout
                 android:id="@+id/cardHomeVlessQuick"
@@ -3763,6 +3799,23 @@
                     </LinearLayout>
                 </LinearLayout>
 
+                
+                <LinearLayout android:id="@+id/rowVlessAutoDetectWl" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center_vertical" android:orientation="horizontal" android:padding="11dp">
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Авто-детектор БС на мобильной сети (LTE)" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Включает БС/VLESS только при активных белых списках" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                    </LinearLayout>
+                    <TextView android:id="@+id/tvVlessAutoDetectWlState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВКЛ" android:textColor="#34D399" android:textSize="12.5sp" android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout android:id="@+id/rowCatafoteAnim" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center_vertical" android:orientation="horizontal" android:padding="11dp">
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Анимация катафотов" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВЫКЛ — статичный режим для экономии заряда" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                    </LinearLayout>
+                    <TextView android:id="@+id/tvCatafoteAnimState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВКЛ" android:textColor="#34D399" android:textSize="12.5sp" android:textStyle="bold" />
+                </LinearLayout>
+
                 <LinearLayout android:id="@+id/rowQuickTile" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:orientation="vertical" android:padding="11dp">
                     <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Плитка в шторке быстрых настроек" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
                     <TextView android:id="@+id/tvQuickTileSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Добавить кнопку PorivNet рядом с Wi-Fi" android:textColor="@color/text_secondary" android:textSize="11sp" />
@@ -3809,6 +3862,25 @@
                     </LinearLayout>
                     <TextView android:id="@+id/tvLoggingState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВЫКЛ" android:textColor="@color/text_muted" android:textSize="12.5sp" android:textStyle="bold" />
                 </LinearLayout>
+                
+                <LinearLayout
+                    android:id="@+id/rowAnonymizeLogs"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_focus_item"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:padding="11dp">
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Обезличить лог при выгрузке" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Скрывает имя Wi-Fi, UUID и список приложений в ⬇ Лог" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                    </LinearLayout>
+                    <TextView android:id="@+id/tvAnonymizeLogsState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВЫКЛ" android:textColor="@color/text_muted" android:textSize="12.5sp" android:textStyle="bold" />
+                </LinearLayout>
+
                 <LinearLayout
                     android:id="@+id/layoutLogsContainer"
                     android:layout_width="match_parent"

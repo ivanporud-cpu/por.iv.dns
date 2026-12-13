@@ -110,7 +110,10 @@ data class SettingsSnapshot(
     val plusTgWsHttp80: Boolean = true,
     val plusTgWsFakeTlsDomain: String = "",
     val plusBlobsEnabled: Boolean = false,
-    val plusHostAutolearnEnabled: Boolean = false
+    val plusHostAutolearnEnabled: Boolean = false,
+    val vlessAutoDetectWhitelist: Boolean = true,
+    val catafoteAnimEnabled: Boolean = true,
+    val anonymizeLogs: Boolean = false
 ) {
     fun tgProxyModeEnum(): TelegramProxyMode = TelegramProxyMode.fromCode(tgProxyMode)
 
@@ -431,6 +434,9 @@ object AppSettings {
     private const val KEY_PLUS_TG_WS_FAKETLS = "plus_tg_ws_faketls_v1"
     private const val KEY_PLUS_BLOBS_ENABLED = "plus_blobs_enabled_v1"
     private const val KEY_PLUS_HOST_AUTOLEARN = "plus_host_autolearn_v1"
+    private const val KEY_VLESS_AUTO_DETECT_WL = "vless_auto_detect_wl_v1"
+    private const val KEY_CATAFOTE_ANIM = "catafote_anim_v1"
+    private const val KEY_ANONYMIZE_LOGS = "anonymize_logs_v1"
 
     val ANDROID_TELEMETRY_DIRECT = listOf(
         "play.googleapis.com",
@@ -681,7 +687,10 @@ object AppSettings {
             plusTgWsHttp80 = p.getBoolean(KEY_PLUS_TG_WS_HTTP80, true),
             plusTgWsFakeTlsDomain = (p.getString(KEY_PLUS_TG_WS_FAKETLS, "") ?: "").trim(),
             plusBlobsEnabled = p.getBoolean(KEY_PLUS_BLOBS_ENABLED, false),
-            plusHostAutolearnEnabled = p.getBoolean(KEY_PLUS_HOST_AUTOLEARN, false)
+            plusHostAutolearnEnabled = p.getBoolean(KEY_PLUS_HOST_AUTOLEARN, false),
+            vlessAutoDetectWhitelist = p.getBoolean(KEY_VLESS_AUTO_DETECT_WL, true),
+            catafoteAnimEnabled = p.getBoolean(KEY_CATAFOTE_ANIM, true),
+            anonymizeLogs = p.getBoolean(KEY_ANONYMIZE_LOGS, false)
         )
     }
 
@@ -750,6 +759,9 @@ object AppSettings {
             .putString(KEY_PLUS_TG_WS_FAKETLS, s.plusTgWsFakeTlsDomain.trim())
             .putBoolean(KEY_PLUS_BLOBS_ENABLED, s.plusBlobsEnabled)
             .putBoolean(KEY_PLUS_HOST_AUTOLEARN, s.plusHostAutolearnEnabled)
+            .putBoolean(KEY_VLESS_AUTO_DETECT_WL, s.vlessAutoDetectWhitelist)
+            .putBoolean(KEY_CATAFOTE_ANIM, s.catafoteAnimEnabled)
+            .putBoolean(KEY_ANONYMIZE_LOGS, s.anonymizeLogs)
             .apply()
         syncSettingsToActiveProfile(context, s)
     }

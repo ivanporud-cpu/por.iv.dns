@@ -118,6 +118,7 @@ class SmartDnsVpnService : VpnService() {
                         cancelPendingTunnelRestart()
                         updateNotification()
                         SmartDnsTileService.requestTileRefresh(this)
+        PorivNetBsTileService.requestTileRefresh(this)
         PorivNetWidgetProvider.requestUpdateAll(this)
                     }
                 }
@@ -480,7 +481,15 @@ class SmartDnsVpnService : VpnService() {
 
             // 2. Автопереключение БС/VLESS: Wi-Fi = ВЫКЛ, Мобильная сеть = ВКЛ
             val freshCfg = AppSettings.load(this)
-            val desiredVless = AppSettings.resolveEffectiveVlessForNetwork(this, freshCfg, id.kind)
+            var desiredVless = AppSettings.resolveEffectiveVlessForNetwork(this, freshCfg, id.kind)
+            if (id.kind == ActiveNetKind.MOBILE && freshCfg.vlessAutoDetectWhitelist && AppSettings.getVlessManualOverrideTransport(this).isEmpty()) {
+                val wlRes = ru.muratoptimizer.smartdns.vless.WhitelistDetector.detectBlocking(this)
+                if (wlRes == ru.muratoptimizer.smartdns.vless.WhitelistDetector.Result.WHITELIST_DETECTED) {
+                    desiredVless = true
+                } else if (wlRes == ru.muratoptimizer.smartdns.vless.WhitelistDetector.Result.OPEN_INTERNET) {
+                    desiredVless = false
+                }
+            }
             if (desiredVless != freshCfg.vlessEnabled) {
                 AppSettings.logI(
                     "VLESS_AUTO",
@@ -852,6 +861,7 @@ class SmartDnsVpnService : VpnService() {
             VpnStateBus.setRunning(true, dpiActive = true, banner = cfg.activeEngineSummary())
             updateNotification()
             SmartDnsTileService.requestTileRefresh(this)
+        PorivNetBsTileService.requestTileRefresh(this)
         PorivNetWidgetProvider.requestUpdateAll(this)
         }
     }
@@ -914,6 +924,7 @@ class SmartDnsVpnService : VpnService() {
         VpnStateBus.setRunning(true, dpiActive = false, banner = cfg.activeEngineSummary())
         updateNotification()
         SmartDnsTileService.requestTileRefresh(this)
+        PorivNetBsTileService.requestTileRefresh(this)
         PorivNetWidgetProvider.requestUpdateAll(this)
 
         val pool = Executors.newFixedThreadPool(16)
@@ -1005,6 +1016,7 @@ class SmartDnsVpnService : VpnService() {
         if (stopServiceSelf) {
             VpnStateBus.setRunning(false)
             SmartDnsTileService.requestTileRefresh(this)
+        PorivNetBsTileService.requestTileRefresh(this)
         PorivNetWidgetProvider.requestUpdateAll(this)
             try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
             stopSelf()
