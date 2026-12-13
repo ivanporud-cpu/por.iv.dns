@@ -99,7 +99,7 @@ object GithubUpdater {
         val req = Request.Builder()
             .url(apiUrl)
             .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "SmartDNS-AndroidTV/$currentVersion")
+            .header("User-Agent", "PorivNet-AndroidTV/$currentVersion")
             .get()
             .build()
 
@@ -195,14 +195,14 @@ object GithubUpdater {
             try { f.delete() } catch (_: Exception) {}
         }
 
-        val safeName = release.apkName.ifBlank { "SmartDNS_${release.tagName}.apk" }
+        val safeName = release.apkName.ifBlank { "PorivNet_${release.tagName}.apk" }
             .replace(Regex("[^A-Za-z0-9._-]"), "_")
         val outFile = File(updDir, safeName)
 
         DiagLogger.i("UPD", "Скачивание APK: ${release.apkUrl}")
         val req = Request.Builder()
             .url(release.apkUrl)
-            .header("User-Agent", "SmartDNS-AndroidTV/${BuildConfig.VERSION_NAME}")
+            .header("User-Agent", "PorivNet-AndroidTV/${BuildConfig.VERSION_NAME}")
             .get()
             .build()
 
@@ -253,7 +253,7 @@ object GithubUpdater {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (!context.packageManager.canRequestPackageInstalls()) {
                 DiagLogger.i("UPD", "Требуется разрешение «Установка неизвестных приложений»")
-                return InstallLaunchStatus.NEEDS_PERMISSION to "Разрешите установку обновлений для SmartDNS Bypass"
+                return InstallLaunchStatus.NEEDS_PERMISSION to "Разрешите установку обновлений для PorivNet"
             }
         }
         return try {

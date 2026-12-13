@@ -135,7 +135,7 @@ object ExtensionProtocolClient {
                 readTimeout = 6000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("User-Agent", "SmartDNS-ByeDPI/2.3")
+                setRequestProperty("User-Agent", "PorivNet/2.3")
             }
             val bodyStr = try {
                 conn.outputStream.use { it.write(payload.toByteArray(StandardCharsets.UTF_8)) }
@@ -571,7 +571,7 @@ object ExtensionProtocolClient {
             connectTimeout = 6500
             readTimeout = 8000
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "SmartDNS-ByeDPI/2.3")
+            setRequestProperty("User-Agent", "PorivNet/2.3")
             setRequestProperty("Accept", "application/json, */*")
             setRequestProperty("Accept-Encoding", "gzip")
             if (!sessionSecret.isNullOrBlank()) {
@@ -611,7 +611,7 @@ object ExtensionProtocolClient {
             readTimeout = 8000
             doOutput = true
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "SmartDNS-ByeDPI/2.3")
+            setRequestProperty("User-Agent", "PorivNet/2.3")
             setRequestProperty("Content-Type", "application/octet-stream")
             setRequestProperty("Accept", "application/octet-stream, application/json, */*")
             if (!sessionSecret.isNullOrBlank()) {

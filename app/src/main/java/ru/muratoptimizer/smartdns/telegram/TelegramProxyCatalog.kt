@@ -160,7 +160,7 @@ object TelegramProxyCatalog {
                 val req = Request.Builder()
                     .url(apiUrl)
                     .header("Accept", "application/vnd.github+json")
-                    .header("User-Agent", "SmartDNS-ByeDPI-BotDiscovery/2.1")
+                    .header("User-Agent", "PorivNet/2.1")
                     .get()
                     .build()
                 client.newCall(req).execute().use { resp ->
@@ -212,7 +212,7 @@ object TelegramProxyCatalog {
         return try {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "SmartDNS-ByeDPI/2.1")
+                .header("User-Agent", "PorivNet/2.1")
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->

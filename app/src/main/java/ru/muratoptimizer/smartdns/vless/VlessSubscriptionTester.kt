@@ -328,7 +328,7 @@ object VlessSubscriptionTester {
         return try {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "v2rayNG/1.9.16 (SmartDNS-ByeDPI)")
+                .header("User-Agent", "v2rayNG/1.9.16 (PorivNet)")
                 .header("Accept", "*/*")
                 .get()
                 .build()

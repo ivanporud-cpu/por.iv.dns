@@ -36,7 +36,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="SmartDNS + ByeDPI"
+                    android:text="PorivNet"
                     android:textColor="@color/text_primary"
                     android:textSize="17sp"
                     android:textStyle="bold" />
@@ -323,7 +323,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical">
-            <!-- Главная кнопка включения SMARTDNS -->
+            <!-- Главная кнопка включения PorivNet -->
             <LinearLayout
                 android:id="@+id/btnPower"
                 android:layout_width="match_parent"
@@ -338,7 +338,7 @@
                     android:id="@+id/ivPowerGlyph"
                     android:layout_width="36dp"
                     android:layout_height="36dp"
-                    android:contentDescription="SMARTDNS"
+                    android:contentDescription="PorivNet"
                     android:padding="2dp"
                     android:src="@drawable/ic_power" />
                 <TextView
@@ -347,7 +347,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginStart="12dp"
                     android:letterSpacing="0.06"
-                    android:text="SMARTDNS"
+                    android:text="PORIVNET"
                     android:textColor="@color/text_primary"
                     android:textSize="20sp"
                     android:textStyle="bold" />
@@ -3608,7 +3608,7 @@
 
                 <LinearLayout android:id="@+id/rowQuickTile" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:orientation="vertical" android:padding="11dp">
                     <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Плитка в шторке быстрых настроек" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
-                    <TextView android:id="@+id/tvQuickTileSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Добавить кнопку SmartDNS рядом с Wi-Fi" android:textColor="@color/text_secondary" android:textSize="11sp" />
+                    <TextView android:id="@+id/tvQuickTileSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Добавить кнопку PorivNet рядом с Wi-Fi" android:textColor="@color/text_secondary" android:textSize="11sp" />
                 </LinearLayout>
 
                 <LinearLayout android:id="@+id/rowUpdates" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center_vertical" android:orientation="horizontal" android:padding="11dp">

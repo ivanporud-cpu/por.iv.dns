@@ -466,7 +466,7 @@ object RemoteVpnServerCatalog {
             connectTimeout = timeoutMs
             readTimeout = timeoutMs
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "SmartDNS-ByeDPI/2.3")
+            setRequestProperty("User-Agent", "PorivNet/2.3")
             setRequestProperty("Accept", "application/json, text/plain, */*")
             setRequestProperty("Accept-Encoding", "gzip")
         }

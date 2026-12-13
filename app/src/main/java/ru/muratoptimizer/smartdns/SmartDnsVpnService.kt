@@ -586,7 +586,7 @@ class SmartDnsVpnService : VpnService() {
     private fun startSimultaneousDpiAndDns(cfg: SettingsSnapshot, gen: Int) {
         val effectiveMtu = if (cfg.vlessEnabled) 1500 else 8500
         val builder = Builder()
-            .setSession(if (cfg.vlessEnabled) "SmartDNS · VLESS БС" else "SmartDNS + ByeDPI")
+            .setSession(if (cfg.vlessEnabled) "PorivNet · VLESS БС" else "PorivNet")
             .setMtu(effectiveMtu)
             .addAddress(VIRTUAL_CLIENT_IP, 32)
             .addRoute("0.0.0.0", 0)
@@ -859,7 +859,7 @@ class SmartDnsVpnService : VpnService() {
      */
     private fun startDnsOnlyVpn(cfg: SettingsSnapshot, gen: Int) {
         val builder = Builder()
-            .setSession("SmartDNS Bypass")
+            .setSession("PorivNet")
             .setMtu(1500)
             .addAddress(VIRTUAL_CLIENT_IP, 32)
             .addDnsServer(VIRTUAL_DNS_1)
@@ -1067,7 +1067,7 @@ class SmartDnsVpnService : VpnService() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_smartdns)
-            .setContentTitle("${cfg.activeEngineSummary()} активен")
+            .setContentTitle("PorivNet · ${cfg.activeEngineSummary()}")
             .setContentText(sub)
             .setOngoing(true)
             .setContentIntent(openIntent)

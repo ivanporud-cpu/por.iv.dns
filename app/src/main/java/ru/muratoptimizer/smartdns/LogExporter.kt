@@ -54,7 +54,7 @@ object LogExporter {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                     put(MediaStore.Downloads.MIME_TYPE, "text/plain")
-                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SmartDNS")
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PorivNet")
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -66,11 +66,11 @@ object LogExporter {
                     values.clear()
                     values.put(MediaStore.Downloads.IS_PENDING, 0)
                     resolver.update(uri, values, null, null)
-                    DiagLogger.i("EXPORT", "Сохранён файл Download/SmartDNS/$fileName (${bytes.size} Б)")
+                    DiagLogger.i("EXPORT", "Сохранён файл Download/PorivNet/$fileName (${bytes.size} Б)")
                     return ExportResult(
                         ok = true,
                         fileName = fileName,
-                        displayPath = "Загрузки/SmartDNS/$fileName",
+                        displayPath = "Загрузки/PorivNet/$fileName",
                         shareFile = shareCopy,
                         sizeBytes = bytes.size
                     )
@@ -83,7 +83,7 @@ object LogExporter {
         // 3) Android 7–9 или прошивки ТВ без MediaStore.Downloads: пробуем внешнюю папку Downloads / app external dir
         try {
             @Suppress("DEPRECATION")
-            val pubDownloads = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "SmartDNS")
+            val pubDownloads = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PorivNet")
             if ((pubDownloads.exists() || pubDownloads.mkdirs()) && pubDownloads.canWrite()) {
                 val outFile = File(pubDownloads, fileName)
                 outFile.writeBytes(bytes)

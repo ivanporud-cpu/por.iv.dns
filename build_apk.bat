@@ -1,6 +1,6 @@
 @echo off
 setlocal
-echo Building SmartDNS Android & TV APK...
+echo Building PorivNet Android & TV APK...
 where gradle >nul 2>&1
 if %ERRORLEVEL%==0 (
     gradle assembleDebug

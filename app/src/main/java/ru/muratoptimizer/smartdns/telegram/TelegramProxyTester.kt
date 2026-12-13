@@ -415,7 +415,7 @@ object TelegramProxyTester {
                     try {
                         val req = Request.Builder()
                             .url(bot.url)
-                            .header("User-Agent", "SmartDNS-ByeDPI/2.2")
+                            .header("User-Agent", "PorivNet/2.2")
                             .get()
                             .build()
                         client.newCall(req).execute().use { resp ->
@@ -568,7 +568,7 @@ object TelegramProxyTester {
             try {
                 val req = Request.Builder()
                     .url(bot.url)
-                    .header("User-Agent", "SmartDNS-ByeDPI/2.1")
+                    .header("User-Agent", "PorivNet/2.1")
                     .get()
                     .build()
                 client.newCall(req).execute().use { resp ->

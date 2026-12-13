@@ -484,7 +484,7 @@ class MainActivity : AppCompatActivity() {
         if (res.resultCode == Activity.RESULT_OK) {
             SmartDnsVpnService.startService(this)
         } else {
-            Toast.makeText(this, "Нужно разрешить локальный VPN для работы SmartDNS + DPI", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Нужно разрешить локальный VPN для работы PorivNet", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -577,7 +577,7 @@ class MainActivity : AppCompatActivity() {
 
         AppSettings.logI(
             "APP",
-            "Открыт главный экран SmartDNS+DPI v${BuildConfig.VERSION_NAME} (TV=${isTelevision()}, engines=${settings.activeEngineSummary()}, wl=${settings.useAppWhitelist}(${settings.whitelistedApps.size}))"
+            "Открыт главный экран PorivNet v${BuildConfig.VERSION_NAME} (TV=${isTelevision()}, engines=${settings.activeEngineSummary()}, wl=${settings.useAppWhitelist}(${settings.whitelistedApps.size}))"
         )
         AppSettings.logNet(this, "APP_OPEN")
 
@@ -2343,9 +2343,9 @@ class MainActivity : AppCompatActivity() {
         rowQuickTile.visibility = if (isTelevision()) View.GONE else View.VISIBLE
         if (!isTelevision()) {
             tvQuickTileSub.text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                "Нажмите, чтобы добавить плитку SmartDNS в шторку в 1 клик"
+                "Нажмите, чтобы добавить плитку PorivNet в шторку в 1 клик"
             } else {
-                "Плитка «SmartDNS» готова — нажмите для инструкции"
+                "Плитка «PorivNet» готова — нажмите для инструкции"
             }
         }
 
@@ -3137,14 +3137,14 @@ class MainActivity : AppCompatActivity() {
                 }, 600L)
             }
             btnPower.setBackgroundResource(R.drawable.bg_power_on)
-            tvPowerTitle.text = if (settings.vlessEnabled) "VLESS · БС" else "SMARTDNS"
+            tvPowerTitle.text = if (settings.vlessEnabled) "PORIVNET · БС" else "PORIVNET"
             tvHeaderStatus.text = "● Активен · ${snap.activeModeBanner}$wlShort"
             tvHeaderStatus.setTextColor(Color.parseColor("#34D399"))
         } else {
             wasVpnRunningForTraffic = false
             wasVpnRunningForUpdate = false
             btnPower.setBackgroundResource(R.drawable.bg_power_off)
-            tvPowerTitle.text = if (settings.vlessEnabled) "VLESS · БС" else "SMARTDNS"
+            tvPowerTitle.text = if (settings.vlessEnabled) "PORIVNET · БС" else "PORIVNET"
             tvHeaderStatus.text = "Выключен · $engines"
             tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
         }
@@ -4424,7 +4424,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     DiagLogger.buildJournalTxt(this@MainActivity, cfgSnap)
                 }
-                val prefix = if (isFullDiagLog) "smartdns_dpi_full_log" else "smartdns_dns_journal"
+                val prefix = if (isFullDiagLog) "porivnet_full_log" else "porivnet_dns_journal"
                 LogExporter.saveTextReport(this@MainActivity, prefix, txt)
             }
             triggerBtn.isEnabled = true
@@ -4573,7 +4573,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showUpdateAvailableDialog(rel: ReleaseInfo) {
         val sizeMb = if (rel.apkSizeBytes > 0) String.format(Locale.US, " (%.1f МБ)", rel.apkSizeBytes / (1024.0 * 1024.0)) else ""
-        val notesPreview = rel.notes.take(400).ifBlank { "Улучшения SmartDNS + ByeDPI." }
+        val notesPreview = rel.notes.take(400).ifBlank { "Улучшения PorivNet." }
         val msg = "Найдена новая версия ${rel.tagName}$sizeMb\nТекущая версия: v${BuildConfig.VERSION_NAME}\n\n$notesPreview"
 
         val builder = AlertDialog.Builder(this, R.style.TvDarkDialog)
@@ -4701,7 +4701,7 @@ class MainActivity : AppCompatActivity() {
             autoStartBatteryStepDone = true
             Toast.makeText(
                 this,
-                "Разрешите работу без ограничений батареи для SmartDNS",
+                "Разрешите работу без ограничений батареи для PorivNet",
                 Toast.LENGTH_LONG
             ).show()
             try {
@@ -4721,7 +4721,7 @@ class MainActivity : AppCompatActivity() {
             autoStartOverlayStepDone = true
             Toast.makeText(
                 this,
-                "Включите «Поверх других окон» для SmartDNS (гарантирует автостарт на ТВ)",
+                "Включите «Поверх других окон» для PorivNet (гарантирует автостарт на ТВ)",
                 Toast.LENGTH_LONG
             ).show()
             try {
@@ -4823,9 +4823,9 @@ class MainActivity : AppCompatActivity() {
         val launched = SmartDnsTileService.requestPinTileIfSupported(this) { code ->
             runOnUiThread {
                 val msg = when (code) {
-                    1 -> "✓ Плитка «SmartDNS» добавлена в шторку быстрых настроек!"
+                    1 -> "✓ Плитка «PorivNet» добавлена в шторку быстрых настроек!"
                     2 -> "✓ Плитка «SmartDNS» уже есть в шторке."
-                    else -> "Свайпните шторку вниз → ✎ → перетащите «SmartDNS»."
+                    else -> "Свайпните шторку вниз → ✎ → перетащите «PorivNet»."
                 }
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 showNotice(msg, "#34D399")
@@ -4833,8 +4833,8 @@ class MainActivity : AppCompatActivity() {
         }
         if (launched) return
         AlertDialog.Builder(this, R.style.TvDarkDialog)
-            .setTitle("Значок SmartDNS в шторке")
-            .setMessage("1. Свайпните верхнюю шторку вниз дважды.\n2. Нажмите ✎ («Изменить»).\n3. Перетащите плитку «SmartDNS» наверх.")
+            .setTitle("Значок PorivNet в шторке")
+            .setMessage("1. Свайпните верхнюю шторку вниз дважды.\n2. Нажмите ✎ («Изменить»).\n3. Перетащите плитку «PorivNet» наверх.")
             .setPositiveButton("Понятно", null)
             .showTv()
     }

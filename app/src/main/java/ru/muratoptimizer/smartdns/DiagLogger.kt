@@ -80,10 +80,10 @@ object DiagLogger {
         val clean = msg.replace('\r', ' ').replace('\n', ' ')
         val line = "$ts [$level/$tag] $clean"
         when (level) {
-            "E" -> Log.e("SmartDNS-$tag", clean)
-            "W" -> Log.w("SmartDNS-$tag", clean)
-            "I" -> Log.i("SmartDNS-$tag", clean)
-            else -> Log.d("SmartDNS-$tag", clean)
+            "E" -> Log.e("PorivNet-$tag", clean)
+            "W" -> Log.w("PorivNet-$tag", clean)
+            "I" -> Log.i("PorivNet-$tag", clean)
+            else -> Log.d("PorivNet-$tag", clean)
         }
         val (tail, total) = synchronized(lock) {
             lines.addLast(line)
@@ -583,7 +583,7 @@ object DiagLogger {
                 try {
                     pRef.inputStream.bufferedReader().useLines { seq ->
                         for (ln in seq) {
-                            if (ln.contains("SmartDNS", true) ||
+                            if (ln.contains("PorivNet", true) || ln.contains("SmartDNS", true) ||
                                 ln.contains("XRAY", true) ||
                                 ln.contains("VLESS", true) ||
                                 ln.contains("HevTunnel", true) ||
@@ -772,7 +772,7 @@ object DiagLogger {
     fun buildJournalTxt(context: Context, settings: SettingsSnapshot): String {
         val entries = VpnStateBus.allJournalEntriesChronological()
         val sb = StringBuilder(maxOf(4096, entries.size * 96))
-        sb.append(buildHeader(context, settings, "ПОЛНЫЙ DNS-ЖУРНАЛ SmartDNS + ByeDPI"))
+        sb.append(buildHeader(context, settings, "ПОЛНЫЙ DNS-ЖУРНАЛ PorivNet"))
         appendDomainSummary(sb, entries)
         sb.append("\n--- ХРОНОЛОГИЯ DNS-ЗАПРОСОВ (${entries.size}) ---\n")
         if (entries.isEmpty()) {
@@ -796,7 +796,7 @@ object DiagLogger {
         val entries = VpnStateBus.allJournalEntriesChronological()
         val sb = StringBuilder(maxOf(32768, logLines.size * 110 + entries.size * 80))
 
-        sb.append(buildHeader(context, settings, "DEEP AI DIAGNOSTIC DUMP — SmartDNS + ByeDPI + Xray v${BuildConfig.VERSION_NAME}"))
+        sb.append(buildHeader(context, settings, "DEEP AI DIAGNOSTIC DUMP — PorivNet v${BuildConfig.VERSION_NAME}"))
 
         // 1. LIVE PROBES (прямо сейчас проверяем всю цепочку: OS DNS -> 1053 -> Direct TCP -> Xray SOCKS5 TCP & UDP DNS -> HTTPS!)
         sb.append("\n========================================================================\n")

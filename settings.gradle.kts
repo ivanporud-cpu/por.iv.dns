@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "SmartDNS_Android_TV"
+rootProject.name = "PorivNet_Android_TV"
 include(":app")

@@ -648,7 +648,7 @@ class SmartDnsResolver(
         val req = Request.Builder()
             .url(url)
             .header("Accept", "application/dns-message")
-            .header("User-Agent", "SmartDNS-AndroidTV/2.0")
+            .header("User-Agent", "PorivNet/2.0")
             .post(queryWire.toRequestBody(dnsMediaType))
             .build()
         return try {
@@ -675,7 +675,7 @@ class SmartDnsResolver(
         val req = Request.Builder()
             .url(provider.url)
             .header("Accept", "application/dns-message")
-            .header("User-Agent", "SmartDNS-AndroidTV/2.0")
+            .header("User-Agent", "PorivNet/2.0")
             .post(queryWire.toRequestBody(dnsMediaType))
             .build()
         val qHost = DnsCodec.parseQuestion(queryWire)?.qName ?: "?"

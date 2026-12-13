@@ -19,13 +19,13 @@ class SmartDnsTileService : TileService() {
 
     override fun onTileAdded() {
         super.onTileAdded()
-        DiagLogger.i("TILE", "Плитка SmartDNS добавлена в шторку быстрых настроек")
+        DiagLogger.i("TILE", "Плитка PorivNet добавлена в шторку быстрых настроек")
         syncTile()
     }
 
     override fun onTileRemoved() {
         super.onTileRemoved()
-        DiagLogger.i("TILE", "Плитка SmartDNS удалена из шторки быстрых настроек")
+        DiagLogger.i("TILE", "Плитка PorivNet удалена из шторки быстрых настроек")
     }
 
     override fun onStartListening() {
@@ -42,13 +42,13 @@ class SmartDnsTileService : TileService() {
     override fun onClick() {
         super.onClick()
         if (VpnStateBus.isRunning()) {
-            DiagLogger.i("TILE", "Выключение SmartDNS+DPI из шторки")
+            DiagLogger.i("TILE", "Выключение PorivNet из шторки")
             syncTile(activeOverride = false, subtitleOverride = "Выключаю…")
             SmartDnsVpnService.stopService(this)
         } else {
             val prep = try { VpnService.prepare(this) } catch (_: Exception) { null }
             if (prep == null) {
-                DiagLogger.i("TILE", "Включение SmartDNS+DPI из шторки")
+                DiagLogger.i("TILE", "Включение PorivNet из шторки")
                 syncTile(activeOverride = true, subtitleOverride = "Включаю…")
                 SmartDnsVpnService.startService(this)
             } else {
@@ -71,7 +71,7 @@ class SmartDnsTileService : TileService() {
         val tile = qsTile ?: return
         val active = activeOverride ?: VpnStateBus.isRunning()
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = "SmartDNS"
+        tile.label = "PorivNet"
         tile.icon = Icon.createWithResource(this, R.drawable.ic_tile_smartdns)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = subtitleOverride ?: if (active) {
@@ -99,7 +99,7 @@ class SmartDnsTileService : TileService() {
                 val sbm = context.getSystemService(StatusBarManager::class.java) ?: return false
                 sbm.requestAddTileService(
                     ComponentName(context, SmartDnsTileService::class.java),
-                    "SmartDNS",
+                    "PorivNet",
                     Icon.createWithResource(context, R.drawable.ic_tile_smartdns),
                     context.mainExecutor
                 ) { code -> onResult(code) }

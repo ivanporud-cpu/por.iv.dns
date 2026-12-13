@@ -196,7 +196,7 @@ object PlusBlobAndFlowsealManager {
     }
 
     private fun fetchBytes(url: String): ByteArray? = try {
-        httpClient.newCall(Request.Builder().url(url).header("User-Agent", "SmartDNS-Plus/2.6").get().build()).execute().use { r ->
+        httpClient.newCall(Request.Builder().url(url).header("User-Agent", "PorivNet/2.6").get().build()).execute().use { r ->
             if (r.isSuccessful) r.body?.bytes() else null
         }
     } catch (_: Exception) { null }

@@ -1,4 +1,4 @@
-name: Build SmartDNS + ByeDPI Android & TV APK
+name: Build PorivNet Android & TV APK
 
 on:
   push:
@@ -150,21 +150,21 @@ jobs:
           TGWS_CNT=$(unzip -l "$APK_SRC" | grep -c "libtgwsproxy.so" || true)
           echo "[INFO] Found $TGWS_CNT libtgwsproxy.so binaries inside APK"
           mkdir -p release_out
-          cp "$APK_SRC" "release_out/SmartDNS_Bypass_v${{ steps.ver.outputs.VERSION_NAME }}.apk"
+          cp "$APK_SRC" "release_out/PorivNet_v${{ steps.ver.outputs.VERSION_NAME }}.apk"
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SmartDNS_Bypass_v${{ steps.ver.outputs.VERSION_NAME }}
+          name: PorivNet_v${{ steps.ver.outputs.VERSION_NAME }}
           path: release_out/*.apk
 
       - name: Publish GitHub Release (Latest, exact tag match)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.VERSION_NAME }}
-          name: SmartDNS + ByeDPI v${{ steps.ver.outputs.VERSION_NAME }}
+          name: PorivNet v${{ steps.ver.outputs.VERSION_NAME }}
           make_latest: true
           body: |
-            Автоматическая сборка SmartDNS + ByeDPI v${{ steps.ver.outputs.VERSION_NAME }} (versionCode ${{ steps.ver.outputs.VERSION_CODE }}).
+            Автоматическая сборка PorivNet v${{ steps.ver.outputs.VERSION_NAME }} (versionCode ${{ steps.ver.outputs.VERSION_CODE }}).
             Тег релиза синхронизирован с версией APK для автообновления из приложения.
           files: release_out/*.apk

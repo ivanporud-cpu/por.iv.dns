@@ -238,7 +238,7 @@ object YoutubeVideoProber {
         fun fetchUrlText(url: String): String? {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "SmartDNS-ByeDPI/2.3")
+                .header("User-Agent", "PorivNet/2.3")
                 .header("Accept", "text/plain, */*")
                 .get()
                 .build()

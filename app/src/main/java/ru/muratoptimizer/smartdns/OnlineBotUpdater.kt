@@ -162,7 +162,7 @@ object OnlineBotUpdater {
         return try {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "SmartDNS-ByeDPI-Android/2.4")
+                .header("User-Agent", "PorivNet/2.4")
                 .header("Accept", "text/plain, text/markdown, */*")
                 .get()
                 .build()

@@ -379,7 +379,7 @@ class RemoteServerTunnelBridge(
         val sb = StringBuilder()
         sb.append("CONNECT $host:$port HTTP/1.1\r\n")
         sb.append("Host: $host:$port\r\n")
-        sb.append("User-Agent: SmartDNS-ByeDPI/2.4\r\n")
+        sb.append("User-Agent: PorivNet/2.4\r\n")
         if (user.isNotEmpty() || pass.isNotEmpty()) {
             val token = Base64.encodeToString("$user:$pass".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
             sb.append("Proxy-Authorization: Basic $token\r\n")
