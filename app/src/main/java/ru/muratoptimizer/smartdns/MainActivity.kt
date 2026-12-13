@@ -124,6 +124,9 @@ class MainActivity : AppCompatActivity() {
     // --- Tab 1: Home ---
     private lateinit var btnPower: LinearLayout
     private lateinit var tvPowerTitle: TextView
+    private lateinit var btnHomeVlessToggle: TextView
+    private lateinit var btnHomeVlessNext: TextView
+    private lateinit var tvHomeVlessNodeStatus: TextView
     private lateinit var tvSpeedDown: TextView
     private lateinit var tvSpeedUp: TextView
     private lateinit var tvDnsPing: TextView
@@ -783,6 +786,9 @@ class MainActivity : AppCompatActivity() {
         // Home
         btnPower = findViewById(R.id.btnPower)
         tvPowerTitle = findViewById(R.id.tvPowerTitle)
+        btnHomeVlessToggle = findViewById(R.id.btnHomeVlessToggle)
+        btnHomeVlessNext = findViewById(R.id.btnHomeVlessNext)
+        tvHomeVlessNodeStatus = findViewById(R.id.tvHomeVlessNodeStatus)
         tvSpeedDown = findViewById(R.id.tvSpeedDown)
         tvSpeedUp = findViewById(R.id.tvSpeedUp)
         tvDnsPing = findViewById(R.id.tvDnsPing)
@@ -972,7 +978,8 @@ class MainActivity : AppCompatActivity() {
                 btnVlessDownloadLists, btnVlessTestPool, btnVlessDownloadLog,
                 btnVlessSortRating, btnVlessSortPing, btnVlessSortCoverage, btnVlessManageSources, btnVlessAddCustomUrl,
                 btnManageProfiles, tvWifiStatusLine, btnAutoSetupCancel,
-                btnPower, btnToggleDns, btnToggleDpi, tvWhitelistBadge,
+                btnPower, btnHomeVlessToggle, btnHomeVlessNext, tvHomeVlessNodeStatus,
+                btnToggleDns, btnToggleDpi, tvWhitelistBadge,
                 btnModeAll, btnModeList, rowExcludeGemini, rowAiDomainsQuick,
                 btnRefreshAllTiles, btnClearCache,
                 btnAiStartScan, btnAiDownloadLog, btnAiImportBots, btnAiSortPing, btnAiSortCoverage,
@@ -1327,6 +1334,22 @@ class MainActivity : AppCompatActivity() {
                 }
                 requestStartVpn()
             }
+        }
+
+        btnHomeVlessToggle.setOnClickListener { toggleVlessMode() }
+        btnHomeVlessNext.setOnClickListener {
+            if (!VpnStateBus.isRunning() || !settings.vlessEnabled) {
+                selectTab(5, animated = true)
+            } else if (vlessPool.size < 2) {
+                Toast.makeText(this, "В резерве меньше 2 узлов — откройте «БС/VLESS» и проверьте пинг", Toast.LENGTH_SHORT).show()
+            } else {
+                tvHomeVlessNodeStatus.text = "⏭ Переключение на следующий резервный узел…"
+                tvVlessLiveStatus.text = "⏭ Переключение на следующий резервный узел…"
+                SmartDnsVpnService.switchVlessNextReserve(this)
+            }
+        }
+        tvHomeVlessNodeStatus.setOnClickListener {
+            selectTab(5, animated = true)
         }
 
         btnToggleDns.setOnClickListener {
@@ -2115,6 +2138,7 @@ class MainActivity : AppCompatActivity() {
         val domSummaryText = "$packsStr · своих: ${settings.customDomains.size}"
         tvDomainsSummary.text = domSummaryText
         tvAiDomainsQuickSub.text = domSummaryText
+        renderHomeVlessWidget(VlessStateBus.snapshot)
         renderWifiStatusLine()
 
         rowQuickTile.visibility = if (isTelevision()) View.GONE else View.VISIBLE
@@ -2870,17 +2894,18 @@ class MainActivity : AppCompatActivity() {
                 }, 600L)
             }
             btnPower.setBackgroundResource(R.drawable.bg_power_on)
-            tvPowerTitle.text = "SMARTDNS"
+            tvPowerTitle.text = if (settings.vlessEnabled) "VLESS · БС" else "SMARTDNS"
             tvHeaderStatus.text = "● Активен · ${snap.activeModeBanner}$wlShort"
             tvHeaderStatus.setTextColor(Color.parseColor("#34D399"))
         } else {
             wasVpnRunningForTraffic = false
             wasVpnRunningForUpdate = false
             btnPower.setBackgroundResource(R.drawable.bg_power_off)
-            tvPowerTitle.text = "SMARTDNS"
+            tvPowerTitle.text = if (settings.vlessEnabled) "VLESS · БС" else "SMARTDNS"
             tvHeaderStatus.text = "Выключен · $engines"
             tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
         }
+        renderHomeVlessWidget(VlessStateBus.snapshot)
 
         if (snap.lastError.isNotBlank() && !snap.running) {
             showNotice("✖ ${snap.lastError}", "#F87171")
@@ -5170,6 +5195,73 @@ class MainActivity : AppCompatActivity() {
             else -> "Выключен (на Wi-Fi по умолчанию ВЫКЛ) · Резерв: ${vlessPool.size}"
         }
         tvVlessLiveStatus.setTextColor(
+            Color.parseColor(
+                when {
+                    !hasBin -> "#FBBF24"
+                    snap.running -> "#34D399"
+                    settings.vlessEnabled -> "#38BDF8"
+                    else -> "#93A7C6"
+                }
+            )
+        )
+        renderHomeVlessWidget(snap)
+    }
+
+    private fun renderHomeVlessWidget(snap: VlessRuntimeSnapshot) {
+        if (!::btnHomeVlessToggle.isInitialized) return
+        val hasBin = VlessXrayEngine.isXrayAvailable(this)
+        val autoTag = if (settings.vlessAutoNetworkSwitch) " · авто" else ""
+
+        btnHomeVlessToggle.setBackgroundResource(
+            if (settings.vlessEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle
+        )
+        btnHomeVlessToggle.text = if (settings.vlessEnabled) {
+            "🛡 БС/VLESS: ВКЛ$autoTag"
+        } else {
+            "🛡 БС/VLESS: ВЫКЛ$autoTag"
+        }
+
+        val showNextActive = VpnStateBus.isRunning() && settings.vlessEnabled
+        btnHomeVlessNext.text = if (showNextActive) "⏭ Резерв" else "⚙ Вкладка БС"
+        btnHomeVlessNext.setTextColor(Color.parseColor(if (showNextActive) "#FBBF24" else "#38BDF8"))
+
+        val selectedFallback = if (settings.vlessActiveNodeId.isNotBlank()) {
+            vlessPool.firstOrNull { it.id == settings.vlessActiveNodeId }
+        } else null
+        val displayNode = snap.activeNode ?: selectedFallback ?: vlessPool.firstOrNull()
+        val totalReserve = if (snap.reserveCount > 0) snap.reserveCount else vlessPool.size
+
+        tvHomeVlessNodeStatus.text = when {
+            !hasBin -> "⚠ Ядро libxray.so не встроено · Соберите APK через GitHub Actions"
+            snap.running && displayNode != null -> {
+                val idxNum = if (snap.activeIndex >= 0) snap.activeIndex + 1 else 1
+                val pingVal = if (snap.lastPingMs in 1..8999) snap.lastPingMs else displayNode.effectivePingMs()
+                val pingTxt = if (pingVal in 1..8999) "${pingVal} мс" else "—"
+                val foTxt = if (snap.failovers > 0) " · ⟳${snap.failovers}" else ""
+                "● #$idxNum/$totalReserve ${displayNode.tier.badge} · ${displayNode.name.take(22)} · $pingTxt$foTxt"
+            }
+            settings.vlessEnabled && displayNode != null -> {
+                val pVal = displayNode.effectivePingMs()
+                val pTxt = if (pVal in 1..8999) " (${pVal} мс)" else ""
+                "Готов к запуску: ${displayNode.tier.badge} · ${displayNode.name.take(22)}$pTxt · резерв $totalReserve"
+            }
+            settings.vlessEnabled -> {
+                "БС/VLESS включён, но резерв пуст · Нажмите здесь, чтобы загрузить списки →"
+            }
+            totalReserve > 0 -> {
+                val topName = displayNode?.name?.take(20).orEmpty()
+                "БС/VLESS выкл. (Wi-Fi) · Резерв: $totalReserve узлов ($topName) · Открыть →"
+            }
+            else -> {
+                val cacheCnt = AppSettings.loadVlessDownloadedCache(this).size
+                if (cacheCnt > 0) {
+                    "БС/VLESS выкл. · В офлайн-кэше $cacheCnt узлов · Проверить пинг →"
+                } else {
+                    "БС/VLESS выкл. · Списки не загружены · Нажмите, чтобы загрузить →"
+                }
+            }
+        }
+        tvHomeVlessNodeStatus.setTextColor(
             Color.parseColor(
                 when {
                     !hasBin -> "#FBBF24"
