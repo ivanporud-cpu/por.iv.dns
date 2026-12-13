@@ -112,5 +112,22 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+
+        <receiver
+            android:name=".PorivNetWidgetProvider"
+            android:exported="true"
+            android:label="PorivNet">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="ru.muratoptimizer.smartdns.WIDGET_TOGGLE_VPN" />
+                <action android:name="ru.muratoptimizer.smartdns.WIDGET_TOGGLE_VLESS" />
+                <action android:name="ru.muratoptimizer.smartdns.WIDGET_NEXT_VLESS" />
+                <action android:name="ru.muratoptimizer.smartdns.WIDGET_REFRESH" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/porivnet_widget_info" />
+        </receiver>
+
     </application>
 </manifest>

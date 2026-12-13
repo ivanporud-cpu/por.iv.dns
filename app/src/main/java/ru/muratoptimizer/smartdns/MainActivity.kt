@@ -87,11 +87,11 @@ class MainActivity : AppCompatActivity() {
 
     private data class AppRow(val name: String, val pkg: String)
     private data class ServiceTileViews(
-        val box: LinearLayout,
+        val box: FrameLayout,
         val mark: TextView,
         val sub: TextView,
         val targetTab: Int,
-        val redShimmer: View? = null
+        val redShimmer: CatafoteWaveView? = null
     )
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -131,7 +131,10 @@ class MainActivity : AppCompatActivity() {
 
     // --- Tab 1: Home ---
     private lateinit var btnPower: FrameLayout
-    private lateinit var viewPowerShimmer: View
+    private lateinit var viewPowerShimmer: CatafoteWaveView
+    private var viewCatafoteVlessToggle: CatafoteWaveView? = null
+    private var viewCatafoteVlessNext: CatafoteWaveView? = null
+    private var viewCatafoteRefreshAll: CatafoteWaveView? = null
     private lateinit var tvPowerTitle: TextView
     private lateinit var btnHomeVlessToggle: TextView
     private lateinit var btnHomeVlessNext: TextView
@@ -702,9 +705,9 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
         isActivityVisible = false
         stopTileCarousel()
-        if (::viewPowerShimmer.isInitialized) viewPowerShimmer.clearAnimation()
+        if (::viewPowerShimmer.isInitialized) viewPowerShimmer.setAnimating(false)
         if (::serviceTiles.isInitialized) {
-            for (tv in serviceTiles.values) tv.redShimmer?.clearAnimation()
+            for (tv in serviceTiles.values) tv.redShimmer?.setAnimating(false)
         }
         speedHandler.removeCallbacks(speedTickRunnable)
         wifiMonitor?.stop()
@@ -846,6 +849,28 @@ class MainActivity : AppCompatActivity() {
         // Home
         btnPower = findViewById(R.id.btnPower)
         viewPowerShimmer = findViewById(R.id.viewPowerShimmer)
+        viewPowerShimmer.isPowerButton = true
+        viewPowerShimmer.cornerRadiusDp = 20f
+        viewCatafoteVlessToggle = findViewById(R.id.viewCatafoteVlessToggle)
+        viewCatafoteVlessToggle?.cornerRadiusDp = 12f
+        viewCatafoteVlessNext = findViewById(R.id.viewCatafoteVlessNext)
+        viewCatafoteVlessNext?.apply {
+            cornerRadiusDp = 12f
+            mode = CatafoteWaveView.Mode.AMBER
+            phaseOffset = 1.4f
+        }
+        viewCatafoteRefreshAll = findViewById(R.id.viewCatafoteRefreshAll)
+        viewCatafoteRefreshAll?.apply {
+            cornerRadiusDp = 10f
+            mode = CatafoteWaveView.Mode.LOADING
+            phaseOffset = 2.1f
+        }
+        btnPower.setOnTouchListener { _, ev ->
+            if (ev.action == android.view.MotionEvent.ACTION_DOWN) {
+                viewPowerShimmer.triggerRipple(ev.x, ev.y, 1.25f)
+            }
+            false
+        }
         tvPowerTitle = findViewById(R.id.tvPowerTitle)
         btnHomeVlessToggle = findViewById(R.id.btnHomeVlessToggle)
         btnHomeVlessNext = findViewById(R.id.btnHomeVlessNext)
@@ -879,6 +904,30 @@ class MainActivity : AppCompatActivity() {
             "elevenlabs" to ServiceTileViews(findViewById(R.id.tileElevenlabs), findViewById(R.id.tvTileElevenlabsMark), findViewById(R.id.tvTileElevenlabsSub), 1, findViewById(R.id.viewShimmerElevenlabs)),
             "perplexity" to ServiceTileViews(findViewById(R.id.tilePerplexity), findViewById(R.id.tvTilePerplexityMark), findViewById(R.id.tvTilePerplexitySub), 3, findViewById(R.id.viewShimmerPerplexity))
         )
+        serviceTiles.values.forEachIndexed { idx, tv ->
+            tv.redShimmer?.apply {
+                cornerRadiusDp = 11f
+                phaseOffset = idx * 0.85f
+            }
+            tv.box.setOnTouchListener { _, ev ->
+                if (ev.action == android.view.MotionEvent.ACTION_DOWN) {
+                    tv.redShimmer?.triggerRipple(ev.x, ev.y, 1.25f)
+                }
+                false
+            }
+        }
+        btnHomeVlessToggle.setOnTouchListener { _, ev ->
+            if (ev.action == android.view.MotionEvent.ACTION_DOWN) viewCatafoteVlessToggle?.triggerRipple(ev.x, ev.y, 1.2f)
+            false
+        }
+        btnHomeVlessNext.setOnTouchListener { _, ev ->
+            if (ev.action == android.view.MotionEvent.ACTION_DOWN) viewCatafoteVlessNext?.triggerRipple(ev.x, ev.y, 1.2f)
+            false
+        }
+        btnRefreshAllTiles.setOnTouchListener { _, ev ->
+            if (ev.action == android.view.MotionEvent.ACTION_DOWN) viewCatafoteRefreshAll?.triggerRipple(ev.x, ev.y, 1.2f)
+            false
+        }
         btnModeAll = findViewById(R.id.btnModeAll)
         btnModeList = findViewById(R.id.btnModeList)
         rowExcludeGemini = findViewById(R.id.rowExcludeGemini)
@@ -2383,20 +2432,26 @@ class MainActivity : AppCompatActivity() {
             else -> "#667B9C"
         }
         tile.box.setBackgroundResource(bgRes)
-        tile.mark.text = mark
-        tile.mark.setTextColor(Color.parseColor(markColor))
+        val showSpinnerOnly = (state == 2 || mark == "⟳")
+        if (showSpinnerOnly) {
+            tile.mark.visibility = View.VISIBLE
+            tile.mark.text = "⟳"
+            tile.mark.setTextColor(Color.parseColor("#38BDF8"))
+        } else {
+            tile.mark.text = ""
+            tile.mark.visibility = View.GONE
+        }
         tile.sub.text = sub
         tile.redShimmer?.let { sh ->
-            if (state == -1) {
-                if (sh.visibility != View.VISIBLE || sh.animation == null) {
-                    sh.visibility = View.VISIBLE
-                    sh.startAnimation(android.view.animation.AnimationUtils.loadAnimation(this, R.anim.tile_red_shimmer_sweep))
-                }
-            } else {
-                sh.clearAnimation()
-                sh.visibility = View.GONE
+            sh.visibility = View.VISIBLE
+            sh.mode = when (state) {
+                1 -> CatafoteWaveView.Mode.OK
+                -1 -> CatafoteWaveView.Mode.FAIL
+                2 -> CatafoteWaveView.Mode.LOADING
+                else -> CatafoteWaveView.Mode.IDLE
             }
         }
+        PorivNetWidgetProvider.updateTileStatus(this, key, state, sub)
     }
 
     private fun startTileCarousel() {
@@ -3133,14 +3188,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyPowerShimmer(isRunning: Boolean) {
         if (!::viewPowerShimmer.isInitialized) return
-        viewPowerShimmer.setBackgroundResource(
-            if (isRunning) R.drawable.bg_power_shimmer_green else R.drawable.bg_power_shimmer_red
-        )
         viewPowerShimmer.visibility = View.VISIBLE
-        viewPowerShimmer.clearAnimation()
-        viewPowerShimmer.startAnimation(
-            android.view.animation.AnimationUtils.loadAnimation(this, R.anim.power_shimmer_sweep)
-        )
+        viewPowerShimmer.mode = if (isRunning) CatafoteWaveView.Mode.POWER_ON else CatafoteWaveView.Mode.POWER_OFF
+        PorivNetWidgetProvider.requestUpdateAll(this)
     }
 
     private fun renderRuntime(snap: VpnRuntimeSnapshot) {
@@ -5509,9 +5559,15 @@ class MainActivity : AppCompatActivity() {
         val hasBin = VlessXrayEngine.isXrayAvailable(this)
         val autoTag = if (settings.vlessAutoNetworkSwitch) " · авто" else ""
 
-        btnHomeVlessToggle.setBackgroundResource(
-            if (settings.vlessEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle
-        )
+        if (viewCatafoteVlessToggle != null) {
+            btnHomeVlessToggle.setBackgroundColor(Color.TRANSPARENT)
+            viewCatafoteVlessToggle?.mode = if (settings.vlessEnabled) CatafoteWaveView.Mode.OK else CatafoteWaveView.Mode.IDLE
+        } else {
+            btnHomeVlessToggle.setBackgroundResource(
+                if (settings.vlessEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle
+            )
+        }
+        PorivNetWidgetProvider.requestUpdateAll(this)
         btnHomeVlessToggle.text = if (settings.vlessEnabled) {
             "🛡 БС/VLESS: ВКЛ$autoTag"
         } else {

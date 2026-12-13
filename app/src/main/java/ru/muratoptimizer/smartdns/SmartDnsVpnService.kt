@@ -118,6 +118,7 @@ class SmartDnsVpnService : VpnService() {
                         cancelPendingTunnelRestart()
                         updateNotification()
                         SmartDnsTileService.requestTileRefresh(this)
+        PorivNetWidgetProvider.requestUpdateAll(this)
                     }
                 }
                 return START_STICKY
@@ -851,6 +852,7 @@ class SmartDnsVpnService : VpnService() {
             VpnStateBus.setRunning(true, dpiActive = true, banner = cfg.activeEngineSummary())
             updateNotification()
             SmartDnsTileService.requestTileRefresh(this)
+        PorivNetWidgetProvider.requestUpdateAll(this)
         }
     }
 
@@ -912,6 +914,7 @@ class SmartDnsVpnService : VpnService() {
         VpnStateBus.setRunning(true, dpiActive = false, banner = cfg.activeEngineSummary())
         updateNotification()
         SmartDnsTileService.requestTileRefresh(this)
+        PorivNetWidgetProvider.requestUpdateAll(this)
 
         val pool = Executors.newFixedThreadPool(16)
         workerPool = pool
@@ -1002,6 +1005,7 @@ class SmartDnsVpnService : VpnService() {
         if (stopServiceSelf) {
             VpnStateBus.setRunning(false)
             SmartDnsTileService.requestTileRefresh(this)
+        PorivNetWidgetProvider.requestUpdateAll(this)
             try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
             stopSelf()
         }

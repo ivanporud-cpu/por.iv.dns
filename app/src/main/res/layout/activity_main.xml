@@ -332,11 +332,10 @@
                 android:clickable="true"
                 android:clipToOutline="true"
                 android:focusable="true">
-                <View
+                <ru.muratoptimizer.smartdns.CatafoteWaveView
                     android:id="@+id/viewPowerShimmer"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
-                    android:background="@drawable/bg_power_shimmer_red"
                     android:clickable="false"
                     android:focusable="false" />
                 <LinearLayout
@@ -356,6 +355,10 @@
                         android:src="@drawable/ic_power" />
                     <TextView
                         android:id="@+id/tvPowerTitle"
+                        android:shadowColor="#CC000000"
+                        android:shadowDx="0"
+                        android:shadowDy="1"
+                        android:shadowRadius="4"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="12dp"
@@ -380,41 +383,69 @@
                     android:layout_height="wrap_content"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
-                    <TextView
-                        android:id="@+id/btnHomeVlessToggle"
+                    <FrameLayout
                         android:layout_width="0dp"
-                        android:layout_height="wrap_content"
+                        android:layout_height="40dp"
                         android:layout_weight="1.65"
-                        android:background="@drawable/bg_seg_idle"
-                        android:clickable="true"
-                        android:ellipsize="end"
-                        android:focusable="true"
-                        android:gravity="center"
-                        android:maxLines="1"
-                        android:paddingHorizontal="10dp"
-                        android:paddingVertical="9dp"
-                        android:text="🛡 БС/VLESS: ВЫКЛ"
-                        android:textColor="@color/text_primary"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
-                    <TextView
-                        android:id="@+id/btnHomeVlessNext"
+                        android:clipToOutline="true">
+                        <ru.muratoptimizer.smartdns.CatafoteWaveView
+                            android:id="@+id/viewCatafoteVlessToggle"
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent"
+                            android:clickable="false"
+                            android:focusable="false" />
+                        <TextView
+                            android:id="@+id/btnHomeVlessToggle"
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent"
+                            android:background="@android:color/transparent"
+                            android:clickable="true"
+                            android:ellipsize="end"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:maxLines="1"
+                            android:paddingHorizontal="10dp"
+                            android:shadowColor="#CC000000"
+                            android:shadowDx="0"
+                            android:shadowDy="1"
+                            android:shadowRadius="4"
+                            android:text="🛡 БС/VLESS: ВЫКЛ"
+                            android:textColor="@color/text_primary"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </FrameLayout>
+                    <FrameLayout
                         android:layout_width="0dp"
-                        android:layout_height="wrap_content"
+                        android:layout_height="40dp"
                         android:layout_marginStart="6dp"
                         android:layout_weight="0.85"
-                        android:background="@drawable/bg_focus_item"
-                        android:clickable="true"
-                        android:ellipsize="end"
-                        android:focusable="true"
-                        android:gravity="center"
-                        android:maxLines="1"
-                        android:paddingHorizontal="8dp"
-                        android:paddingVertical="9dp"
-                        android:text="⏭ Резерв"
-                        android:textColor="#FBBF24"
-                        android:textSize="11.5sp"
-                        android:textStyle="bold" />
+                        android:clipToOutline="true">
+                        <ru.muratoptimizer.smartdns.CatafoteWaveView
+                            android:id="@+id/viewCatafoteVlessNext"
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent"
+                            android:clickable="false"
+                            android:focusable="false" />
+                        <TextView
+                            android:id="@+id/btnHomeVlessNext"
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent"
+                            android:background="@android:color/transparent"
+                            android:clickable="true"
+                            android:ellipsize="end"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:maxLines="1"
+                            android:paddingHorizontal="8dp"
+                            android:shadowColor="#CC000000"
+                            android:shadowDx="0"
+                            android:shadowDy="1"
+                            android:shadowRadius="4"
+                            android:text="⏭ Резерв"
+                            android:textColor="#FEF3C7"
+                            android:textSize="11.5sp"
+                            android:textStyle="bold" />
+                    </FrameLayout>
                 </LinearLayout>
                 <TextView
                     android:id="@+id/tvHomeVlessNodeStatus"
@@ -453,26 +484,41 @@
                         android:textColor="@color/text_secondary"
                         android:textSize="10.5sp"
                         android:textStyle="bold" />
-                    <TextView
-                        android:id="@+id/btnRefreshAllTiles"
+                    <FrameLayout
                         android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:background="@drawable/bg_seg_idle"
-                        android:clickable="true"
-                        android:focusable="true"
-                        android:paddingHorizontal="9dp"
-                        android:paddingVertical="4dp"
-                        android:text="⟳ Все"
-                        android:textColor="#38BDF8"
-                        android:textSize="10.5sp"
-                        android:textStyle="bold" />
+                        android:layout_height="28dp"
+                        android:clipToOutline="true">
+                        <ru.muratoptimizer.smartdns.CatafoteWaveView
+                            android:id="@+id/viewCatafoteRefreshAll"
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent"
+                            android:clickable="false"
+                            android:focusable="false" />
+                        <TextView
+                            android:id="@+id/btnRefreshAllTiles"
+                            android:layout_width="wrap_content"
+                            android:layout_height="match_parent"
+                            android:background="@android:color/transparent"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:paddingHorizontal="10dp"
+                            android:shadowColor="#CC000000"
+                            android:shadowDx="0"
+                            android:shadowDy="1"
+                            android:shadowRadius="4"
+                            android:text="⟳ Все"
+                            android:textColor="#FFFFFF"
+                            android:textSize="10.5sp"
+                            android:textStyle="bold" />
+                    </FrameLayout>
                 </LinearLayout>
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:orientation="horizontal">
-                <LinearLayout
+                <FrameLayout
                     android:id="@+id/tileYoutube"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
@@ -480,24 +526,28 @@
                     android:background="@drawable/bg_tile_idle"
                     android:clickable="true"
                     android:focusable="true"
-                    android:minHeight="52dp"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="7dp">
-                    <View
+                    android:minHeight="52dp">
+                    <ru.muratoptimizer.smartdns.CatafoteWaveView
                         android:id="@+id/viewShimmerYoutube"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
-                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
                         android:clickable="false"
                         android:focusable="false"
-                        android:visibility="gone" />
+                        android:gravity="center_vertical"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="7dp">
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:gravity="center_vertical"
                         android:orientation="horizontal">
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
@@ -507,7 +557,7 @@
                             android:textColor="@color/text_primary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:id="@+id/tvTileYoutubeMark"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
@@ -516,7 +566,7 @@
                             android:textSize="13sp"
                             android:textStyle="bold" />
                     </LinearLayout>
-                    <TextView
+                    <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                         android:id="@+id/tvTileYoutubeSub"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -526,8 +576,10 @@
                         android:text="ожидание"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp" />
-                </LinearLayout>
-                <LinearLayout
+                
+                    </LinearLayout>
+                </FrameLayout>
+                <FrameLayout
                     android:id="@+id/tileTelegram"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
@@ -536,24 +588,28 @@
                     android:background="@drawable/bg_tile_idle"
                     android:clickable="true"
                     android:focusable="true"
-                    android:minHeight="52dp"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="7dp">
-                    <View
+                    android:minHeight="52dp">
+                    <ru.muratoptimizer.smartdns.CatafoteWaveView
                         android:id="@+id/viewShimmerTelegram"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
-                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
                         android:clickable="false"
                         android:focusable="false"
-                        android:visibility="gone" />
+                        android:gravity="center_vertical"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="7dp">
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:gravity="center_vertical"
                         android:orientation="horizontal">
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
@@ -563,7 +619,7 @@
                             android:textColor="@color/text_primary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:id="@+id/tvTileTelegramMark"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
@@ -572,7 +628,7 @@
                             android:textSize="13sp"
                             android:textStyle="bold" />
                     </LinearLayout>
-                    <TextView
+                    <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                         android:id="@+id/tvTileTelegramSub"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -582,14 +638,16 @@
                         android:text="ожидание"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp" />
-                </LinearLayout>
+                
+                    </LinearLayout>
+                </FrameLayout>
             </LinearLayout>
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:orientation="horizontal">
-                <LinearLayout
+                <FrameLayout
                     android:id="@+id/tileGemini"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
@@ -597,24 +655,28 @@
                     android:background="@drawable/bg_tile_idle"
                     android:clickable="true"
                     android:focusable="true"
-                    android:minHeight="52dp"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="7dp">
-                    <View
+                    android:minHeight="52dp">
+                    <ru.muratoptimizer.smartdns.CatafoteWaveView
                         android:id="@+id/viewShimmerGemini"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
-                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
                         android:clickable="false"
                         android:focusable="false"
-                        android:visibility="gone" />
+                        android:gravity="center_vertical"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="7dp">
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:gravity="center_vertical"
                         android:orientation="horizontal">
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
@@ -624,7 +686,7 @@
                             android:textColor="@color/text_primary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:id="@+id/tvTileGeminiMark"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
@@ -633,7 +695,7 @@
                             android:textSize="13sp"
                             android:textStyle="bold" />
                     </LinearLayout>
-                    <TextView
+                    <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                         android:id="@+id/tvTileGeminiSub"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -643,8 +705,10 @@
                         android:text="ожидание"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp" />
-                </LinearLayout>
-                <LinearLayout
+                
+                    </LinearLayout>
+                </FrameLayout>
+                <FrameLayout
                     android:id="@+id/tileChatgpt"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
@@ -653,24 +717,28 @@
                     android:background="@drawable/bg_tile_idle"
                     android:clickable="true"
                     android:focusable="true"
-                    android:minHeight="52dp"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="7dp">
-                    <View
+                    android:minHeight="52dp">
+                    <ru.muratoptimizer.smartdns.CatafoteWaveView
                         android:id="@+id/viewShimmerChatgpt"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
-                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
                         android:clickable="false"
                         android:focusable="false"
-                        android:visibility="gone" />
+                        android:gravity="center_vertical"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="7dp">
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:gravity="center_vertical"
                         android:orientation="horizontal">
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
@@ -680,7 +748,7 @@
                             android:textColor="@color/text_primary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:id="@+id/tvTileChatgptMark"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
@@ -689,7 +757,7 @@
                             android:textSize="13sp"
                             android:textStyle="bold" />
                     </LinearLayout>
-                    <TextView
+                    <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                         android:id="@+id/tvTileChatgptSub"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -699,14 +767,16 @@
                         android:text="ожидание"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp" />
-                </LinearLayout>
+                
+                    </LinearLayout>
+                </FrameLayout>
             </LinearLayout>
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:orientation="horizontal">
-                <LinearLayout
+                <FrameLayout
                     android:id="@+id/tileClaude"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
@@ -714,24 +784,28 @@
                     android:background="@drawable/bg_tile_idle"
                     android:clickable="true"
                     android:focusable="true"
-                    android:minHeight="52dp"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="7dp">
-                    <View
+                    android:minHeight="52dp">
+                    <ru.muratoptimizer.smartdns.CatafoteWaveView
                         android:id="@+id/viewShimmerClaude"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
-                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
                         android:clickable="false"
                         android:focusable="false"
-                        android:visibility="gone" />
+                        android:gravity="center_vertical"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="7dp">
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:gravity="center_vertical"
                         android:orientation="horizontal">
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
@@ -741,7 +815,7 @@
                             android:textColor="@color/text_primary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:id="@+id/tvTileClaudeMark"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
@@ -750,7 +824,7 @@
                             android:textSize="13sp"
                             android:textStyle="bold" />
                     </LinearLayout>
-                    <TextView
+                    <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                         android:id="@+id/tvTileClaudeSub"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -760,8 +834,10 @@
                         android:text="ожидание"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp" />
-                </LinearLayout>
-                <LinearLayout
+                
+                    </LinearLayout>
+                </FrameLayout>
+                <FrameLayout
                     android:id="@+id/tileGrok"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
@@ -770,24 +846,28 @@
                     android:background="@drawable/bg_tile_idle"
                     android:clickable="true"
                     android:focusable="true"
-                    android:minHeight="52dp"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="7dp">
-                    <View
+                    android:minHeight="52dp">
+                    <ru.muratoptimizer.smartdns.CatafoteWaveView
                         android:id="@+id/viewShimmerGrok"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
-                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
                         android:clickable="false"
                         android:focusable="false"
-                        android:visibility="gone" />
+                        android:gravity="center_vertical"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="7dp">
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:gravity="center_vertical"
                         android:orientation="horizontal">
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
@@ -797,7 +877,7 @@
                             android:textColor="@color/text_primary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:id="@+id/tvTileGrokMark"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
@@ -806,7 +886,7 @@
                             android:textSize="13sp"
                             android:textStyle="bold" />
                     </LinearLayout>
-                    <TextView
+                    <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                         android:id="@+id/tvTileGrokSub"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -816,14 +896,16 @@
                         android:text="ожидание"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp" />
-                </LinearLayout>
+                
+                    </LinearLayout>
+                </FrameLayout>
             </LinearLayout>
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:orientation="horizontal">
-                <LinearLayout
+                <FrameLayout
                     android:id="@+id/tileCursor"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
@@ -831,24 +913,28 @@
                     android:background="@drawable/bg_tile_idle"
                     android:clickable="true"
                     android:focusable="true"
-                    android:minHeight="52dp"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="7dp">
-                    <View
+                    android:minHeight="52dp">
+                    <ru.muratoptimizer.smartdns.CatafoteWaveView
                         android:id="@+id/viewShimmerCursor"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
-                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
                         android:clickable="false"
                         android:focusable="false"
-                        android:visibility="gone" />
+                        android:gravity="center_vertical"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="7dp">
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:gravity="center_vertical"
                         android:orientation="horizontal">
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
@@ -858,7 +944,7 @@
                             android:textColor="@color/text_primary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:id="@+id/tvTileCursorMark"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
@@ -867,7 +953,7 @@
                             android:textSize="13sp"
                             android:textStyle="bold" />
                     </LinearLayout>
-                    <TextView
+                    <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                         android:id="@+id/tvTileCursorSub"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -877,8 +963,10 @@
                         android:text="ожидание"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp" />
-                </LinearLayout>
-                <LinearLayout
+                
+                    </LinearLayout>
+                </FrameLayout>
+                <FrameLayout
                     android:id="@+id/tileCopilot"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
@@ -887,24 +975,28 @@
                     android:background="@drawable/bg_tile_idle"
                     android:clickable="true"
                     android:focusable="true"
-                    android:minHeight="52dp"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="7dp">
-                    <View
+                    android:minHeight="52dp">
+                    <ru.muratoptimizer.smartdns.CatafoteWaveView
                         android:id="@+id/viewShimmerCopilot"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
-                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
                         android:clickable="false"
                         android:focusable="false"
-                        android:visibility="gone" />
+                        android:gravity="center_vertical"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="7dp">
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:gravity="center_vertical"
                         android:orientation="horizontal">
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
@@ -914,7 +1006,7 @@
                             android:textColor="@color/text_primary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:id="@+id/tvTileCopilotMark"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
@@ -923,7 +1015,7 @@
                             android:textSize="13sp"
                             android:textStyle="bold" />
                     </LinearLayout>
-                    <TextView
+                    <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                         android:id="@+id/tvTileCopilotSub"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -933,14 +1025,16 @@
                         android:text="ожидание"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp" />
-                </LinearLayout>
+                
+                    </LinearLayout>
+                </FrameLayout>
             </LinearLayout>
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:orientation="horizontal">
-                <LinearLayout
+                <FrameLayout
                     android:id="@+id/tileElevenlabs"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
@@ -948,24 +1042,28 @@
                     android:background="@drawable/bg_tile_idle"
                     android:clickable="true"
                     android:focusable="true"
-                    android:minHeight="52dp"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="7dp">
-                    <View
+                    android:minHeight="52dp">
+                    <ru.muratoptimizer.smartdns.CatafoteWaveView
                         android:id="@+id/viewShimmerElevenlabs"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
-                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
                         android:clickable="false"
                         android:focusable="false"
-                        android:visibility="gone" />
+                        android:gravity="center_vertical"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="7dp">
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:gravity="center_vertical"
                         android:orientation="horizontal">
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
@@ -975,7 +1073,7 @@
                             android:textColor="@color/text_primary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:id="@+id/tvTileElevenlabsMark"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
@@ -984,7 +1082,7 @@
                             android:textSize="13sp"
                             android:textStyle="bold" />
                     </LinearLayout>
-                    <TextView
+                    <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                         android:id="@+id/tvTileElevenlabsSub"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -994,8 +1092,10 @@
                         android:text="ожидание"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp" />
-                </LinearLayout>
-                <LinearLayout
+                
+                    </LinearLayout>
+                </FrameLayout>
+                <FrameLayout
                     android:id="@+id/tilePerplexity"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
@@ -1004,24 +1104,28 @@
                     android:background="@drawable/bg_tile_idle"
                     android:clickable="true"
                     android:focusable="true"
-                    android:minHeight="52dp"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="7dp">
-                    <View
+                    android:minHeight="52dp">
+                    <ru.muratoptimizer.smartdns.CatafoteWaveView
                         android:id="@+id/viewShimmerPerplexity"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
-                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
                         android:clickable="false"
                         android:focusable="false"
-                        android:visibility="gone" />
+                        android:gravity="center_vertical"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="7dp">
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:gravity="center_vertical"
                         android:orientation="horizontal">
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
@@ -1031,7 +1135,7 @@
                             android:textColor="@color/text_primary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
-                        <TextView
+                        <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                             android:id="@+id/tvTilePerplexityMark"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
@@ -1040,7 +1144,7 @@
                             android:textSize="13sp"
                             android:textStyle="bold" />
                     </LinearLayout>
-                    <TextView
+                    <TextView android:shadowColor="#CC000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
                         android:id="@+id/tvTilePerplexitySub"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -1050,7 +1154,9 @@
                         android:text="ожидание"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp" />
-                </LinearLayout>
+                
+                    </LinearLayout>
+                </FrameLayout>
             </LinearLayout>
             </LinearLayout>
             <!-- Скорость обмена данными и плавный график -->
