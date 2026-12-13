@@ -5,6 +5,7 @@ import android.os.Build
 import ru.muratoptimizer.smartdns.dpi.DpiProtocol
 import ru.muratoptimizer.smartdns.telegram.TelegramProxyTester
 import ru.muratoptimizer.smartdns.telegram.TelegramSocksProxy
+import ru.muratoptimizer.smartdns.vless.VlessCatalog
 import java.io.DataInputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -27,18 +28,24 @@ data class TileProbeOutcome(
     val checkedAtMs: Long = System.currentTimeMillis()
 )
 
-/**
- * Лёгкий живой пингер для плиток сервисов и нейросетей на Главном экране.
- * - YouTube и Perplexity проверяются через локальный ByeDPI SOCKS5 (127.0.0.1:1080) при активном VPN+DPI.
- * - Telegram проверяет активный SOCKS5-прокси (или лучший из пула / ByeDPI) реальным TLS к DC Telegram.
- * - Нейросети SmartDNS (Gemini, ChatGPT, Claude, Grok, Cursor, Copilot, ElevenLabs) резолвятся через
- *   пины / локальный SmartDNS / активный DoH-резолвер и замеряют короткий TLS-хендшейк (~2 КБ).
- */
 object ServiceTileProber {
 
     val CAROUSEL_KEYS: List<String> = listOf(
         "youtube",
         "gemini",
+        "chatgpt",
+        "claude",
+        "grok",
+        "cursor",
+        "copilot",
+        "elevenlabs",
+        "perplexity"
+    )
+
+    val VLESS_CAROUSEL_KEYS: List<String> = listOf(
+        "gemini",
+        "youtube",
+        "telegram",
         "chatgpt",
         "claude",
         "grok",
@@ -69,7 +76,8 @@ object ServiceTileProber {
         "perplexity.ai"
     )
 
-    private const val PROBE_TIMEOUT_MS = 2600
+    private const val PROBE_TIMEOUT_MS = 2800
+    private const val VLESS_PROBE_TIMEOUT_MS = 3400
     private val resolvedIpCache = ConcurrentHashMap<String, Pair<String, Long>>()
     private val fallbackResolver: SmartDnsResolver by lazy { SmartDnsResolver() }
 
@@ -88,11 +96,234 @@ object ServiceTileProber {
         activeTgSocks: TelegramSocksProxy? = null,
         forceFresh: Boolean = false
     ): TileProbeOutcome {
+        if (vpnRunning && settings.vlessEnabled) {
+            return probeTileViaVlessXray(key)
+        }
         return when (key) {
             "youtube" -> probeDpiService("youtube", YOUTUBE_HOSTS, settings, vpnRunning, forceFresh)
             "perplexity" -> probeDpiService("perplexity", PERPLEXITY_HOSTS, settings, vpnRunning, forceFresh)
             "telegram" -> probeTelegram(settings, vpnRunning, activeTgSocks, tgSocksPool)
             else -> probeAiTile(context, key, settings, vpnRunning, aiResults, forceFresh)
+        }
+    }
+
+    private fun probeTileViaVlessXray(key: String): TileProbeOutcome {
+        val port = VlessCatalog.LOCAL_VLESS_SOCKS_PORT
+        return when (key) {
+            "gemini" -> {
+                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "gemini.google.com", "/app", checkGeoblock = true, allowCfChallenge = false)
+                if (ok) TileProbeOutcome(key, true, ms, "VLESS · ${ms} мс")
+                else TileProbeOutcome(key, false, 0, err)
+            }
+            "youtube" -> {
+                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "www.youtube.com", "/generate_204", checkGeoblock = false, allowCfChallenge = false)
+                if (ok) TileProbeOutcome(key, true, ms, "VLESS · ${ms} мс")
+                else TileProbeOutcome(key, false, 0, err)
+            }
+            "telegram" -> {
+                val (okHttp, msHttp, errHttp) = httpProbeViaVlessSocks5(port, "telegram.org", "/", checkGeoblock = false, allowCfChallenge = false)
+                if (okHttp) return TileProbeOutcome(key, true, msHttp, "VLESS · ${msHttp} мс")
+                val (okDc, msDc, _) = tlsViaVlessDomainOrIp(port, "149.154.167.99", "web.telegram.org")
+                if (okDc) TileProbeOutcome(key, true, msDc, "VLESS · ${msDc} мс")
+                else TileProbeOutcome(key, false, 0, errHttp)
+            }
+            "chatgpt" -> {
+                val (ok1, ms1, err1) = httpProbeViaVlessSocks5(port, "chatgpt.com", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
+                if (ok1) return TileProbeOutcome(key, true, ms1, "VLESS · ${ms1} мс")
+                val (ok2, ms2, err2) = httpProbeViaVlessSocks5(port, "api.openai.com", "/", checkGeoblock = true, allowCfChallenge = true)
+                if (ok2) TileProbeOutcome(key, true, ms2, "VLESS · ${ms2} мс")
+                else TileProbeOutcome(key, false, 0, if (err1 == "геоблок РФ") err1 else err2)
+            }
+            "claude" -> {
+                val (ok1, ms1, err1) = httpProbeViaVlessSocks5(port, "claude.ai", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
+                if (ok1) return TileProbeOutcome(key, true, ms1, "VLESS · ${ms1} мс")
+                val (ok2, ms2, err2) = httpProbeViaVlessSocks5(port, "www.anthropic.com", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
+                if (ok2) TileProbeOutcome(key, true, ms2, "VLESS · ${ms2} мс")
+                else TileProbeOutcome(key, false, 0, if (err1 == "геоблок РФ") err1 else err2)
+            }
+            "grok" -> {
+                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "grok.com", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
+                if (ok) TileProbeOutcome(key, true, ms, "VLESS · ${ms} мс")
+                else TileProbeOutcome(key, false, 0, err)
+            }
+            "cursor" -> {
+                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "cursor.com", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
+                if (ok) TileProbeOutcome(key, true, ms, "VLESS · ${ms} мс")
+                else TileProbeOutcome(key, false, 0, err)
+            }
+            "copilot" -> {
+                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "copilot.github.com", "/", checkGeoblock = true, allowCfChallenge = false)
+                if (ok) TileProbeOutcome(key, true, ms, "VLESS · ${ms} мс")
+                else TileProbeOutcome(key, false, 0, err)
+            }
+            "elevenlabs" -> {
+                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "elevenlabs.io", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
+                if (ok) TileProbeOutcome(key, true, ms, "VLESS · ${ms} мс")
+                else TileProbeOutcome(key, false, 0, err)
+            }
+            "perplexity" -> {
+                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "www.perplexity.ai", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
+                if (ok) TileProbeOutcome(key, true, ms, "VLESS · ${ms} мс")
+                else TileProbeOutcome(key, false, 0, err)
+            }
+            else -> TileProbeOutcome(key, false, 0, "неизвестно")
+        }
+    }
+
+    private fun openVlessSocks5DomainSocket(socksPort: Int, targetHost: String, targetPort: Int, timeoutMs: Int): Pair<Socket?, String> {
+        val s = Socket()
+        return try {
+            s.tcpNoDelay = true
+            s.connect(InetSocketAddress("127.0.0.1", socksPort), 1200)
+            s.soTimeout = timeoutMs
+            val out = s.getOutputStream()
+            val inp = DataInputStream(s.getInputStream())
+
+            out.write(byteArrayOf(5, 1, 0))
+            out.flush()
+            if (inp.readUnsignedByte() != 5 || inp.readUnsignedByte() != 0) {
+                s.close(); return null to "Xray не готов"
+            }
+
+            val hb = targetHost.toByteArray(Charsets.US_ASCII)
+            val req = ByteArray(4 + 1 + hb.size + 2)
+            req[0] = 5; req[1] = 1; req[2] = 0; req[3] = 3; req[4] = hb.size.toByte()
+            System.arraycopy(hb, 0, req, 5, hb.size)
+            req[5 + hb.size] = ((targetPort shr 8) and 0xFF).toByte()
+            req[6 + hb.size] = (targetPort and 0xFF).toByte()
+            out.write(req)
+            out.flush()
+
+            val rv = inp.readUnsignedByte()
+            val rep = inp.readUnsignedByte()
+            inp.readUnsignedByte()
+            val atyp = inp.readUnsignedByte()
+            if (rv != 5 || rep != 0) {
+                s.close(); return null to "узел не ответил"
+            }
+            when (atyp) {
+                1 -> inp.readFully(ByteArray(6))
+                4 -> inp.readFully(ByteArray(18))
+                3 -> {
+                    val l = inp.readUnsignedByte()
+                    inp.readFully(ByteArray(l + 2))
+                }
+            }
+            s to ""
+        } catch (_: SocketTimeoutException) {
+            try { s.close() } catch (_: Exception) {}
+            null to "таймаут"
+        } catch (_: Exception) {
+            try { s.close() } catch (_: Exception) {}
+            null to "Xray выкл."
+        }
+    }
+
+    private fun httpProbeViaVlessSocks5(
+        socksPort: Int,
+        targetHost: String,
+        path: String,
+        checkGeoblock: Boolean,
+        allowCfChallenge: Boolean
+    ): Triple<Boolean, Int, String> {
+        val t0 = System.nanoTime()
+        var raw: Socket? = null
+        var ssl: SSLSocket? = null
+        return try {
+            val (sock, connErr) = openVlessSocks5DomainSocket(socksPort, targetHost, 443, VLESS_PROBE_TIMEOUT_MS)
+            if (sock == null) return Triple(false, 0, connErr)
+            raw = sock
+
+            val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
+            ssl = sf.createSocket(raw, targetHost, 443, true) as SSLSocket
+            ssl.soTimeout = VLESS_PROBE_TIMEOUT_MS
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val p = ssl.sslParameters
+                p.endpointIdentificationAlgorithm = "HTTPS"
+                ssl.sslParameters = p
+            }
+            ssl.startHandshake()
+            val sess = ssl.session
+            if (!sess.isValid || !HttpsURLConnection.getDefaultHostnameVerifier().verify(targetHost, sess)) {
+                return Triple(false, 0, "чужой серт.")
+            }
+
+            val req = "GET $path HTTP/1.1\r\n" +
+                "Host: $targetHost\r\n" +
+                "User-Agent: Mozilla/5.0 (Linux; Android 14) Chrome/131.0.0.0 Mobile Safari/537.36\r\n" +
+                "Accept-Language: en-US,en;q=0.9\r\n" +
+                "Accept-Encoding: identity\r\n" +
+                "Connection: close\r\n\r\n"
+            ssl.outputStream.write(req.toByteArray(Charsets.US_ASCII))
+            ssl.outputStream.flush()
+
+            val buf = ByteArray(4096)
+            val n = ssl.inputStream.read(buf)
+            if (n <= 0) return Triple(false, 0, "нет данных")
+            val head = String(buf, 0, n, Charsets.UTF_8)
+            val firstLine = head.substringBefore("\r\n")
+            val code = firstLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+            val low = head.lowercase()
+
+            if (checkGeoblock) {
+                if (code == 451 || code == 429 ||
+                    low.contains("/sorry") ||
+                    low.contains("available-regions") ||
+                    low.contains("unsupported_country") ||
+                    low.contains("country_not_supported") ||
+                    low.contains("unusual traffic") ||
+                    low.contains("not available in your") ||
+                    low.contains("unavailable in your")
+                ) {
+                    return Triple(false, 0, "геоблок РФ")
+                }
+            }
+
+            val isValidHttp = code in 200..399 ||
+                (code == 401 && targetHost == "api.openai.com") ||
+                (allowCfChallenge && code == 403 && (low.contains("cf-ray") || low.contains("cf-mitigated") || low.contains("just a moment")))
+
+            if (!isValidHttp) {
+                return Triple(false, 0, if (code > 0) "HTTP $code" else "нет HTTP")
+            }
+
+            val ms = maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
+            Triple(true, ms, "OK")
+        } catch (_: SocketTimeoutException) {
+            Triple(false, 0, "таймаут")
+        } catch (_: SSLPeerUnverifiedException) {
+            Triple(false, 0, "чужой серт.")
+        } catch (_: SSLHandshakeException) {
+            Triple(false, 0, "обрыв TLS")
+        } catch (_: Exception) {
+            Triple(false, 0, "нет связи")
+        } finally {
+            try { ssl?.close() } catch (_: Exception) {}
+            try { raw?.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun tlsViaVlessDomainOrIp(socksPort: Int, targetHostOrIp: String, sniHost: String): Triple<Boolean, Int, String> {
+        val t0 = System.nanoTime()
+        var raw: Socket? = null
+        var ssl: SSLSocket? = null
+        return try {
+            val (sock, connErr) = openVlessSocks5DomainSocket(socksPort, targetHostOrIp, 443, VLESS_PROBE_TIMEOUT_MS)
+            if (sock == null) return Triple(false, 0, connErr)
+            raw = sock
+            val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
+            ssl = sf.createSocket(raw, sniHost, 443, true) as SSLSocket
+            ssl.soTimeout = VLESS_PROBE_TIMEOUT_MS
+            ssl.startHandshake()
+            val ms = maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
+            Triple(true, ms, "OK")
+        } catch (_: SocketTimeoutException) {
+            Triple(false, 0, "таймаут")
+        } catch (_: Exception) {
+            Triple(false, 0, "нет связи")
+        } finally {
+            try { ssl?.close() } catch (_: Exception) {}
+            try { raw?.close() } catch (_: Exception) {}
         }
     }
 
@@ -135,7 +366,6 @@ object ServiceTileProber {
         activeTgSocks: TelegramSocksProxy?,
         tgSocksPool: List<TelegramSocksProxy>
     ): TileProbeOutcome {
-        // 1. Если есть активный или резервный SOCKS5-прокси — пингуем реальным TLS к DC Telegram
         val proxyToTest = activeTgSocks ?: tgSocksPool.firstOrNull()
         if (proxyToTest != null) {
             val ping = TelegramProxyTester.probeSocks5ToTelegram(proxyToTest, timeoutMs = PROBE_TIMEOUT_MS)
@@ -143,14 +373,12 @@ object ServiceTileProber {
                 return TileProbeOutcome("telegram", true, ping, "Прокси · ${ping} мс")
             }
         }
-        // 2. Если включён ByeDPI — проверяем telegram.org через локальный SOCKS5 ByeDPI
         if (vpnRunning && settings.dpiEnabled) {
             val (okDpi, msDpi, _) = tlsHandshakeViaLocalSocks5("149.154.167.99", "telegram.org", PROBE_TIMEOUT_MS)
             if (okDpi) {
                 return TileProbeOutcome("telegram", true, msDpi, "DPI · ${msDpi} мс")
             }
         }
-        // 3. Прямая проверка DC Telegram
         val (ok, ms, err) = tlsHandshakeDirect("149.154.167.99", "telegram.org", PROBE_TIMEOUT_MS)
         return if (ok) {
             TileProbeOutcome("telegram", true, ms, "прямой · ${ms} мс")
@@ -193,7 +421,6 @@ object ServiceTileProber {
                 return TileProbeOutcome(key, true, msDirect, "${msDirect} мс")
             }
 
-            // Если прямой TLS до релея оборвался при включённом ByeDPI — пробуем через локальный SOCKS5:1080
             if (vpnRunning && settings.dpiEnabled) {
                 val (okDpi, msDpi, errDpi) = tlsHandshakeViaLocalSocks5(ip, host, PROBE_TIMEOUT_MS)
                 if (okDpi) {
@@ -246,13 +473,11 @@ object ServiceTileProber {
         activeAiEval: StrategyEvalResult?,
         forceFresh: Boolean
     ): String {
-        // 1. Закреплённые пины (именно их отдаёт SmartDnsResolver в первую очередь)
         val pinned = pinnedMap[host]?.ips
             ?.map { it.ip }
             ?.firstOrNull { it.isNotBlank() && !SmartDnsResolver.isKnownDirectGeoBlockedIp(host, it) }
         if (!pinned.isNullOrEmpty()) return pinned
 
-        // 2. Локальный SmartDNS-сервер 127.0.0.1:1053 (если VPN + DPI запущен)
         if (vpnRunning && settings.dpiEnabled) {
             val localIp = queryUdpSingleA("127.0.0.1", DpiProtocol.LOCAL_SMARTDNS_PORT, host, 1100)
             if (localIp.isNotEmpty() && !SmartDnsResolver.isKnownDirectGeoBlockedIp(host, localIp)) {
@@ -260,13 +485,11 @@ object ServiceTileProber {
             }
         }
 
-        // 3. Результат активной стратегии из последнего скана
         val evalIp = activeAiEval?.targetResults
             ?.firstOrNull { it.host == host && it.ok && it.ip.isNotBlank() && !SmartDnsResolver.isKnownDirectGeoBlockedIp(host, it.ip) }
             ?.ip
         if (!evalIp.isNullOrEmpty()) return evalIp
 
-        // 4. Кэш быстрого резолва
         val now = System.currentTimeMillis()
         val cacheKey = "ai:${settings.activeStrategyId}:$host"
         if (!forceFresh) {
@@ -275,7 +498,6 @@ object ServiceTileProber {
             }
         }
 
-        // 5. Активная стратегия или встроенные DoH-провайдеры (GeoHide / Bezmezhau / dns-ai / свой DoH)
         val strat = settings.activeStrategyOrNull()
         if (strat != null && strat.transport != StrategyTransport.MULTI_AUTO) {
             val (ips, _, _) = fallbackResolver.queryStrategyIpv4(strat, host, 1500)
@@ -376,14 +598,12 @@ object ServiceTileProber {
             val out = rawSock.getOutputStream()
             val inp = DataInputStream(rawSock.getInputStream())
 
-            // SOCKS5 greeting
             out.write(byteArrayOf(0x05, 0x01, 0x00))
             out.flush()
             if (inp.readUnsignedByte() != 0x05 || inp.readUnsignedByte() != 0x00) {
                 return Triple(false, 0, "DPI не готов")
             }
 
-            // SOCKS5 CONNECT to ip:443
             val req = byteArrayOf(
                 0x05, 0x01, 0x00, 0x01,
                 ipBytes[0], ipBytes[1], ipBytes[2], ipBytes[3],
@@ -394,7 +614,7 @@ object ServiceTileProber {
 
             val rVer = inp.readUnsignedByte()
             val rRep = inp.readUnsignedByte()
-            inp.readUnsignedByte() // RSV
+            inp.readUnsignedByte()
             val rAtyp = inp.readUnsignedByte()
             if (rVer != 0x05 || rRep != 0x00) {
                 return Triple(false, 0, "недоступен")

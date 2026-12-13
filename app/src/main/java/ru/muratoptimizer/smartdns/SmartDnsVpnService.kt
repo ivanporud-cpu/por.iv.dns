@@ -705,7 +705,7 @@ class SmartDnsVpnService : VpnService() {
                         val effOp = MobileOperatorProfile.resolveEffective(this, cfg.vlessOperatorCode)
                         vPool = VlessCatalog.sortPool(
                             cached.take(400),
-                            ru.muratoptimizer.smartdns.vless.VlessSortMode.BY_RATING,
+                            ru.muratoptimizer.smartdns.vless.VlessSortMode.BY_COVERAGE,
                             cfg.vlessPreferMobileReality,
                             effOp
                         )

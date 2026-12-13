@@ -246,7 +246,8 @@ class MainActivity : AppCompatActivity() {
 
     private var vlessSources: List<VlessSubSource> = emptyList()
     private var vlessPool: List<VlessNode> = emptyList()
-    private var vlessSortMode: VlessSortMode = VlessSortMode.BY_RATING
+    private var vlessSortMode: VlessSortMode = VlessSortMode.BY_COVERAGE
+    private var lastVlessTileTriggerKey: String = ""
     private var vlessDownloadRunning: Boolean = false
     private var vlessScanRunning: Boolean = false
     private val vlessCancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -465,7 +466,7 @@ class MainActivity : AppCompatActivity() {
         override fun run() {
             if (!tileCarouselRunning) return
             if (activeTabIndex == 0 && !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning) {
-                val keys = ServiceTileProber.CAROUSEL_KEYS
+                val keys = if (VpnStateBus.isRunning() && settings.vlessEnabled) ServiceTileProber.VLESS_CAROUSEL_KEYS else ServiceTileProber.CAROUSEL_KEYS
                 if (keys.isNotEmpty()) {
                     val key = keys[tileCarouselIndex % keys.size]
                     tileCarouselIndex = (tileCarouselIndex + 1) % keys.size
@@ -570,9 +571,7 @@ class MainActivity : AppCompatActivity() {
         tgSocksPool = AppSettings.loadTelegramSocksPool(this)
         tgMtprotoPool = AppSettings.loadTelegramMtprotoPool(this)
         WhitelistCidrCache.ensureLoaded(this)
-        vlessPool = VlessCatalog.sortPool(AppSettings.loadVlessPool(this), vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
         vlessSources = AppSettings.loadVlessSources(this)
-        WhitelistCidrCache.ensureLoaded(this)
         vlessPool = VlessCatalog.sortPool(AppSettings.loadVlessPool(this), vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
 
         AppSettings.logI(
@@ -2400,14 +2399,16 @@ class MainActivity : AppCompatActivity() {
         ServiceTileProber.clearCache()
     }
 
-    private fun probeAllTilesNow() {
+    private fun probeAllTilesNow(silentToast: Boolean = false) {
         if (fullAutoSetupRunning) {
-            Toast.makeText(this, "Дождитесь завершения автонастройки", Toast.LENGTH_SHORT).show()
+            if (!silentToast) Toast.makeText(this, "Дождитесь завершения автонастройки", Toast.LENGTH_SHORT).show()
             return
         }
-        Toast.makeText(this, "Проверяю пинг всех сервисов…", Toast.LENGTH_SHORT).show()
+        if (!silentToast) {
+            Toast.makeText(this, "Проверяю пинг всех сервисов…", Toast.LENGTH_SHORT).show()
+        }
         for (key in serviceTiles.keys) {
-            probeSingleTileAsync(key, isManualTap = true)
+            probeSingleTileAsync(key, isManualTap = !silentToast)
         }
     }
 
@@ -2512,7 +2513,13 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        // 2. Telegram (Watchdog + мгновенный пинг по тапу)
+        // 2. Telegram (в режиме БС/VLESS пингуется через Xray :1095; на Wi-Fi — через Watchdog/прокси)
+        if (vpnRunning && settings.vlessEnabled) {
+            renderProbedOrCachedTile(
+                key = "telegram",
+                fallback = { applyTileVisual("telegram", 0, "—", "VLESS · тап") }
+            )
+        } else {
         val tgSnap = TelegramStateBus.snapshot()
         val tgMode = settings.tgProxyModeEnum()
         val tgTransparentReady = tgMode != TelegramProxyMode.AUTO_VPN_TRANSPARENT || settings.dpiEnabled
@@ -2558,6 +2565,7 @@ class MainActivity : AppCompatActivity() {
             activeDpi != null || activeWeb != null -> applyTileVisual("telegram", -1, "✖", "нет прокси")
             else -> applyTileVisual("telegram", 0, "—", "тап — пинг")
         }
+        }
 
         // 3. Perplexity (работает через прямой DNS + ByeDPI, независимо от SmartDNS)
         renderProbedOrCachedTile(
@@ -2588,7 +2596,7 @@ class MainActivity : AppCompatActivity() {
 
         val pinnedMap = AppSettings.loadRankedRoutes(this)
         for ((key, matcher) in aiTileMatchers) {
-            if (!settings.dnsEnabled) {
+            if (!settings.dnsEnabled && !(vpnRunning && settings.vlessEnabled)) {
                 applyTileVisual(key, 0, "—", "SmartDNS выкл.")
                 continue
             }
@@ -5386,13 +5394,16 @@ class MainActivity : AppCompatActivity() {
     private fun renderVlessRuntime(snap: VlessRuntimeSnapshot) {
         if (!::tvVlessLiveStatus.isInitialized) return
         val hasBin = VlessXrayEngine.isXrayAvailable(this)
+        val ccTag = if (snap.exitCountry.isNotBlank()) " [${snap.exitCountry}]" else ""
+        val gemTag = if (snap.geminiOk) " · Gem✓" else ""
+        val dataTag = if (snap.dataOk) " · 24КБ✓" else ""
         tvVlessLiveStatus.text = when {
             !hasBin -> "⚠ Ядро libxray.so не встроено (нужна сборка APK через GitHub Actions)"
             snap.running -> {
-                val activeName = snap.activeNode?.name?.take(22) ?: "VLESS"
+                val activeName = snap.activeNode?.name?.take(20) ?: "VLESS"
                 val pingTxt = if (snap.lastPingMs in 1..8999) "${snap.lastPingMs} мс" else "—"
                 val foTxt = if (snap.failovers > 0) " · перекл.: ${snap.failovers}" else ""
-                "✓ Активен #${snap.activeIndex + 1}/${snap.reserveCount}: $activeName · $pingTxt$foTxt"
+                "✓ Активен #${snap.activeIndex + 1}/${snap.reserveCount}: $activeName · $pingTxt$ccTag$gemTag$dataTag$foTxt"
             }
             settings.vlessEnabled -> "Режим БС/VLESS выбран (резерв: ${vlessPool.size}) — включите VPN на Главной"
             else -> "Выключен (на Wi-Fi по умолчанию ВЫКЛ) · Резерв: ${vlessPool.size}"
@@ -5408,6 +5419,21 @@ class MainActivity : AppCompatActivity() {
             )
         )
         renderHomeVlessWidget(snap)
+
+        // Как только VLESS поднялся или переключился на другой узел — очищаем старые красные плитки и сразу перепроверяем!
+        val triggerKey = if (snap.running) "ON:${snap.activeNode?.id.orEmpty()}" else "OFF"
+        if (triggerKey != lastVlessTileTriggerKey) {
+            lastVlessTileTriggerKey = triggerKey
+            clearLiveTileProbes()
+            updateServiceStatusTiles()
+            if (snap.running && isActivityVisible) {
+                speedHandler.postDelayed({
+                    if (!isFinishing && !isDestroyed && VlessStateBus.snapshot.running) {
+                        probeAllTilesNow(silentToast = true)
+                    }
+                }, 700L)
+            }
+        }
     }
 
     private fun renderHomeVlessWidget(snap: VlessRuntimeSnapshot) {
@@ -5440,8 +5466,11 @@ class MainActivity : AppCompatActivity() {
                 val idxNum = if (snap.activeIndex >= 0) snap.activeIndex + 1 else 1
                 val pingVal = if (snap.lastPingMs in 1..8999) snap.lastPingMs else displayNode.effectivePingMs()
                 val pingTxt = if (pingVal in 1..8999) "${pingVal} мс" else "—"
+                val cc = snap.exitCountry.ifBlank { displayNode.exitCountry }
+                val ccTag = if (cc.isNotBlank()) " [$cc]" else ""
+                val gemTag = if (snap.geminiOk || displayNode.hasGeminiAccess()) " · Gem✓" else ""
                 val foTxt = if (snap.failovers > 0) " · ⟳${snap.failovers}" else ""
-                "● #$idxNum/$totalReserve ${displayNode.tier.badge} · ${displayNode.name.take(22)} · $pingTxt$foTxt"
+                "● #$idxNum/$totalReserve$ccTag ${displayNode.tier.badge} · ${displayNode.name.take(18)} · $pingTxt$gemTag$foTxt"
             }
             settings.vlessEnabled && displayNode != null -> {
                 val pVal = displayNode.effectivePingMs()
@@ -5570,12 +5599,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderVlessNodeDetail(node: VlessNode, rankNumber: Int) {
+        val gemCnt = vlessPool.count { it.hasGeminiAccess() }
+        val dataCnt = vlessPool.count { it.hasRealData() }
         val realityCnt = vlessPool.count { it.tier.rank <= 2 }
-        val xhttpCnt = vlessPool.count { it.tier.rank == 3 }
-        val nakedCnt = vlessPool.count { it.tier.isNakedTls443 }
         tvVlessSelectedSummary.text =
-            "Выбран #$rankNumber из ${vlessPool.size} резервных · ${node.tier.badge} · ${node.effectivePingMs()} мс " +
-                "(Reality: $realityCnt · XHTTP: $xhttpCnt" + (if (nakedCnt > 0) " · TLS443: $nakedCnt" else "") + ")"
+            "Выбран #$rankNumber из ${vlessPool.size} · ${node.tier.badge} · ${node.effectivePingMs()} мс " +
+                "(Gemini✓: $gemCnt · 24КБ✓: $dataCnt · Reality: $realityCnt)"
 
         val sb = StringBuilder()
         sb.appendLine(node.detailBlock())
@@ -5586,7 +5615,9 @@ class MainActivity : AppCompatActivity() {
             val mark = if (n.id == node.id) "▶" else " "
             val p = n.effectivePingMs().let { if (it in 1..8999) "${it}мс" else "—" }
             val cov = if (n.totalTargets > 0) "${n.passedTargets}/${n.totalTargets}" else "TCP"
-            sb.appendLine("$mark#${i + 1} [$p|$cov] ${n.tier.badge} · ${n.name.take(22)} (${n.sni.ifBlank { n.host }.take(18)})")
+            val gMark = if (n.hasGeminiAccess()) " Gem✓" else ""
+            val cMark = if (n.exitCountry.isNotBlank()) " [${n.exitCountry}]" else ""
+            sb.appendLine("$mark#${i + 1} [$p|$cov]$gMark$cMark ${n.tier.badge} · ${n.name.take(18)} (${n.sni.ifBlank { n.host }.take(16)})")
         }
         if (vlessPool.size > 25) {
             sb.appendLine("… и ещё ${vlessPool.size - 25} резервных узлов в списке выбора выше.")

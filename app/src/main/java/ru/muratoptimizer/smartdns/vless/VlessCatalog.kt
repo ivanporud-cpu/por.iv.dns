@@ -435,6 +435,9 @@ object VlessCatalog {
         val hasMeasuredPing = node.ok || node.effectivePingMs() < 9000
         val pingPoints = if (hasMeasuredPing) ((3500 - ping).coerceAtLeast(0)) / 4 else 0
         val coveragePoints = node.passedTargets * 320
+        val geminiBonus = if (node.hasGeminiAccess()) 750 else 0
+        val dataBonus = if (node.hasRealData()) 500 else 0
+        val ruExitPenalty = if (node.exitCountry.equals("RU", true) || node.exitCountry.equals("BY", true)) -450 else 0
         val baseTier = if (preferMobileReality) node.tier.scoreBonus else (if (node.tier.isNakedTls443) -40 else 100)
         val opTierDelta = when (node.tier) {
             VlessTier.REALITY_VISION -> operator.realityVisionBonusDelta
@@ -453,9 +456,15 @@ object VlessCatalog {
             if (operator.preferRussianCidr) 360 else 200
         } else 0
         val realVerifiedBonus = if (node.realPingMs in 1..8999) 450 else 0
-        return realVerifiedBonus + coveragePoints + baseTier + opTierDelta + sniBonus + cidrBonus + pingPoints
+        return realVerifiedBonus + geminiBonus + dataBonus + ruExitPenalty + coveragePoints + baseTier + opTierDelta + sniBonus + cidrBonus + pingPoints
     }
 
+    /**
+     * Многоуровневая сортировка резерва VLESS:
+     * - BY_COVERAGE (Охват -> Пинг, по умолчанию): ok -> Gemini✓ -> 24КБ✓ -> охват (5/5..1/5) -> самый низкий пинг -> рейтинг.
+     * - BY_RATING (Рейтинг -> Пинг): ok -> Gemini✓ -> 24КБ✓ -> интегральный рейтинг -> самый низкий пинг.
+     * - BY_PING (Пинг -> Охват): ok -> 24КБ✓ (подтверждённые данные) -> самый низкий пинг -> Gemini✓ -> охват.
+     */
     fun sortPool(
         nodes: List<VlessNode>,
         sortMode: VlessSortMode,
@@ -464,22 +473,28 @@ object VlessCatalog {
     ): List<VlessNode> {
         val rescored = nodes.map { it.copy(score = computeScore(it, preferMobileReality, operator)) }
         return when (sortMode) {
+            VlessSortMode.BY_COVERAGE -> rescored.sortedWith(
+                compareByDescending<VlessNode> { it.ok }
+                    .thenByDescending { it.hasGeminiAccess() }
+                    .thenByDescending { it.hasRealData() }
+                    .thenByDescending { it.passedTargets }
+                    .thenBy { it.effectivePingMs() }
+                    .thenByDescending { it.score }
+            )
             VlessSortMode.BY_RATING -> rescored.sortedWith(
                 compareByDescending<VlessNode> { it.ok }
+                    .thenByDescending { it.hasGeminiAccess() }
+                    .thenByDescending { it.hasRealData() }
                     .thenByDescending { it.score }
                     .thenBy { it.effectivePingMs() }
             )
             VlessSortMode.BY_PING -> rescored.sortedWith(
                 compareByDescending<VlessNode> { it.ok }
+                    .thenByDescending { it.hasRealData() }
                     .thenBy { it.effectivePingMs() }
+                    .thenByDescending { it.hasGeminiAccess() }
                     .thenByDescending { it.passedTargets }
-                    .thenBy { it.tier.rank }
-            )
-            VlessSortMode.BY_COVERAGE -> rescored.sortedWith(
-                compareByDescending<VlessNode> { it.ok }
-                    .thenByDescending { it.passedTargets }
-                    .thenBy { if (preferMobileReality) it.tier.rank else 0 }
-                    .thenBy { it.effectivePingMs() }
+                    .thenByDescending { it.score }
             )
         }
     }

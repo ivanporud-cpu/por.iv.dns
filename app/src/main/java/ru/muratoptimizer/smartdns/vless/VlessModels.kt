@@ -31,12 +31,12 @@ enum class VlessTier(
 }
 
 enum class VlessSortMode(val code: String) {
-    BY_RATING("rating"),
-    BY_PING("ping"),
-    BY_COVERAGE("coverage");
+    BY_COVERAGE("coverage"), // Многоуровневая: Gemini✓ → 24КБ✓ → Охват (5/5..1/5) → Пинг → Рейтинг
+    BY_RATING("rating"),     // Многоуровневая: Gemini✓ → 24КБ✓ → Рейтинг → Пинг
+    BY_PING("ping");         // Многоуровневая: 24КБ✓ → Пинг → Gemini✓ → Охват
 
     companion object {
-        fun fromCode(c: String?): VlessSortMode = values().firstOrNull { it.code == c } ?: BY_RATING
+        fun fromCode(c: String?): VlessSortMode = values().firstOrNull { it.code == c } ?: BY_COVERAGE
     }
 }
 
@@ -47,7 +47,7 @@ data class VlessSubSource(
     val category: String = "Whitelist",
     val enabled: Boolean = true,
     val isCustom: Boolean = false,
-    val operators: Set<String> = emptySet() // пусто = все операторы; иначе коды mts/megafon/beeline/tele2/yota
+    val operators: Set<String> = emptySet()
 ) {
     fun matchesOperator(op: MobileOperatorProfile): Boolean {
         if (isCustom || op == MobileOperatorProfile.ALL || op == MobileOperatorProfile.AUTO || operators.isEmpty()) {
@@ -118,11 +118,21 @@ data class VlessNode(
     val targetDetails: String = "",
     val score: Int = 0,
     val ok: Boolean = false,
-    val lastCheckedMs: Long = 0L
+    val lastCheckedMs: Long = 0L,
+    val geminiOk: Boolean = false,
+    val dataVerified: Boolean = false,
+    val exitCountry: String = ""
 ) {
     fun effectivePingMs(): Int = if (realPingMs in 1..8999) realPingMs else tcpPingMs
 
+    fun hasGeminiAccess(): Boolean = geminiOk || targetDetails.contains("Gemini✓")
+
+    fun hasRealData(): Boolean = dataVerified || targetDetails.contains("24КБ✓") || targetDetails.contains("Данные✓")
+
     fun isLikelyRussianServer(): Boolean {
+        val cc = exitCountry.trim().uppercase()
+        if (cc == "RU" || cc == "BY") return true
+        if (cc.length == 2) return false
         val low = name.lowercase()
         return name.contains("🇷🇺") ||
             low.contains("russia") ||
@@ -137,13 +147,16 @@ data class VlessNode(
         val pMs = effectivePingMs()
         val pStr = if (pMs in 1..8999) "${pMs}мс" else "—"
         val covStr = if (totalTargets > 0) " · $passedTargets/$totalTargets" else ""
-        val sniShort = sni.ifBlank { host }.take(22)
-        val cleanName = name.ifBlank { "$host:$port" }.take(24)
-        return "$prefix${tier.badge} · $pStr$covStr · $cleanName ($sniShort)"
+        val gemStr = if (hasGeminiAccess()) " · Gem✓" else ""
+        val ccStr = if (exitCountry.isNotBlank()) " [${exitCountry.uppercase()}]" else ""
+        val sniShort = sni.ifBlank { host }.take(20)
+        val cleanName = name.ifBlank { "$host:$port" }.take(22)
+        return "$prefix${tier.badge} · $pStr$covStr$gemStr$ccStr · $cleanName ($sniShort)"
     }
 
     fun detailBlock(): String = buildString {
-        appendLine("Узел: ${name.ifBlank { "$host:$port" }}")
+        val ccTag = if (exitCountry.isNotBlank()) "  [Выход: ${exitCountry.uppercase()}]" else ""
+        appendLine("Узел: ${name.ifBlank { "$host:$port" }}$ccTag")
         appendLine("Тип: ${tier.badge}  (${protocol.uppercase()} / $network / $security)")
         appendLine("Адрес: $host:$port" + if (flow.isNotEmpty()) "  ·  flow=$flow" else "")
         if (sni.isNotEmpty()) appendLine("SNI маскировка: $sni" + if (fingerprint.isNotEmpty()) "  ·  fp=$fingerprint" else "")
@@ -152,7 +165,11 @@ data class VlessNode(
         }
         val rPing = if (realPingMs in 1..8999) "${realPingMs} мс" else "—"
         val tPing = if (tcpPingMs in 1..8999) "${tcpPingMs} мс" else "—"
-        appendLine("Пинг: реальный $rPing · TCP $tPing · Рейтинг: $score")
+        val flags = buildList {
+            if (hasGeminiAccess()) add("Gemini✓")
+            if (hasRealData()) add("24КБ✓")
+        }.joinToString(" · ")
+        appendLine("Пинг: реальный $rPing · TCP $tPing · Рейтинг: $score" + if (flags.isNotEmpty()) " · $flags" else "")
         if (targetDetails.isNotEmpty()) {
             appendLine("Тесты ($passedTargets/$totalTargets): $targetDetails")
         }
@@ -194,6 +211,9 @@ data class VlessNode(
         put("sc", score)
         put("ok", ok)
         put("ts", lastCheckedMs)
+        put("gem", geminiOk)
+        put("data", dataVerified)
+        put("cc", exitCountry)
     }
 
     companion object {
@@ -202,6 +222,7 @@ data class VlessNode(
             val host = o.optString("host", "").trim()
             val port = o.optInt("port", 0)
             if (id.isEmpty() || host.isEmpty() || port !in 1..65535) return null
+            val det = o.optString("det", "")
             return VlessNode(
                 id = id,
                 rawUri = o.optString("raw", ""),
@@ -231,10 +252,13 @@ data class VlessNode(
                 realPingMs = o.optInt("ping", 9999),
                 passedTargets = o.optInt("pass", 0),
                 totalTargets = o.optInt("tot", 0),
-                targetDetails = o.optString("det", ""),
+                targetDetails = det,
                 score = o.optInt("sc", 0),
                 ok = o.optBoolean("ok", false),
-                lastCheckedMs = o.optLong("ts", 0L)
+                lastCheckedMs = o.optLong("ts", 0L),
+                geminiOk = o.optBoolean("gem", det.contains("Gemini✓")),
+                dataVerified = o.optBoolean("data", det.contains("24КБ✓")),
+                exitCountry = o.optString("cc", "").trim().uppercase()
             )
         }
     }
@@ -248,7 +272,10 @@ data class VlessRuntimeSnapshot(
     val lastPingMs: Int = -1,
     val failovers: Int = 0,
     val xrayBinaryPresent: Boolean = true,
-    val statusText: String = "Выключен"
+    val statusText: String = "Выключен",
+    val geminiOk: Boolean = false,
+    val dataOk: Boolean = false,
+    val exitCountry: String = ""
 )
 
 object VlessStateBus {

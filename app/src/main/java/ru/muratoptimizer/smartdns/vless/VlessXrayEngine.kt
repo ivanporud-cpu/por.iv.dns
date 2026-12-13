@@ -87,7 +87,22 @@ class VlessXrayEngine(
     @Volatile
     private var lastLivePingMs: Int = -1
     @Volatile
+    private var lastLiveGeminiOk: Boolean = false
+    @Volatile
+    private var lastLiveDataOk: Boolean = false
+    @Volatile
+    private var lastLiveCountry: String = ""
+    @Volatile
     private var watchdogThread: Thread? = null
+
+    private data class TunnelHealth(
+        val pingMs: Int,
+        val geminiOk: Boolean = false,
+        val dataOk: Boolean = false,
+        val exitCountry: String = ""
+    ) {
+        val ok: Boolean get() = pingMs > 0
+    }
 
     fun isRunning(): Boolean = running.get()
 
@@ -150,11 +165,11 @@ class VlessXrayEngine(
         if (quickTcpCheck(prefNode.host, prefNode.port, 1200) > 0) {
             val (ok, err) = launchXrayForNode(bin, prefNode, startIdx)
             if (ok) {
-                val realMs = probeLocalXrayTunnel(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, 3200)
-                if (realMs > 0) {
-                    lastLivePingMs = realMs
+                val h = probeTunnelHealth(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, 3200, checkGeminiAndData = true)
+                if (h.ok) {
+                    applyHealth(h)
                     launched = true
-                    publishState("✓ Активен #${startIdx + 1}/${reservePool.size} · ${realMs} мс · ${prefNode.tier.badge}")
+                    publishState(formatActiveBanner(startIdx, prefNode, h))
                 } else {
                     failedCooldownUntil[prefNode.id] = System.currentTimeMillis() + 90_000L
                 }
@@ -163,10 +178,10 @@ class VlessXrayEngine(
             }
         }
 
-        // 2. Если предпочтительный узел не прошёл реальный HTTPS на этом операторе —
-        //    быстрый параллельный отбор живого узла (TCP 24 потока + пакетный Xray-тест по 16 узлов!)
+        // 2. Если предпочтительный узел не прошёл реальный тест данных/HTTPS —
+        //    быстрый параллельный отбор живого узла (приоритет: Gemini✓ + 24КБ✓ -> мин. пинг!)
         if (!launched && running.get()) {
-            publishState("⚡ Ищу рабочий узел для этого оператора (из ${reservePool.size})…")
+            publishState("⚡ Ищу рабочий узел с Gemini/данными (из ${reservePool.size})…")
             val allOrdered = buildList {
                 for (off in 0 until reservePool.size) {
                     val idx = (startIdx + off) % reservePool.size
@@ -176,12 +191,12 @@ class VlessXrayEngine(
             val tcpLive = findTcpReachableIndices(allOrdered, maxToReturn = 32, chunkSize = 80)
             val batchWinner = if (tcpLive.isNotEmpty()) findFirstRealWorkingByBatch(bin, tcpLive) else null
             if (batchWinner != null && running.get()) {
-                val (winIdx, winPing) = batchWinner
+                val (winIdx, winHealth) = batchWinner
                 val (ok, err) = launchXrayForNode(bin, reservePool[winIdx], winIdx)
                 if (ok) {
-                    lastLivePingMs = winPing
+                    applyHealth(winHealth)
                     launched = true
-                    publishState("✓ Активен #${winIdx + 1}/${reservePool.size} · ${winPing} мс · ${reservePool[winIdx].tier.badge}")
+                    publishState(formatActiveBanner(winIdx, reservePool[winIdx], winHealth))
                 } else {
                     lastErr = err
                 }
@@ -274,15 +289,16 @@ class VlessXrayEngine(
         if (!running.get()) return
         val bin = findXrayBinary(context) ?: return
         thread(name = "VlessCheckNow", isDaemon = true) {
-            val ping = probeLocalXrayTunnel(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, timeoutMs = 3600)
-            if (ping > 0) {
-                lastLivePingMs = ping
-                publishState("✓ Связь OK · ${ping} мс · резерв ${reservePool.size}")
+            val h = probeTunnelHealth(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, timeoutMs = 3600, checkGeminiAndData = true)
+            if (h.ok) {
+                applyHealth(h)
+                val cur = activeNode
+                publishState(if (cur != null) formatActiveBanner(activeIdx, cur, h) else "✓ Связь OK · ${h.pingMs} мс")
             } else if (autoFailoverEnabled) {
                 failoverToNext(bin, "обрыв при проверке пинга")
             } else {
                 lastLivePingMs = -1
-                publishState("⚠ Нет ответа через узел (автопереключение выкл.)")
+                publishState("⚠ Нет реального интернета через узел (автопереключение выкл.)")
             }
         }
     }
@@ -295,6 +311,9 @@ class VlessXrayEngine(
         activeNode = null
         activeIdx = -1
         lastLivePingMs = -1
+        lastLiveGeminiOk = false
+        lastLiveDataOk = false
+        lastLiveCountry = ""
         VlessStateBus.update(
             VlessRuntimeSnapshot(
                 running = false,
@@ -398,14 +417,22 @@ class VlessXrayEngine(
                         AppSettings.logW("VLESS_WD", "Процесс Xray остановился — переключаю на резерв")
                         consecutiveFails = 2
                     } else {
-                        val ping = probeLocalXrayTunnel(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, timeoutMs = 3800)
-                        if (ping > 0) {
+                        val h = probeTunnelHealth(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, timeoutMs = 3800, checkGeminiAndData = false)
+                        if (h.ok) {
                             consecutiveFails = 0
-                            lastLivePingMs = ping
+                            lastLivePingMs = h.pingMs
+                            if (h.exitCountry.isNotEmpty()) lastLiveCountry = h.exitCountry
                             val cur = activeNode
                             publishState(
-                                "✓ Активен #${activeIdx + 1}/${reservePool.size} · ${ping} мс" +
-                                    (if (cur != null) " · ${cur.tier.badge}" else "")
+                                if (cur != null) {
+                                    formatActiveBanner(
+                                        activeIdx,
+                                        cur,
+                                        TunnelHealth(h.pingMs, lastLiveGeminiOk, lastLiveDataOk || h.dataOk, lastLiveCountry)
+                                    )
+                                } else {
+                                    "✓ Активен #${activeIdx + 1}/${reservePool.size} · ${h.pingMs} мс"
+                                }
                             )
                         } else {
                             consecutiveFails++
@@ -461,14 +488,15 @@ class VlessXrayEngine(
             var switched = false
             val batchWinner = findFirstRealWorkingByBatch(bin, toTry)
             if (batchWinner != null && running.get()) {
-                val (winIdx, livePing) = batchWinner
+                val (winIdx, winHealth) = batchWinner
                 val cand = reservePool[winIdx]
                 val (ok, _) = launchXrayForNode(bin, cand, winIdx)
                 if (ok) {
-                    lastLivePingMs = livePing
+                    applyHealth(winHealth)
                     val cnt = failoversCount.incrementAndGet()
-                    AppSettings.logI("VLESS_WD", "✓ Автопереключение #$cnt -> #${winIdx + 1} ${cand.name} (${livePing}мс)")
-                    publishState("✓ Резерв #${winIdx + 1}/$total · ${livePing} мс · перекл.: $cnt")
+                    val gemTag = if (winHealth.geminiOk) " Gem✓" else ""
+                    AppSettings.logI("VLESS_WD", "✓ Автопереключение #$cnt -> #${winIdx + 1} ${cand.name} (${winHealth.pingMs}мс$gemTag)")
+                    publishState("✓ Резерв #${winIdx + 1}/$total · ${winHealth.pingMs} мс$gemTag · перекл.: $cnt")
                     switched = true
                 }
             }
@@ -484,10 +512,11 @@ class VlessXrayEngine(
      * Запускает временный пакетный Xray на портах 11250..11265 и параллельно за ~3.5 сек проверяет
      * реальный HTTPS-выход сразу у 16 кандидатов. Возвращает (poolIndex, pingMs) самого быстрого живого узла!
      */
-    private fun findFirstRealWorkingByBatch(bin: File, indices: List<Int>): Pair<Int, Int>? {
+    private fun findFirstRealWorkingByBatch(bin: File, indices: List<Int>): Pair<Int, TunnelHealth>? {
         val basePort = 11250
         val batchSize = 16
         var offset = 0
+        var bestFallback: Pair<Int, TunnelHealth>? = null
         while (offset < indices.size && running.get()) {
             val end = minOf(offset + batchSize, indices.size)
             val chunkIdx = indices.subList(offset, end)
@@ -511,15 +540,15 @@ class VlessXrayEngine(
                 }
 
                 if (awaitSocksPortOpen(basePort, proc, 2500L)) {
-                    val hits = Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
+                    val hits = Collections.synchronizedList(mutableListOf<Pair<Int, TunnelHealth>>())
                     val ex = Executors.newFixedThreadPool(minOf(16, chunkNodes.size))
                     try {
                         val tasks = chunkIdx.mapIndexed { pos, poolIdx ->
                             Callable {
                                 if (!running.get()) return@Callable
-                                val ms = probeLocalXrayTunnel(basePort + pos, 3200)
-                                if (ms > 0) {
-                                    hits.add(poolIdx to ms)
+                                val h = probeTunnelHealth(basePort + pos, 3200, checkGeminiAndData = true)
+                                if (h.ok) {
+                                    hits.add(poolIdx to h)
                                 } else {
                                     reservePool.getOrNull(poolIdx)?.let { n ->
                                         failedCooldownUntil[n.id] = System.currentTimeMillis() + 90_000L
@@ -527,12 +556,23 @@ class VlessXrayEngine(
                                 }
                             }
                         }
-                        ex.invokeAll(tasks, 5, TimeUnit.SECONDS)
+                        ex.invokeAll(tasks, 8, TimeUnit.SECONDS)
                     } finally {
                         ex.shutdownNow()
                     }
-                    val best = hits.minByOrNull { it.second }
-                    if (best != null) return best
+                    // Многоуровневый выбор победителя: Gemini✓ -> 24КБ✓ -> не-РФ выход -> самый быстрый пинг!
+                    val winner = hits.sortedWith(
+                        compareByDescending<Pair<Int, TunnelHealth>> { it.second.geminiOk }
+                            .thenByDescending { it.second.dataOk }
+                            .thenBy { it.second.exitCountry.equals("RU", true) || it.second.exitCountry.equals("BY", true) }
+                            .thenBy { it.second.pingMs }
+                    ).firstOrNull()
+                    if (winner != null) {
+                        if (winner.second.geminiOk) return winner
+                        if (bestFallback == null || winner.second.pingMs < bestFallback.second.pingMs) {
+                            bestFallback = winner
+                        }
+                    }
                 }
             } catch (_: Exception) {
             } finally {
@@ -547,7 +587,7 @@ class VlessXrayEngine(
             }
             offset = end
         }
-        return null
+        return bestFallback
     }
 
     private fun resolveServerHostIpv4(host: String): String {
@@ -632,21 +672,163 @@ class VlessXrayEngine(
         return false
     }
 
-    /**
-     * Сквозной HTTPS-пинг через локальный Xray SOCKS5: сначала gstatic/generate_204, при отказе — cp.cloudflare.com.
-     */
-    private fun probeLocalXrayTunnel(port: Int, timeoutMs: Int): Int {
-        val p1 = probeSingleHostViaSocks5(port, "www.gstatic.com", "/generate_204", timeoutMs)
-        if (p1 > 0) return p1
-        return probeSingleHostViaSocks5(port, "cp.cloudflare.com", "/generate_204", minOf(timeoutMs, 2600))
+    private fun applyHealth(h: TunnelHealth) {
+        lastLivePingMs = h.pingMs
+        lastLiveGeminiOk = h.geminiOk
+        lastLiveDataOk = h.dataOk
+        lastLiveCountry = h.exitCountry
     }
 
-    private fun probeSingleHostViaSocks5(port: Int, targetHost: String, path: String, timeoutMs: Int): Int {
+    private fun formatActiveBanner(idx: Int, node: VlessNode, h: TunnelHealth): String {
+        val ccTag = if (h.exitCountry.isNotBlank()) " [${h.exitCountry}]" else ""
+        val gemTag = if (h.geminiOk) " · Gem✓" else ""
+        val dataTag = if (h.dataOk) " · 24КБ✓" else ""
+        return "✓ Активен #${idx + 1}/${reservePool.size} · ${h.pingMs} мс$ccTag$gemTag$dataTag · ${node.tier.badge}"
+    }
+
+    private fun probeTunnelHealth(port: Int, timeoutMs: Int, checkGeminiAndData: Boolean): TunnelHealth {
+        val (tracePing, cc) = probeCloudflareTrace(port, timeoutMs)
+        val basePing = if (tracePing > 0) {
+            tracePing
+        } else {
+            probeSingleHostViaSocks5(port, "www.gstatic.com", "/generate_204", timeoutMs, checkGeoblock = false)
+        }
+        if (basePing <= 0) return TunnelHealth(-1)
+
+        if (!checkGeminiAndData) {
+            return TunnelHealth(pingMs = basePing, dataOk = tracePing > 0, exitCountry = cc)
+        }
+
+        val dataOk = probeReal24KbPayload(port, minOf(timeoutMs, 3200))
+        val isRu = cc.equals("RU", true) || cc.equals("BY", true)
+        val gemOk = if (!isRu) {
+            probeSingleHostViaSocks5(port, "gemini.google.com", "/app", minOf(timeoutMs, 3200), checkGeoblock = true) > 0
+        } else false
+
+        return TunnelHealth(pingMs = basePing, geminiOk = gemOk, dataOk = dataOk, exitCountry = cc)
+    }
+
+    private fun probeCloudflareTrace(port: Int, timeoutMs: Int): Pair<Int, String> {
         val t0 = System.nanoTime()
         var raw: Socket? = null
         var ssl: SSLSocket? = null
         return try {
-            raw = Socket()
+            raw = openSocks5DomainSocket(port, "cloudflare.com", 443, timeoutMs) ?: return -1 to ""
+            val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
+            ssl = sf.createSocket(raw, "cloudflare.com", 443, true) as SSLSocket
+            ssl.soTimeout = timeoutMs
+            ssl.startHandshake()
+
+            val req = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: cloudflare.com\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+            ssl.outputStream.write(req.toByteArray(Charsets.US_ASCII))
+            ssl.outputStream.flush()
+
+            val sb = StringBuilder(512)
+            val buf = ByteArray(1024)
+            var total = 0
+            while (total < 2048) {
+                val n = ssl.inputStream.read(buf)
+                if (n <= 0) break
+                sb.append(String(buf, 0, n, Charsets.UTF_8))
+                total += n
+                if (sb.contains("loc=") && sb.contains("ip=")) break
+            }
+            val text = sb.toString()
+            val code = text.substringBefore("\r\n").split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+            if (code !in 200..299 || !text.contains("ip=")) return -1 to ""
+            val cc = Regex("""(?m)^loc=([A-Za-z]{2})\b""").find(text)?.groupValues?.getOrNull(1)?.uppercase().orEmpty()
+            maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt()) to cc
+        } catch (_: Exception) {
+            -1 to ""
+        } finally {
+            try { ssl?.close() } catch (_: Exception) {}
+            try { raw?.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun probeReal24KbPayload(port: Int, timeoutMs: Int): Boolean {
+        var raw: Socket? = null
+        var ssl: SSLSocket? = null
+        return try {
+            raw = openSocks5DomainSocket(port, "speed.cloudflare.com", 443, timeoutMs) ?: return false
+            val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
+            ssl = sf.createSocket(raw, "speed.cloudflare.com", 443, true) as SSLSocket
+            ssl.soTimeout = timeoutMs
+            ssl.startHandshake()
+
+            val req = "GET /__down?bytes=24576 HTTP/1.1\r\nHost: speed.cloudflare.com\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            ssl.outputStream.write(req.toByteArray(Charsets.US_ASCII))
+            ssl.outputStream.flush()
+
+            val buf = ByteArray(4096)
+            var total = 0
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline && total < 19_000) {
+                val n = ssl.inputStream.read(buf)
+                if (n <= 0) break
+                total += n
+            }
+            total >= 18_500
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { ssl?.close() } catch (_: Exception) {}
+            try { raw?.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun probeSingleHostViaSocks5(port: Int, targetHost: String, path: String, timeoutMs: Int, checkGeoblock: Boolean): Int {
+        val t0 = System.nanoTime()
+        var raw: Socket? = null
+        var ssl: SSLSocket? = null
+        return try {
+            raw = openSocks5DomainSocket(port, targetHost, 443, timeoutMs) ?: return -1
+            val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
+            ssl = sf.createSocket(raw, targetHost, 443, true) as SSLSocket
+            ssl.soTimeout = timeoutMs
+            ssl.startHandshake()
+
+            val httpReq = "GET $path HTTP/1.1\r\n" +
+                "Host: $targetHost\r\n" +
+                "User-Agent: Mozilla/5.0 (Linux; Android 14) Chrome/131.0.0.0 Mobile Safari/537.36\r\n" +
+                "Accept-Language: en-US,en;q=0.9\r\n" +
+                "Accept-Encoding: identity\r\n" +
+                "Connection: close\r\n\r\n"
+            ssl.outputStream.write(httpReq.toByteArray(Charsets.US_ASCII))
+            ssl.outputStream.flush()
+
+            val buf = ByteArray(3072)
+            val n = ssl.inputStream.read(buf)
+            if (n <= 0) return -1
+            val resp = String(buf, 0, n, Charsets.UTF_8)
+            val code = resp.substringBefore("\r\n").split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+            if (code !in 200..399) return -1
+            if (checkGeoblock) {
+                val low = resp.lowercase()
+                if (code == 429 || code == 451 ||
+                    low.contains("/sorry") ||
+                    low.contains("available-regions") ||
+                    low.contains("unsupported_country") ||
+                    low.contains("country_not_supported") ||
+                    low.contains("unusual traffic") ||
+                    low.contains("not available in your") ||
+                    low.contains("unavailable in your")
+                ) {
+                    return -1
+                }
+            }
+            maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
+        } catch (_: Exception) {
+            -1
+        } finally {
+            try { ssl?.close() } catch (_: Exception) {}
+            try { raw?.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun openSocks5DomainSocket(port: Int, targetHost: String, targetPort: Int, timeoutMs: Int): Socket? {
+        val raw = Socket()
+        return try {
             raw.tcpNoDelay = true
             raw.connect(InetSocketAddress("127.0.0.1", port), 1400)
             raw.soTimeout = timeoutMs
@@ -655,17 +837,22 @@ class VlessXrayEngine(
 
             out.write(byteArrayOf(5, 1, 0))
             out.flush()
-            if (inp.readUnsignedByte() != 5 || inp.readUnsignedByte() != 0) return -1
+            if (inp.readUnsignedByte() != 5 || inp.readUnsignedByte() != 0) {
+                raw.close(); return null
+            }
 
             val hb = targetHost.toByteArray(Charsets.US_ASCII)
             val req = ByteArray(4 + 1 + hb.size + 2)
             req[0] = 5; req[1] = 1; req[2] = 0; req[3] = 3; req[4] = hb.size.toByte()
             System.arraycopy(hb, 0, req, 5, hb.size)
-            req[5 + hb.size] = 0x01; req[6 + hb.size] = 0xBB.toByte()
+            req[5 + hb.size] = ((targetPort shr 8) and 0xFF).toByte()
+            req[6 + hb.size] = (targetPort and 0xFF).toByte()
             out.write(req)
             out.flush()
 
-            if (inp.readUnsignedByte() != 5 || inp.readUnsignedByte() != 0) return -1
+            if (inp.readUnsignedByte() != 5 || inp.readUnsignedByte() != 0) {
+                raw.close(); return null
+            }
             inp.readUnsignedByte()
             when (inp.readUnsignedByte()) {
                 1 -> inp.readFully(ByteArray(6))
@@ -675,28 +862,10 @@ class VlessXrayEngine(
                     inp.readFully(ByteArray(l + 2))
                 }
             }
-
-            val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
-            ssl = sf.createSocket(raw, targetHost, 443, true) as SSLSocket
-            ssl.soTimeout = timeoutMs
-            ssl.startHandshake()
-
-            val httpReq = "GET $path HTTP/1.1\r\nHost: $targetHost\r\nConnection: close\r\n\r\n"
-            ssl.outputStream.write(httpReq.toByteArray(Charsets.US_ASCII))
-            ssl.outputStream.flush()
-
-            val buf = ByteArray(128)
-            val n = ssl.inputStream.read(buf)
-            if (n <= 0) return -1
-            val resp = String(buf, 0, n, Charsets.US_ASCII)
-            if (resp.startsWith("HTTP/1.") && (resp.contains(" 204") || resp.contains(" 200") || resp.contains(" 30"))) {
-                maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
-            } else -1
+            raw
         } catch (_: Exception) {
-            -1
-        } finally {
-            try { ssl?.close() } catch (_: Exception) {}
-            try { raw?.close() } catch (_: Exception) {}
+            try { raw.close() } catch (_: Exception) {}
+            null
         }
     }
 
@@ -723,7 +892,10 @@ class VlessXrayEngine(
                 lastPingMs = lastLivePingMs,
                 failovers = failoversCount.get(),
                 xrayBinaryPresent = isXrayAvailable(context),
-                statusText = status
+                statusText = status,
+                geminiOk = lastLiveGeminiOk,
+                dataOk = lastLiveDataOk,
+                exitCountry = lastLiveCountry
             )
         )
     }

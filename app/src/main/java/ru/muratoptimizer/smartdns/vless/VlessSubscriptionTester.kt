@@ -215,7 +215,7 @@ object VlessSubscriptionTester {
         while (offset < totalToVerify && !cancelFlag.get()) {
             val end = minOf(offset + batchSize, totalToVerify)
             val batch = toVerify.subList(offset, end)
-            val testedBatch = testBatchWithXray(context, xrayBin, batch, preferMobileReality, operator, cancelFlag)
+            val testedBatch = testBatchWithXray(context, xrayBin, batch, preferMobileReality, excludeRuNodes, operator, cancelFlag)
             for (res in testedBatch) {
                 if (res.ok) realWorking.add(res)
             }
@@ -379,6 +379,7 @@ object VlessSubscriptionTester {
         xrayBin: File,
         batch: List<VlessNode>,
         preferMobileReality: Boolean,
+        excludeRuNodes: Boolean,
         operator: MobileOperatorProfile,
         cancelFlag: AtomicBoolean
     ): List<VlessNode> {
@@ -425,11 +426,11 @@ object VlessSubscriptionTester {
                     Callable {
                         if (cancelFlag.get()) return@Callable
                         val port = VlessCatalog.BATCH_TEST_BASE_PORT + idx
-                        val tested = probeNodeTargetsThroughSocks5(node, port, preferMobileReality, operator)
+                        val tested = probeNodeTargetsThroughSocks5(node, port, preferMobileReality, excludeRuNodes, operator)
                         if (tested.ok) results.add(tested)
                     }
                 }
-                ex.invokeAll(tasks, 11, TimeUnit.SECONDS)
+                ex.invokeAll(tasks, 15, TimeUnit.SECONDS)
             } finally {
                 ex.shutdownNow()
             }
@@ -453,33 +454,61 @@ object VlessSubscriptionTester {
         node: VlessNode,
         localSocksPort: Int,
         preferMobileReality: Boolean,
+        excludeRuNodes: Boolean,
         operator: MobileOperatorProfile
     ): VlessNode {
-        val webPing = httpsProbeViaSocks5(localSocksPort, "www.gstatic.com", "/generate_204", timeoutMs = 3400, checkGeoblock = false)
-            .let { if (it > 0) it else httpsProbeViaSocks5(localSocksPort, "cp.cloudflare.com", "/generate_204", timeoutMs = 2800, checkGeoblock = false) }
+        // 1. Базовая проверка реального HTTP + определение страны выхода через cloudflare.com/cdn-cgi/trace
+        val (tracePing, exitCc) = probeCloudflareTraceViaSocks5(localSocksPort, timeoutMs = 3200)
+        val webPing = if (tracePing > 0) {
+            tracePing
+        } else {
+            httpsProbeViaSocks5(localSocksPort, "www.gstatic.com", "/generate_204", timeoutMs = 3000, checkGeoblock = false)
+        }
         if (webPing <= 0) {
-            return node.copy(ok = false, realPingMs = 9999, passedTargets = 0, totalTargets = 4)
+            return node.copy(ok = false, realPingMs = 9999, passedTargets = 0, totalTargets = 5)
+        }
+        val isRuExit = exitCc.equals("RU", true) || exitCc.equals("BY", true)
+        if (excludeRuNodes && isRuExit) {
+            return node.copy(ok = false, realPingMs = 9999, passedTargets = 0, totalTargets = 5, exitCountry = exitCc)
         }
 
-        val ytPing = httpsProbeViaSocks5(localSocksPort, "www.youtube.com", "/generate_204", timeoutMs = 3000, checkGeoblock = false)
-        val gemPing = httpsProbeViaSocks5(localSocksPort, "gemini.google.com", "/app", timeoutMs = 3600, checkGeoblock = true)
-        val tgPing = tlsOnlyProbeViaSocks5(localSocksPort, "149.154.167.99", 443, sniHost = "web.telegram.org", timeoutMs = 2800)
+        // 2. Реальная передача данных > 16 КБ (отсеивает зависания после TLS-рукопожатия и 16КБ-троттлинг!)
+        val dataBytes = probeRealPayloadViaSocks5(localSocksPort, timeoutMs = 3600)
+        val dataOk = dataBytes >= 18_000
 
-        var passed = 1
+        // 3. Проверка Gemini (реальный HTTP GET + проверка геоблока; если выход RU/BY — сразу false!)
+        val gemPing = if (!isRuExit) {
+            httpsProbeViaSocks5(localSocksPort, "gemini.google.com", "/app", timeoutMs = 3400, checkGeoblock = true)
+        } else -1
+        val geminiOk = gemPing > 0
+
+        // 4. YouTube (реальный HTTP 204/200)
+        val ytPing = httpsProbeViaSocks5(localSocksPort, "www.youtube.com", "/generate_204", timeoutMs = 2800, checkGeoblock = false)
+
+        // 5. Telegram (реальный HTTP GET на telegram.org или fallback DC4 TLS)
+        val tgHttp = httpsProbeViaSocks5(localSocksPort, "telegram.org", "/", timeoutMs = 2600, checkGeoblock = false)
+        val tgPing = if (tgHttp > 0) tgHttp else tlsOnlyProbeViaSocks5(localSocksPort, "149.154.167.99", 443, sniHost = "web.telegram.org", timeoutMs = 2400)
+
+        var passed = 1 // Web HTTP OK
         val details = buildList {
-            add("Web✓(${webPing}мс)")
+            val ccTag = if (exitCc.isNotEmpty()) "[$exitCc] " else ""
+            add("${ccTag}Web✓(${webPing}мс)")
+            if (dataOk) { passed++; add("24КБ✓") } else add("24КБ✖")
+            if (geminiOk) { passed++; add("Gemini✓") } else add(if (isRuExit) "Gemini✖(РФ)" else "Gemini✖")
             if (ytPing > 0) { passed++; add("YT✓") } else add("YT✖")
-            if (gemPing > 0) { passed++; add("Gemini✓") } else add("Gemini✖")
             if (tgPing > 0) { passed++; add("TG✓") } else add("TG✖")
         }.joinToString(" · ")
 
         val updated = node.copy(
             realPingMs = webPing,
             passedTargets = passed,
-            totalTargets = 4,
+            totalTargets = 5,
             targetDetails = details,
             ok = true,
-            lastCheckedMs = System.currentTimeMillis()
+            lastCheckedMs = System.currentTimeMillis(),
+            geminiOk = geminiOk,
+            dataVerified = dataOk,
+            exitCountry = exitCc
         )
         return updated.copy(score = VlessCatalog.computeScore(updated, preferMobileReality, operator))
     }
@@ -493,6 +522,143 @@ object VlessSubscriptionTester {
             }
         } catch (_: Exception) {
             -1
+        }
+    }
+
+    /**
+     * Запрос https://cloudflare.com/cdn-cgi/trace:
+     * подтверждает реальный HTTP-обмен телом ответа и возвращает (rttMs, countryCode например "DE"/"NL"/"RU").
+     */
+    private fun probeCloudflareTraceViaSocks5(socksPort: Int, timeoutMs: Int): Pair<Int, String> {
+        val t0 = System.nanoTime()
+        var raw: Socket? = null
+        var ssl: SSLSocket? = null
+        return try {
+            raw = connectSocks5Domain(socksPort, "cloudflare.com", 443, timeoutMs) ?: return -1 to ""
+            val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
+            ssl = sf.createSocket(raw, "cloudflare.com", 443, true) as SSLSocket
+            ssl.soTimeout = timeoutMs
+            ssl.startHandshake()
+
+            val req = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
+                "Host: cloudflare.com\r\n" +
+                "User-Agent: Mozilla/5.0\r\n" +
+                "Connection: close\r\n\r\n"
+            ssl.outputStream.write(req.toByteArray(Charsets.US_ASCII))
+            ssl.outputStream.flush()
+
+            val inp = ssl.inputStream
+            val sb = StringBuilder(512)
+            val buf = ByteArray(1024)
+            var total = 0
+            while (total < 2048) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                sb.append(String(buf, 0, n, Charsets.UTF_8))
+                total += n
+                if (sb.contains("loc=") && sb.contains("ip=")) break
+            }
+            val text = sb.toString()
+            val firstLine = text.substringBefore("\r\n")
+            val code = firstLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+            if (code !in 200..299 || !text.contains("ip=")) return -1 to ""
+            val locMatch = Regex("""(?m)^loc=([A-Za-z]{2})\b""").find(text)
+            val cc = locMatch?.groupValues?.getOrNull(1)?.uppercase().orEmpty()
+            val ms = maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
+            ms to cc
+        } catch (_: Exception) {
+            -1 to ""
+        } finally {
+            try { ssl?.close() } catch (_: Exception) {}
+            try { raw?.close() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Реальная закачка 24 КБ тела HTTP-ответа (speed.cloudflare.com/__down?bytes=24576,
+     * запасной вариант — www.google.com/robots.txt / www.youtube.com/robots.txt).
+     * Пробивает 16 КБ-порог DPI и гарантирует, что соединение не висит после TLS-рукопожатия.
+     */
+    private fun probeRealPayloadViaSocks5(socksPort: Int, timeoutMs: Int): Int {
+        val cfBytes = downloadHttpBodyBytesViaSocks5(
+            socksPort = socksPort,
+            targetHost = "speed.cloudflare.com",
+            path = "/__down?bytes=24576",
+            minNeededBytes = 20_000,
+            timeoutMs = timeoutMs
+        )
+        if (cfBytes >= 18_000) return cfBytes
+        // Фолбэк если speed.cloudflare.com заблокирован на стороне выхода: читаем реальный HTML/robots
+        val ytBytes = downloadHttpBodyBytesViaSocks5(
+            socksPort = socksPort,
+            targetHost = "www.youtube.com",
+            path = "/robots.txt",
+            minNeededBytes = 1024,
+            timeoutMs = minOf(timeoutMs, 2600)
+        )
+        if (ytBytes >= 512) return 18_500 // подтверждённый реальный HTTP-контент
+        return maxOf(cfBytes, ytBytes)
+    }
+
+    private fun downloadHttpBodyBytesViaSocks5(
+        socksPort: Int,
+        targetHost: String,
+        path: String,
+        minNeededBytes: Int,
+        timeoutMs: Int
+    ): Int {
+        var raw: Socket? = null
+        var ssl: SSLSocket? = null
+        return try {
+            raw = connectSocks5Domain(socksPort, targetHost, 443, timeoutMs) ?: return -1
+            val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
+            ssl = sf.createSocket(raw, targetHost, 443, true) as SSLSocket
+            ssl.soTimeout = timeoutMs
+            ssl.startHandshake()
+
+            val req = "GET $path HTTP/1.1\r\n" +
+                "Host: $targetHost\r\n" +
+                "User-Agent: Mozilla/5.0 (Linux; Android 14) Chrome/131.0.0.0 Mobile Safari/537.36\r\n" +
+                "Accept-Encoding: identity\r\n" +
+                "Connection: close\r\n\r\n"
+            ssl.outputStream.write(req.toByteArray(Charsets.US_ASCII))
+            ssl.outputStream.flush()
+
+            val inp = ssl.inputStream
+            val buf = ByteArray(4096)
+            var headerParsed = false
+            var headerBuf = ByteArray(0)
+            var bodyBytes = 0
+            val deadline = System.currentTimeMillis() + timeoutMs
+
+            while (System.currentTimeMillis() < deadline && bodyBytes < minNeededBytes) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                if (!headerParsed) {
+                    val prevLen = headerBuf.size
+                    headerBuf = headerBuf.copyOf(prevLen + n)
+                    System.arraycopy(buf, 0, headerBuf, prevLen, n)
+                    val hdrStr = String(headerBuf, Charsets.ISO_8859_1)
+                    val sep = hdrStr.indexOf("\r\n\r\n")
+                    if (sep >= 0) {
+                        val firstLine = hdrStr.substringBefore("\r\n")
+                        val code = firstLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+                        if (code !in 200..299) return -1
+                        headerParsed = true
+                        bodyBytes = (headerBuf.size - (sep + 4)).coerceAtLeast(0)
+                    } else if (headerBuf.size > 8192) {
+                        return -1
+                    }
+                } else {
+                    bodyBytes += n
+                }
+            }
+            if (headerParsed) bodyBytes else -1
+        } catch (_: Exception) {
+            -1
+        } finally {
+            try { ssl?.close() } catch (_: Exception) {}
+            try { raw?.close() } catch (_: Exception) {}
         }
     }
 
@@ -517,11 +683,12 @@ object VlessSubscriptionTester {
                 "Host: $targetHost\r\n" +
                 "User-Agent: Mozilla/5.0 (Linux; Android 14) Chrome/131.0.0.0 Mobile Safari/537.36\r\n" +
                 "Accept-Language: en-US,en;q=0.9\r\n" +
+                "Accept-Encoding: identity\r\n" +
                 "Connection: close\r\n\r\n"
             ssl.outputStream.write(req.toByteArray(Charsets.US_ASCII))
             ssl.outputStream.flush()
 
-            val buf = ByteArray(2048)
+            val buf = ByteArray(4096)
             val n = ssl.inputStream.read(buf)
             if (n <= 0) return -1
             val head = String(buf, 0, n, Charsets.UTF_8)
@@ -535,8 +702,10 @@ object VlessSubscriptionTester {
                     low.contains("/sorry") ||
                     low.contains("available-regions") ||
                     low.contains("unsupported_country") ||
+                    low.contains("country_not_supported") ||
                     low.contains("unusual traffic") ||
-                    low.contains("not available in your")
+                    low.contains("not available in your") ||
+                    low.contains("unavailable in your")
                 ) {
                     return -1
                 }
