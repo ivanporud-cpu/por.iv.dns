@@ -215,7 +215,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnVlessAutoFailover: TextView
     private lateinit var btnVlessBypassRu: TextView
     private lateinit var btnVlessExcludeRu: TextView
-    private lateinit var btnVlessStartScan: TextView
+    private lateinit var btnVlessAutoNetSwitch: TextView
+    private lateinit var btnVlessWifiHourlySync: TextView
+    private lateinit var btnVlessDownloadLists: TextView
+    private lateinit var btnVlessTestPool: TextView
     private lateinit var btnVlessDownloadLog: TextView
     private lateinit var pbVlessScan: ProgressBar
     private lateinit var tvVlessScanStatus: TextView
@@ -232,6 +235,7 @@ class MainActivity : AppCompatActivity() {
     private var vlessSources: List<VlessSubSource> = emptyList()
     private var vlessPool: List<VlessNode> = emptyList()
     private var vlessSortMode: VlessSortMode = VlessSortMode.BY_RATING
+    private var vlessDownloadRunning: Boolean = false
     private var vlessScanRunning: Boolean = false
     private val vlessCancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
     private var suppressVlessSpinner: Boolean = false
@@ -666,7 +670,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun isAnyScanRunning(): Boolean =
         fullAutoSetupRunning || aiScanRunning || webScanRunning ||
-            dpiScanRunning || dpiVideoScanRunning || tgScanRunning || vlessScanRunning
+            dpiScanRunning || dpiVideoScanRunning || tgScanRunning || vlessScanRunning || vlessDownloadRunning
 
     private fun scheduleAutoCloseGuiIfNeeded() {
         guiCloseHandler.removeCallbacks(autoCloseGuiRunnable)
@@ -881,7 +885,10 @@ class MainActivity : AppCompatActivity() {
         btnVlessAutoFailover = findViewById(R.id.btnVlessAutoFailover)
         btnVlessBypassRu = findViewById(R.id.btnVlessBypassRu)
         btnVlessExcludeRu = findViewById(R.id.btnVlessExcludeRu)
-        btnVlessStartScan = findViewById(R.id.btnVlessStartScan)
+        btnVlessAutoNetSwitch = findViewById(R.id.btnVlessAutoNetSwitch)
+        btnVlessWifiHourlySync = findViewById(R.id.btnVlessWifiHourlySync)
+        btnVlessDownloadLists = findViewById(R.id.btnVlessDownloadLists)
+        btnVlessTestPool = findViewById(R.id.btnVlessTestPool)
         btnVlessDownloadLog = findViewById(R.id.btnVlessDownloadLog)
         pbVlessScan = findViewById(R.id.pbVlessScan)
         tvVlessScanStatus = findViewById(R.id.tvVlessScanStatus)
@@ -961,7 +968,8 @@ class MainActivity : AppCompatActivity() {
             addAll(listOf(
                 tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnVless, btnSettingsHeader, btnSettingsBack,
                 btnVlessToggleMode, btnVlessCheckNow, btnVlessNextReserve, btnVlessPreferReality, btnVlessAutoFailover,
-                btnVlessBypassRu, btnVlessExcludeRu, btnVlessStartScan, btnVlessDownloadLog,
+                btnVlessBypassRu, btnVlessExcludeRu, btnVlessAutoNetSwitch, btnVlessWifiHourlySync,
+                btnVlessDownloadLists, btnVlessTestPool, btnVlessDownloadLog,
                 btnVlessSortRating, btnVlessSortPing, btnVlessSortCoverage, btnVlessManageSources, btnVlessAddCustomUrl,
                 btnManageProfiles, tvWifiStatusLine, btnAutoSetupCancel,
                 btnPower, btnToggleDns, btnToggleDpi, tvWhitelistBadge,
@@ -1311,6 +1319,12 @@ class MainActivity : AppCompatActivity() {
             if (VpnStateBus.isRunning()) {
                 SmartDnsVpnService.stopService(this)
             } else {
+                val netNow = WifiProfileMonitor.queryCurrentNetwork(this)
+                val effVless = AppSettings.resolveEffectiveVlessForNetwork(this, settings, netNow.kind)
+                if (effVless != settings.vlessEnabled) {
+                    updateSettings(settings.copy(vlessEnabled = effVless), reloadVpn = false)
+                    renderVlessTab(selectActive = true)
+                }
                 requestStartVpn()
             }
         }
@@ -1562,7 +1576,26 @@ class MainActivity : AppCompatActivity() {
             updateSettings(settings.copy(vlessExcludeRuNodes = next), reloadVpn = false)
             renderVlessTab(selectActive = true)
         }
-        btnVlessStartScan.setOnClickListener { toggleVlessScan() }
+        btnVlessAutoNetSwitch.setOnClickListener {
+            val next = !settings.vlessAutoNetworkSwitch
+            AppSettings.clearVlessManualOverride(this)
+            var updated = settings.copy(vlessAutoNetworkSwitch = next)
+            if (next) {
+                val net = WifiProfileMonitor.queryCurrentNetwork(this)
+                val eff = AppSettings.resolveEffectiveVlessForNetwork(this, updated, net.kind)
+                updated = updated.copy(vlessEnabled = eff)
+            }
+            updateSettings(updated, reloadVpn = VpnStateBus.isRunning())
+            renderVlessTab(selectActive = true)
+        }
+        btnVlessWifiHourlySync.setOnClickListener {
+            val next = !settings.vlessWifiHourlySync
+            updateSettings(settings.copy(vlessWifiHourlySync = next), reloadVpn = false)
+            renderVlessTab(selectActive = true)
+            if (next) maybeQuietWifiHourlyDownloadInUi()
+        }
+        btnVlessDownloadLists.setOnClickListener { toggleVlessDownloadLists(silentBackground = false) }
+        btnVlessTestPool.setOnClickListener { toggleVlessTestLocalPool() }
         btnVlessDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnVlessDownloadLog, origLabel = "⬇ Лог") }
         btnVlessSortRating.setOnClickListener {
             vlessSortMode = VlessSortMode.BY_RATING
@@ -2423,6 +2456,19 @@ class MainActivity : AppCompatActivity() {
         currentNetworkIdentity = netId
         renderWifiStatusLine()
 
+        // Даже если имя Wi-Fi скрыто без разрешения геолокации, авто-переключение БС (Wi-Fi=ВЫКЛ, Мобильная=ВКЛ) и Wi-Fi синк работают!
+        if (settings.vlessAutoNetworkSwitch && netId.kind != ActiveNetKind.NONE) {
+            val desiredVless = AppSettings.resolveEffectiveVlessForNetwork(this, settings, netId.kind)
+            if (desiredVless != settings.vlessEnabled) {
+                AppSettings.logI("VLESS_AUTO", "Сеть ${netId.displayLabel()} -> авторежим БС/VLESS: ${if (desiredVless) "ВКЛ" else "ВЫКЛ"}")
+                updateSettings(settings.copy(vlessEnabled = desiredVless), reloadVpn = VpnStateBus.isRunning())
+                renderVlessTab(selectActive = true)
+            }
+        }
+        if (netId.kind == ActiveNetKind.WIFI || netId.kind == ActiveNetKind.ETHERNET) {
+            maybeQuietWifiHourlyDownloadInUi()
+        }
+
         val netKey = netId.networkKey()
         if (netKey.isEmpty()) return
 
@@ -2459,6 +2505,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "📱 Мобильная сеть → профиль «${mob.name}»", Toast.LENGTH_SHORT).show()
             }
         }
+
     }
 
     private fun showNewWifiProfileDialog(ssid: String) {
@@ -4850,12 +4897,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggleVlessMode() {
         val next = !settings.vlessEnabled
-        if (next && vlessPool.isEmpty()) {
+        val cachedCnt = AppSettings.loadVlessDownloadedCache(this).size
+        if (next && vlessPool.isEmpty() && cachedCnt == 0) {
             AlertDialog.Builder(this, R.style.TvDarkDialog)
-                .setTitle("Резерв VLESS пока пуст")
-                .setMessage("Сначала нужно загрузить списки и подобрать рабочие узлы для текущего мобильного оператора.\n\nЗапустить подбор прямо сейчас?")
-                .setPositiveButton("▶ Обновить и подобрать БС") { _, _ ->
-                    toggleVlessScan()
+                .setTitle("Списки БС/VLESS ещё не загружены")
+                .setMessage("Сначала нужно на Wi-Fi нажать «📥 Загрузить списки» (чтобы сохранить ключи в офлайн-кэш), а на мобильной сети — «⚡ Проверить пинг».\n\nЗагрузить списки сейчас?")
+                .setPositiveButton("📥 Загрузить списки") { _, _ ->
+                    toggleVlessDownloadLists(silentBackground = false)
                 }
                 .setNegativeButton("Отмена", null)
                 .showTv()
@@ -4869,6 +4917,14 @@ class MainActivity : AppCompatActivity() {
             ).show()
             return
         }
+
+        // Запоминаем ручное переключение для текущего типа сети (Wi-Fi или Мобильная),
+        // чтобы авторежим не перебил выбор пользователя до реальной смены сети!
+        val tKey = WifiProfileMonitor.queryCurrentNetwork(this).transportKey()
+        if (tKey.isNotEmpty()) {
+            AppSettings.setVlessManualOverrideForTransport(this, tKey)
+        }
+
         val activeId = if (next && settings.vlessActiveNodeId.isBlank()) {
             vlessPool.firstOrNull()?.id.orEmpty()
         } else {
@@ -4900,29 +4956,144 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun toggleVlessScan() {
-        if (vlessScanRunning) {
-            vlessCancelFlag.set(true)
-            tvVlessScanStatus.text = "Останавливаю подбор БС/VLESS…"
+    private fun maybeQuietWifiHourlyDownloadInUi() {
+        if (!settings.vlessWifiHourlySync) return
+        if (vlessDownloadRunning || vlessScanRunning) return
+        val net = WifiProfileMonitor.queryCurrentNetwork(this)
+        if (net.kind != ActiveNetKind.WIFI && net.kind != ActiveNetKind.ETHERNET) return
+        val lastMs = AppSettings.getVlessLastSyncMs(this)
+        if (lastMs > 0L && System.currentTimeMillis() - lastMs < 3_600_000L) return
+        toggleVlessDownloadLists(silentBackground = true)
+    }
+
+    /**
+     * Кнопка 1: ТОЛЬКО загрузка свежих списков из интернета (Wi-Fi).
+     * Сохраняет всё в офлайн-кэш и пополняет резерв БЕЗ переключения активного узла!
+     */
+    private fun toggleVlessDownloadLists(silentBackground: Boolean) {
+        if (vlessDownloadRunning) {
+            if (!silentBackground) {
+                vlessCancelFlag.set(true)
+                tvVlessScanStatus.text = "Останавливаю загрузку списков…"
+            }
             return
         }
-        vlessScanRunning = true
+        if (vlessScanRunning) {
+            if (!silentBackground) {
+                Toast.makeText(this, "Сначала остановите проверку пинга", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        vlessDownloadRunning = true
         vlessCancelFlag.set(false)
-        btnVlessStartScan.text = "■ Остановить"
-        pbVlessScan.progress = 2
-        tvVlessScanStatus.text = "Загрузка подписок обхода БС и проверка узлов…"
+        if (!silentBackground) {
+            btnVlessDownloadLists.text = "■ Стоп"
+            pbVlessScan.progress = 5
+            tvVlessScanStatus.text = "📥 Загрузка списков БС из интернета (активный узел не меняется)…"
+        }
         updateScanWakeLockState()
 
         val curSources = vlessSources
+        val preferReality = settings.vlessPreferMobileReality
+        val excludeRu = settings.vlessExcludeRuNodes
+
+        uiScope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                VlessSubscriptionTester.downloadListsOnly(
+                    context = this@MainActivity,
+                    sources = curSources,
+                    excludeRuNodes = excludeRu,
+                    preferMobileReality = preferReality,
+                    cancelFlag = vlessCancelFlag,
+                    onProgress = { done, total, msg ->
+                        if (!silentBackground) {
+                            runOnUiThread {
+                                pbVlessScan.progress = (done * 100 / maxOf(1, total)).coerceIn(0, 100)
+                                tvVlessScanStatus.text = msg
+                            }
+                        }
+                    }
+                )
+            }
+            vlessDownloadRunning = false
+            btnVlessDownloadLists.text = "📥 Загрузить списки"
+            updateScanWakeLockState()
+
+            if (summary.deduplicated <= 0) {
+                if (!silentBackground) {
+                    pbVlessScan.progress = 0
+                    val msg = "Не удалось скачать списки (на мобильной сети с БС используйте кнопку «⚡ Проверить пинг»)"
+                    tvVlessScanStatus.text = "✖ $msg"
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            }
+
+            // Обновляем локальный пул БЕЗ переключения активного узла!
+            vlessPool = summary.reservePool
+            if (VpnStateBus.isRunning() && settings.vlessEnabled) {
+                SmartDnsVpnService.notifyVlessPoolUpdated(this@MainActivity)
+            }
+            if (!silentBackground) {
+                pbVlessScan.progress = 100
+            }
+            val sec = maxOf(1L, summary.elapsedMs / 1000L)
+            tvVlessScanStatus.text =
+                "✓ Загружено за ${sec}с (${summary.succeededSources}/${summary.totalSources} ист.): " +
+                    "${summary.deduplicated} узлов · в офлайн-кэше: ${summary.totalCached} · активный узел не менялся"
+            renderVlessTab(selectActive = true)
+            if (!silentBackground) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "✓ Списки загружены в кэш (${summary.totalCached} узлов). На мобильной сети нажмите «Проверить пинг».",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    /**
+     * Кнопка 2: ТОЛЬКО проверка пинга и реальный Xray-тест по локальному кэшу (работает на мобильной сети без GitHub!).
+     */
+    private fun toggleVlessTestLocalPool() {
+        if (vlessScanRunning) {
+            vlessCancelFlag.set(true)
+            tvVlessScanStatus.text = "Останавливаю проверку пинга…"
+            return
+        }
+        if (vlessDownloadRunning) {
+            Toast.makeText(this, "Дождитесь завершения загрузки списков", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val cachedCnt = AppSettings.loadVlessDownloadedCache(this).size
+        if (cachedCnt == 0 && vlessPool.isEmpty()) {
+            AlertDialog.Builder(this, R.style.TvDarkDialog)
+                .setTitle("Локальный кэш списков пуст")
+                .setMessage("В памяти ещё нет загруженных ключей БС. Сначала нажмите «📥 Загрузить списки» (лучше по Wi-Fi), затем можно проверять пинг на любой мобильной сети.")
+                .setPositiveButton("📥 Загрузить сейчас") { _, _ ->
+                    toggleVlessDownloadLists(silentBackground = false)
+                }
+                .setNegativeButton("Закрыть", null)
+                .showTv()
+            return
+        }
+
+        vlessScanRunning = true
+        vlessCancelFlag.set(false)
+        btnVlessTestPool.text = "■ Стоп"
+        pbVlessScan.progress = 2
+        tvVlessScanStatus.text = "⚡ Проверка пинга и скорости по локальному кэшу (без GitHub)…"
+        updateScanWakeLockState()
+
         val preferReality = settings.vlessPreferMobileReality
         val excludeRu = settings.vlessExcludeRuNodes
         val sortMode = vlessSortMode
 
         uiScope.launch {
             val summary = withContext(Dispatchers.IO) {
-                VlessSubscriptionTester.runFullScan(
+                VlessSubscriptionTester.testLocalNodesOnly(
                     context = this@MainActivity,
-                    sources = curSources,
                     preferMobileReality = preferReality,
                     excludeRuNodes = excludeRu,
                     sortMode = sortMode,
@@ -4936,16 +5107,12 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             vlessScanRunning = false
-            btnVlessStartScan.text = "▶ Обновить и подобрать БС"
+            btnVlessTestPool.text = "⚡ Проверить пинг"
             updateScanWakeLockState()
 
             if (summary.workingNodes.isEmpty()) {
                 pbVlessScan.progress = 0
-                val hint = if (summary.succeededSources == 0) {
-                    "Не удалось загрузить ни один источник (проверьте интернет или добавьте зеркало)"
-                } else {
-                    "Скачано ${summary.deduplicated} узлов (TCP: ${summary.tcpReachable}), но живых не найдено"
-                }
+                val hint = "Из ${summary.deduplicated} узлов в кэше (TCP: ${summary.tcpReachable}) ни один не ответил на текущей сети"
                 tvVlessScanStatus.text = "✖ $hint"
                 Toast.makeText(this@MainActivity, hint, Toast.LENGTH_LONG).show()
                 return@launch
@@ -4954,23 +5121,35 @@ class MainActivity : AppCompatActivity() {
             vlessPool = summary.workingNodes
             AppSettings.saveVlessPool(this@MainActivity, vlessPool)
             val best = vlessPool.first()
-            updateSettings(settings.copy(vlessActiveNodeId = best.id), reloadVpn = false)
+
+            // Если VLESS сейчас работает и текущий активный узел жив в новом списке — НЕ рвём его, только обновляем резерв!
+            // Если VPN выключен или старый узел мёртв — ставим лучший #1.
+            val curLiveNode = VlessStateBus.snapshot.activeNode
+            val keepCurrent = VpnStateBus.isRunning() && settings.vlessEnabled &&
+                curLiveNode != null && vlessPool.any { it.id == curLiveNode.id }
+
+            if (!keepCurrent) {
+                updateSettings(settings.copy(vlessActiveNodeId = best.id), reloadVpn = false)
+            }
             if (VpnStateBus.isRunning() && settings.vlessEnabled) {
                 SmartDnsVpnService.notifyVlessPoolUpdated(this@MainActivity)
-                SmartDnsVpnService.switchVlessNode(this@MainActivity, best.id)
+                if (!keepCurrent) {
+                    SmartDnsVpnService.switchVlessNode(this@MainActivity, best.id)
+                }
             }
+
             pbVlessScan.progress = 100
             val sec = maxOf(1L, summary.elapsedMs / 1000L)
-            val modeTag = if (summary.usedXrayRealTest) "Xray реальный тест" else "TCP-пинг"
+            val modeTag = if (summary.usedXrayRealTest) "Xray тест" else "TCP-пинг"
             val realityCnt = vlessPool.count { it.tier.rank <= 2 }
             val xhttpCnt = vlessPool.count { it.tier.rank == 3 }
             tvVlessScanStatus.text =
-                "✓ Готово за ${sec}с ($modeTag): в резерве ${vlessPool.size} живых узлов " +
-                    "(Reality: $realityCnt · XHTTP: $xhttpCnt · ист.: ${summary.succeededSources}/${summary.totalSources})"
+                "✓ Проверено за ${sec}с ($modeTag): в резерве ${vlessPool.size} живых узлов " +
+                    "(Reality: $realityCnt · XHTTP: $xhttpCnt · TCP: ${summary.tcpReachable})"
             renderVlessTab(selectActive = true)
             Toast.makeText(
                 this@MainActivity,
-                "✓ В резерве ${vlessPool.size} узлов! Лучший: ${best.name} (${best.effectivePingMs()}мс)",
+                "✓ В резерве ${vlessPool.size} пингующих узлов! Топ-1: ${best.name} (${best.effectivePingMs()}мс)",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -4988,7 +5167,7 @@ class MainActivity : AppCompatActivity() {
                 "✓ Активен #${snap.activeIndex + 1}/${snap.reserveCount}: $activeName · $pingTxt$foTxt"
             }
             settings.vlessEnabled -> "Режим БС/VLESS выбран (резерв: ${vlessPool.size}) — включите VPN на Главной"
-            else -> "Выключен · В резерве сохранено узлов: ${vlessPool.size}"
+            else -> "Выключен (на Wi-Fi по умолчанию ВЫКЛ) · Резерв: ${vlessPool.size}"
         }
         tvVlessLiveStatus.setTextColor(
             Color.parseColor(
@@ -5007,7 +5186,7 @@ class MainActivity : AppCompatActivity() {
 
         btnVlessToggleMode.setBackgroundResource(if (settings.vlessEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnVlessToggleMode.text = if (settings.vlessEnabled) {
-            "● Обход БС (VLESS): ВКЛЮЧЁН (весь трафик через Xray)"
+            "● Обход БС (VLESS): ВКЛЮЧЁН (туннель через Xray)"
         } else {
             "○ Обход БС (VLESS): ВЫКЛ — нажмите чтобы включить"
         }
@@ -5024,28 +5203,39 @@ class MainActivity : AppCompatActivity() {
         btnVlessExcludeRu.setBackgroundResource(if (settings.vlessExcludeRuNodes) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnVlessExcludeRu.text = if (settings.vlessExcludeRuNodes) "Без РФ-узлов: ВКЛ" else "Без РФ-узлов: ВЫКЛ"
 
+        btnVlessAutoNetSwitch.setBackgroundResource(if (settings.vlessAutoNetworkSwitch) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnVlessAutoNetSwitch.text = if (settings.vlessAutoNetworkSwitch) "📶 Авто-БС (Моб/Wi-Fi): ВКЛ" else "📶 Авто-БС (Моб/Wi-Fi): ВЫКЛ"
+
+        btnVlessWifiHourlySync.setBackgroundResource(if (settings.vlessWifiHourlySync) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+        btnVlessWifiHourlySync.text = if (settings.vlessWifiHourlySync) "🕐 Wi-Fi автозагрузка 1ч: ВКЛ" else "🕐 Wi-Fi автозагрузка 1ч: ВЫКЛ"
+
         btnVlessSortRating.setBackgroundResource(if (vlessSortMode == VlessSortMode.BY_RATING) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnVlessSortPing.setBackgroundResource(if (vlessSortMode == VlessSortMode.BY_PING) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnVlessSortCoverage.setBackgroundResource(if (vlessSortMode == VlessSortMode.BY_COVERAGE) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
 
         val enSrc = vlessSources.count { it.enabled }
         val custSrc = vlessSources.count { it.isCustom }
+        val cacheCnt = AppSettings.loadVlessDownloadedCache(this).size
+        val lastMs = AppSettings.getVlessLastSyncMs(this)
+        val syncTimeStr = if (lastMs > 0L) {
+            java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(lastMs))
+        } else "ещё не загружались"
         tvVlessSourcesSummary.text =
-            "Источников включено: $enSrc / ${vlessSources.size}" +
+            "Источников: $enSrc/${vlessSources.size}" +
                 (if (custSrc > 0) " (своих: $custSrc)" else "") +
-                " · zieng2 (hub.mos/gitverse/GH), wlunlocker, Subzio, igareck, ByeWhiteLists"
+                " · Офлайн-кэш: $cacheCnt узлов · Загружено: $syncTimeStr"
 
         renderVlessRuntime(VlessStateBus.snapshot)
 
         if (vlessPool.isEmpty()) {
-            val emptyAd = ArrayAdapter(this, R.layout.item_spinner_dark, listOf("— Резерв пуст: нажмите «Обновить и подобрать БС» —")).apply {
+            val emptyAd = ArrayAdapter(this, R.layout.item_spinner_dark, listOf("— Резерв пуст: загрузите списки и проверьте пинг —")).apply {
                 setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
             }
             suppressVlessSpinner = true
             spinnerVlessNodes.adapter = emptyAd
             spinnerVlessNodes.post { suppressVlessSpinner = false }
-            tvVlessSelectedSummary.text = "Резерв пока пуст (0 узлов)."
-            tvVlessNodeDetail.text = "Нажмите «Обновить и подобрать БС» — программа загрузит все списки, пропингует и проверит реальный доступ к Web/YouTube/Gemini/Telegram."
+            tvVlessSelectedSummary.text = "Резерв пока пуст (кэш: $cacheCnt узлов)."
+            tvVlessNodeDetail.text = "1. На Wi-Fi нажмите «📥 Загрузить списки» (дальше будет обновляться само раз в час).\n2. На мобильной сети нажмите «⚡ Проверить пинг» — программа без GitHub отберёт все пингующие узлы в резерв."
             return
         }
 
@@ -5165,8 +5355,11 @@ class MainActivity : AppCompatActivity() {
                     for (n in vlessPool) merged.putIfAbsent(n.id, n)
                     vlessPool = VlessCatalog.sortPool(merged.values.toList(), vlessSortMode, settings.vlessPreferMobileReality)
                     AppSettings.saveVlessPool(this, vlessPool)
+                    AppSettings.mergeDownloadedIntoCacheAndReserve(this, marked, settings.vlessPreferMobileReality)
                     val first = marked.first()
-                    updateSettings(settings.copy(vlessActiveNodeId = first.id), reloadVpn = false)
+                    if (settings.vlessActiveNodeId.isBlank()) {
+                        updateSettings(settings.copy(vlessActiveNodeId = first.id), reloadVpn = false)
+                    }
                     SmartDnsVpnService.notifyVlessPoolUpdated(this)
                     renderVlessTab(selectActive = true)
                     Toast.makeText(this, "✓ Добавлено ключей: ${marked.size} (${first.tier.badge})", Toast.LENGTH_LONG).show()
@@ -5195,8 +5388,8 @@ class MainActivity : AppCompatActivity() {
 
                 AlertDialog.Builder(this, R.style.TvDarkDialog)
                     .setTitle("Подписка добавлена")
-                    .setMessage("Источник «$name» сохранён и включён.\nЗапустить обновление и подбор узлов сейчас?")
-                    .setPositiveButton("▶ Обновить и подобрать") { _, _ -> toggleVlessScan() }
+                    .setMessage("Источник «$name» сохранён и включён.\nЗагрузить списки в кэш сейчас?")
+                    .setPositiveButton("📥 Загрузить списки") { _, _ -> toggleVlessDownloadLists(silentBackground = false) }
                     .setNegativeButton("Позже", null)
                     .showTv()
             }

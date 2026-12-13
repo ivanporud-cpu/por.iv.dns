@@ -36,6 +36,12 @@ data class ActiveNetworkIdentity(
         ActiveNetKind.ETHERNET -> "ETHERNET"
         ActiveNetKind.NONE -> ""
     }
+
+    fun transportKey(): String = when (kind) {
+        ActiveNetKind.WIFI, ActiveNetKind.ETHERNET -> "WIFI"
+        ActiveNetKind.MOBILE -> "MOBILE"
+        ActiveNetKind.NONE -> ""
+    }
 }
 
 class WifiProfileMonitor(private val context: Context) {

@@ -17,6 +17,16 @@ import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
+data class VlessDownloadSummary(
+    val downloadedRaw: Int,
+    val deduplicated: Int,
+    val totalCached: Int,
+    val reservePool: List<VlessNode>,
+    val succeededSources: Int,
+    val totalSources: Int,
+    val elapsedMs: Long
+)
+
 data class VlessScanSummary(
     val downloadedRaw: Int,
     val deduplicated: Int,
@@ -37,6 +47,206 @@ object VlessSubscriptionTester {
             .writeTimeout(6, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
+    }
+
+    /**
+     * ТОЛЬКО загрузка свежих списков из интернета (подходит для Wi-Fi / открытой сети).
+     * Сохраняет все узлы в офлайн-кэш и мягко дописывает новые в хвост резерва
+     * БЕЗ переключения текущего активного узла.
+     */
+    fun downloadListsOnly(
+        context: Context,
+        sources: List<VlessSubSource>,
+        excludeRuNodes: Boolean,
+        preferMobileReality: Boolean,
+        cancelFlag: AtomicBoolean = AtomicBoolean(false),
+        onProgress: ((done: Int, total: Int, status: String) -> Unit)? = null
+    ): VlessDownloadSummary {
+        val tStart = System.currentTimeMillis()
+        val enabledCnt = sources.count { it.enabled && it.url.isNotBlank() }
+        val (deduped, rawCount, okSources) = fetchAllSubscriptions(
+            sources = sources,
+            excludeRuNodes = excludeRuNodes,
+            cancelFlag = cancelFlag,
+            onProgress = onProgress
+        )
+        if (deduped.isEmpty() || cancelFlag.get()) {
+            return VlessDownloadSummary(
+                downloadedRaw = rawCount,
+                deduplicated = deduped.size,
+                totalCached = AppSettings.loadVlessDownloadedCache(context).size,
+                reservePool = AppSettings.loadVlessPool(context),
+                succeededSources = okSources,
+                totalSources = enabledCnt,
+                elapsedMs = System.currentTimeMillis() - tStart
+            )
+        }
+
+        val (totalCached, updatedReserve) = AppSettings.mergeDownloadedIntoCacheAndReserve(
+            context = context,
+            downloaded = deduped,
+            preferMobileReality = preferMobileReality
+        )
+        val elapsed = System.currentTimeMillis() - tStart
+        AppSettings.logI(
+            "VLESS_DL",
+            "Загрузка списков БС завершена за ${elapsed / 1000}с: ист. $okSources/$enabledCnt, скачано=$rawCount, уник=${deduped.size}, кэш=$totalCached, резерв=${updatedReserve.size}"
+        )
+        onProgress?.invoke(100, 100, "✓ Загружено ${deduped.size} узлов (в кэше: $totalCached, резерв: ${updatedReserve.size})")
+        return VlessDownloadSummary(
+            downloadedRaw = rawCount,
+            deduplicated = deduped.size,
+            totalCached = totalCached,
+            reservePool = updatedReserve,
+            succeededSources = okSources,
+            totalSources = enabledCnt,
+            elapsedMs = elapsed
+        )
+    }
+
+    /**
+     * ТОЛЬКО проверка пинга и реальный тест Xray по локально сохранённым спискам
+     * (НЕ обращается к GitHub — полноценно работает на мобильной сети с белыми списками!).
+     * Возвращает ВСЕ пингующие/рабочие узлы в порядке убывания рейтинга (или пинга).
+     */
+    fun testLocalNodesOnly(
+        context: Context,
+        preferMobileReality: Boolean,
+        excludeRuNodes: Boolean,
+        sortMode: VlessSortMode,
+        cancelFlag: AtomicBoolean,
+        onProgress: ((done: Int, total: Int, status: String) -> Unit)? = null
+    ): VlessScanSummary {
+        val tStart = System.currentTimeMillis()
+        val cached = AppSettings.loadVlessDownloadedCache(context)
+        val existingReserve = AppSettings.loadVlessPool(context)
+
+        val mergedMap = LinkedHashMap<String, VlessNode>()
+        for (n in existingReserve) {
+            if (excludeRuNodes && n.isLikelyRussianServer()) continue
+            mergedMap.putIfAbsent(n.id, n)
+        }
+        for (n in cached) {
+            if (excludeRuNodes && n.isLikelyRussianServer()) continue
+            mergedMap.putIfAbsent(n.id, n)
+        }
+        val deduped = mergedMap.values.toList()
+        if (deduped.isEmpty() || cancelFlag.get()) {
+            return VlessScanSummary(0, 0, 0, emptyList(), false, 0, 0, System.currentTimeMillis() - tStart)
+        }
+
+        val orderedCandidates = prioritizeCandidatesForScan(deduped, preferMobileReality, maxPerEndpoint = 4, maxTotal = 1200)
+
+        // Этап 1: Быстрый параллельный TCP-пинг (48 потоков) — прямо на текущей мобильной сети!
+        val tcpWorking = Collections.synchronizedList(mutableListOf<VlessNode>())
+        val tcpDone = AtomicInteger(0)
+        val tcpTotal = orderedCandidates.size
+        onProgress?.invoke(3, 100, "Этап 1/2: TCP-пинг $tcpTotal узлов из локального кэша…")
+
+        val tcpPool = Executors.newFixedThreadPool(48)
+        try {
+            val tasks = orderedCandidates.map { cand ->
+                Callable {
+                    if (cancelFlag.get()) return@Callable
+                    val tcpMs = probeTcpPing(cand.host, cand.port, timeoutMs = 1700)
+                    if (tcpMs > 0) {
+                        tcpWorking.add(cand.copy(tcpPingMs = tcpMs, lastCheckedMs = System.currentTimeMillis()))
+                    }
+                    val d = tcpDone.incrementAndGet()
+                    if (d % 15 == 0 || d == tcpTotal) {
+                        val pct = 3 + (d * 42 / maxOf(1, tcpTotal))
+                        onProgress?.invoke(pct, 100, "TCP-пинг: $d/$tcpTotal · откликнулось: ${tcpWorking.size}")
+                    }
+                }
+            }
+            tcpPool.invokeAll(tasks, 45, TimeUnit.SECONDS)
+        } finally {
+            tcpPool.shutdownNow()
+        }
+
+        if (tcpWorking.isEmpty() || cancelFlag.get()) {
+            return VlessScanSummary(deduped.size, deduped.size, 0, emptyList(), false, 0, 0, System.currentTimeMillis() - tStart)
+        }
+
+        val tcpSorted = tcpWorking.sortedWith(
+            compareBy<VlessNode> { if (preferMobileReality) it.tier.rank else 0 }
+                .thenBy { it.tcpPingMs }
+        )
+
+        val xrayBin = VlessXrayEngine.findXrayBinary(context)
+        if (xrayBin == null) {
+            val fallbackList = tcpSorted.map { n ->
+                val okNode = n.copy(ok = true, targetDetails = "TCP ${n.tcpPingMs}мс (без Xray)")
+                okNode.copy(score = VlessCatalog.computeScore(okNode, preferMobileReality))
+            }
+            val finalSorted = VlessCatalog.sortPool(fallbackList, sortMode, preferMobileReality)
+            onProgress?.invoke(100, 100, "Готово (TCP): ${finalSorted.size} пингующих узлов (libxray.so не найдено)")
+            return VlessScanSummary(deduped.size, deduped.size, tcpSorted.size, finalSorted, false, 0, 0, System.currentTimeMillis() - tStart)
+        }
+
+        // Этап 2: Реальный пакетный Xray-тест по 24 узла (Web + YouTube + Gemini + Telegram)
+        val realWorking = Collections.synchronizedList(mutableListOf<VlessNode>())
+        val toVerify = tcpSorted.take(480)
+        val batchSize = 24
+        val verifiedDone = AtomicInteger(0)
+        val totalToVerify = toVerify.size
+
+        onProgress?.invoke(46, 100, "Этап 2/2: Реальный тест Xray ($totalToVerify узлов: Web + YT + Gemini + TG)…")
+
+        var offset = 0
+        while (offset < totalToVerify && !cancelFlag.get()) {
+            val end = minOf(offset + batchSize, totalToVerify)
+            val batch = toVerify.subList(offset, end)
+            val testedBatch = testBatchWithXray(context, xrayBin, batch, preferMobileReality, cancelFlag)
+            for (res in testedBatch) {
+                if (res.ok) realWorking.add(res)
+            }
+            val doneNow = verifiedDone.addAndGet(batch.size)
+            val pct = 46 + (doneNow * 53 / maxOf(1, totalToVerify))
+            onProgress?.invoke(
+                pct.coerceAtMost(99),
+                100,
+                "Реальный тест Xray: $doneNow/$totalToVerify · рабочих в резерве: ${realWorking.size}"
+            )
+            offset = end
+        }
+
+        // Собираем полный резерв: сначала все Xray-проверенные узлы, а если сеть отрезала тест,
+        // оставляем TCP-пингующие как резервный список (чтобы Watchdog мог их пробовать).
+        val resultPool: List<VlessNode> = if (realWorking.isNotEmpty()) {
+            VlessCatalog.sortPool(realWorking, sortMode, preferMobileReality)
+        } else {
+            val tcpFallback = tcpSorted.map { n ->
+                val okNode = n.copy(ok = true, targetDetails = "TCP ${n.tcpPingMs}мс (fallback)")
+                okNode.copy(score = VlessCatalog.computeScore(okNode, preferMobileReality))
+            }
+            VlessCatalog.sortPool(tcpFallback, sortMode, preferMobileReality)
+        }
+
+        val elapsed = System.currentTimeMillis() - tStart
+        AppSettings.logI(
+            "VLESS_TEST",
+            "Проверка локального кэша завершена за ${elapsed / 1000}с: кэш=${deduped.size}, TCP=${tcpSorted.size}, Xray OK=${realWorking.size}, в резерве=${resultPool.size}"
+        )
+        onProgress?.invoke(
+            100,
+            100,
+            if (realWorking.isNotEmpty()) {
+                "✓ Готово: ${resultPool.size} живых узлов в резерве (из ${tcpSorted.size} TCP)"
+            } else {
+                "⚠ Xray-тест не прошёл, сохранено ${resultPool.size} TCP-пингующих узлов в резерв"
+            }
+        )
+        return VlessScanSummary(
+            downloadedRaw = deduped.size,
+            deduplicated = deduped.size,
+            tcpReachable = tcpSorted.size,
+            workingNodes = resultPool,
+            usedXrayRealTest = realWorking.isNotEmpty(),
+            succeededSources = 0,
+            totalSources = 0,
+            elapsedMs = elapsed
+        )
     }
 
     fun fetchAllSubscriptions(
@@ -112,119 +322,6 @@ object VlessSubscriptionTester {
         } catch (_: Exception) {
             null
         }
-    }
-
-    fun runFullScan(
-        context: Context,
-        sources: List<VlessSubSource>,
-        preferMobileReality: Boolean,
-        excludeRuNodes: Boolean,
-        sortMode: VlessSortMode,
-        cancelFlag: AtomicBoolean,
-        onProgress: ((done: Int, total: Int, status: String) -> Unit)? = null
-    ): VlessScanSummary {
-        val tStart = System.currentTimeMillis()
-        val (deduped, rawCount, okSources) = fetchAllSubscriptions(
-            sources = sources,
-            excludeRuNodes = excludeRuNodes,
-            cancelFlag = cancelFlag,
-            onProgress = { d, t, msg -> onProgress?.invoke(d * 10 / maxOf(1, t), 100, msg) }
-        )
-        if (deduped.isEmpty() || cancelFlag.get()) {
-            return VlessScanSummary(rawCount, deduped.size, 0, emptyList(), false, okSources, sources.count { it.enabled }, System.currentTimeMillis() - tStart)
-        }
-
-        val orderedCandidates = prioritizeCandidatesForScan(deduped, preferMobileReality, maxPerEndpoint = 4, maxTotal = 1200)
-
-        val tcpWorking = Collections.synchronizedList(mutableListOf<VlessNode>())
-        val tcpDone = AtomicInteger(0)
-        val tcpTotal = orderedCandidates.size
-        onProgress?.invoke(10, 100, "Этап 1/2: TCP-пинг $tcpTotal узлов (приоритет Reality+Vision / XHTTP)…")
-
-        val tcpPool = Executors.newFixedThreadPool(48)
-        try {
-            val tasks = orderedCandidates.map { cand ->
-                Callable {
-                    if (cancelFlag.get()) return@Callable
-                    val tcpMs = probeTcpPing(cand.host, cand.port, timeoutMs = 1700)
-                    if (tcpMs > 0) {
-                        tcpWorking.add(cand.copy(tcpPingMs = tcpMs, lastCheckedMs = System.currentTimeMillis()))
-                    }
-                    val d = tcpDone.incrementAndGet()
-                    if (d % 15 == 0 || d == tcpTotal) {
-                        val pct = 10 + (d * 35 / maxOf(1, tcpTotal))
-                        onProgress?.invoke(pct, 100, "TCP-пинг: $d/$tcpTotal · откликнулось: ${tcpWorking.size}")
-                    }
-                }
-            }
-            tcpPool.invokeAll(tasks, 45, TimeUnit.SECONDS)
-        } finally {
-            tcpPool.shutdownNow()
-        }
-
-        if (tcpWorking.isEmpty() || cancelFlag.get()) {
-            return VlessScanSummary(rawCount, deduped.size, 0, emptyList(), false, okSources, sources.count { it.enabled }, System.currentTimeMillis() - tStart)
-        }
-
-        val tcpSorted = tcpWorking.sortedWith(
-            compareBy<VlessNode> { if (preferMobileReality) it.tier.rank else 0 }
-                .thenBy { it.tcpPingMs }
-        )
-
-        val xrayBin = VlessXrayEngine.findXrayBinary(context)
-        if (xrayBin == null) {
-            val fallbackList = tcpSorted.map { n ->
-                val okNode = n.copy(ok = true, targetDetails = "TCP ${n.tcpPingMs}мс (без Xray)")
-                okNode.copy(score = VlessCatalog.computeScore(okNode, preferMobileReality))
-            }
-            val finalSorted = VlessCatalog.sortPool(fallbackList, sortMode, preferMobileReality)
-            onProgress?.invoke(100, 100, "Готово (TCP): ${finalSorted.size} пингующих узлов (ядро libxray.so не найдено)")
-            return VlessScanSummary(rawCount, deduped.size, tcpSorted.size, finalSorted, false, okSources, sources.count { it.enabled }, System.currentTimeMillis() - tStart)
-        }
-
-        val realWorking = Collections.synchronizedList(mutableListOf<VlessNode>())
-        val toVerify = tcpSorted.take(480)
-        val batchSize = 24
-        val verifiedDone = AtomicInteger(0)
-        val totalToVerify = toVerify.size
-
-        onProgress?.invoke(46, 100, "Этап 2/2: Реальный тест Xray ($totalToVerify узлов: Web + YT + Gemini + TG)…")
-
-        var offset = 0
-        while (offset < totalToVerify && !cancelFlag.get()) {
-            val end = minOf(offset + batchSize, totalToVerify)
-            val batch = toVerify.subList(offset, end)
-            val testedBatch = testBatchWithXray(context, xrayBin, batch, preferMobileReality, cancelFlag)
-            for (res in testedBatch) {
-                if (res.ok) realWorking.add(res)
-            }
-            val doneNow = verifiedDone.addAndGet(batch.size)
-            val pct = 46 + (doneNow * 53 / maxOf(1, totalToVerify))
-            onProgress?.invoke(
-                pct.coerceAtMost(99),
-                100,
-                "Реальный тест Xray: $doneNow/$totalToVerify · рабочих в резерве: ${realWorking.size}"
-            )
-            offset = end
-        }
-
-        val finalSorted = VlessCatalog.sortPool(realWorking, sortMode, preferMobileReality)
-        val elapsed = System.currentTimeMillis() - tStart
-        AppSettings.logI(
-            "VLESS_SCAN",
-            "Сканирование БС/VLESS завершено за ${elapsed / 1000}с: скачано=$rawCount, уник=${deduped.size}, TCP=${tcpSorted.size}, Xray OK=${finalSorted.size}"
-        )
-        onProgress?.invoke(100, 100, "✓ Готово: ${finalSorted.size} живых узлов в резерве (из ${tcpSorted.size} TCP)")
-        return VlessScanSummary(
-            downloadedRaw = rawCount,
-            deduplicated = deduped.size,
-            tcpReachable = tcpSorted.size,
-            workingNodes = finalSorted,
-            usedXrayRealTest = true,
-            succeededSources = okSources,
-            totalSources = sources.count { it.enabled },
-            elapsedMs = elapsed
-        )
     }
 
     private fun prioritizeCandidatesForScan(
@@ -338,6 +435,7 @@ object VlessSubscriptionTester {
         preferMobileReality: Boolean
     ): VlessNode {
         val webPing = httpsProbeViaSocks5(localSocksPort, "www.gstatic.com", "/generate_204", timeoutMs = 3400, checkGeoblock = false)
+            .let { if (it > 0) it else httpsProbeViaSocks5(localSocksPort, "cp.cloudflare.com", "/generate_204", timeoutMs = 2800, checkGeoblock = false) }
         if (webPing <= 0) {
             return node.copy(ok = false, realPingMs = 9999, passedTargets = 0, totalTargets = 4)
         }

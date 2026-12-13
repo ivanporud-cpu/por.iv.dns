@@ -14,7 +14,17 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlin.concurrent.thread
 
-class VlessXrayEngine(private val context: Context) {
+/**
+ * Нативный движок Xray-core (libxray.so) для обхода белых списков (БС) на Android:
+ * - Запускается строго в фоновом потоке (НИКОГДА не блокирует главный UI-поток!).
+ * - Хранит полный резерв пингующих узлов (в порядке убывания рейтинга).
+ * - При обновлении пула/списков НЕ переключает текущий рабочий узел — переключение
+ *   происходит ТОЛЬКО при потере пинга (Watchdog) или по ручной команде пользователя.
+ */
+class VlessXrayEngine(
+    private val context: Context,
+    private val onActiveNodeChanged: ((VlessNode) -> Unit)? = null
+) {
 
     companion object {
         fun findXrayBinary(context: Context): File? {
@@ -51,6 +61,9 @@ class VlessXrayEngine(private val context: Context) {
 
     fun currentNode(): VlessNode? = activeNode
 
+    /**
+     * Вызывать ТОЛЬКО из фонового потока (DpiVpnStarter)!
+     */
     fun start(
         pool: List<VlessNode>,
         preferredNodeId: String = "",
@@ -60,7 +73,7 @@ class VlessXrayEngine(private val context: Context) {
         stop()
         val bin = findXrayBinary(context)
         if (bin == null) {
-            val msg = "Ядро libxray.so не найдено в APK (соберите релиз через обновлённый GitHub Actions)"
+            val msg = "Ядро libxray.so не найдено в APK"
             VlessStateBus.update(
                 VlessRuntimeSnapshot(
                     running = false,
@@ -72,7 +85,7 @@ class VlessXrayEngine(private val context: Context) {
             return false to msg
         }
         if (pool.isEmpty()) {
-            val msg = "Резерв VLESS пуст — откройте вкладку «БС/VLESS» и нажмите «Обновить и подобрать»"
+            val msg = "Резерв VLESS пуст — на Wi-Fi нажмите «Загрузить списки» во вкладке БС/VLESS"
             VlessStateBus.update(
                 VlessRuntimeSnapshot(
                     running = false,
@@ -100,6 +113,7 @@ class VlessXrayEngine(private val context: Context) {
         var lastErr = "Не удалось запустить Xray"
         val maxInitialTries = minOf(reservePool.size, 8)
         for (attempt in 0 until maxInitialTries) {
+            if (!running.get()) return false to "Остановлено пользователем"
             val idx = (startIdx + attempt) % reservePool.size
             val cand = reservePool[idx]
             val (ok, err) = launchXrayForNode(bin, cand, idx)
@@ -129,16 +143,25 @@ class VlessXrayEngine(private val context: Context) {
         return true to ""
     }
 
+    /**
+     * Обновляет резервный список в фоне БЕЗ переключения текущего активного узла!
+     * Активный узел продолжает работать до тех пор, пока у него не пропадёт пинг.
+     */
     fun updatePool(newPool: List<VlessNode>) {
         if (newPool.isEmpty()) return
-        reservePool.clear()
-        reservePool.addAll(newPool)
         val cur = activeNode
+        val nextList = ArrayList<VlessNode>(newPool.size + 1)
+        nextList.addAll(newPool)
+        if (cur != null && nextList.none { it.id == cur.id }) {
+            nextList.add(0, cur)
+        }
+        reservePool.clear()
+        reservePool.addAll(nextList)
         if (cur != null) {
             val idx = reservePool.indexOfFirst { it.id == cur.id }
             if (idx >= 0) activeIdx = idx
         }
-        publishState("Активен · резерв ${reservePool.size}")
+        publishState("✓ Активен #${activeIdx + 1}/${reservePool.size} · резерв обновлён")
     }
 
     fun switchToNodeAsync(node: VlessNode) {
@@ -177,12 +200,12 @@ class VlessXrayEngine(private val context: Context) {
         if (!running.get()) return
         val bin = findXrayBinary(context) ?: return
         thread(name = "VlessCheckNow", isDaemon = true) {
-            val ping = probeLocalXraySocks5(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, timeoutMs = 3500)
+            val ping = probeLocalXrayTunnel(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, timeoutMs = 3600)
             if (ping > 0) {
                 lastLivePingMs = ping
                 publishState("✓ Связь OK · ${ping} мс · резерв ${reservePool.size}")
             } else if (autoFailoverEnabled) {
-                failoverToNext(bin, "обрыв при ручной проверке")
+                failoverToNext(bin, "обрыв при проверке пинга")
             } else {
                 lastLivePingMs = -1
                 publishState("⚠ Нет ответа через узел (автопереключение выкл.)")
@@ -246,7 +269,7 @@ class VlessXrayEngine(private val context: Context) {
                 }
             }
 
-            val ready = awaitSocksPortOpen(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, proc, timeoutMs = 4500L)
+            val ready = awaitSocksPortOpen(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, proc, timeoutMs = 4000L)
             if (!ready) {
                 killCurrentProcess()
                 val tail = lastLines.lastOrNull()?.take(90) ?: "порт :${VlessCatalog.LOCAL_VLESS_SOCKS_PORT} не открылся"
@@ -261,6 +284,7 @@ class VlessXrayEngine(private val context: Context) {
                 "✓ Xray запущен [#${idx + 1}/${reservePool.size}]: ${node.name} (${node.tier.badge}, ${node.host}:${node.port}, sni=${node.sni})"
             )
             publishState("✓ Активен #${idx + 1}/${reservePool.size} · ${node.tier.badge}")
+            try { onActiveNodeChanged?.invoke(node) } catch (_: Exception) {}
             true to ""
         } catch (e: Exception) {
             killCurrentProcess()
@@ -271,17 +295,18 @@ class VlessXrayEngine(private val context: Context) {
     private fun startWatchdogLoop(bin: File) {
         watchdogThread = thread(name = "VlessWatchdog", isDaemon = true) {
             var consecutiveFails = 0
-            try { Thread.sleep(5000L) } catch (_: InterruptedException) { return@thread }
+            // Первая проверка через 2.5 сек после старта, чтобы сразу проверить живой пинг на мобильной сети
+            try { Thread.sleep(2500L) } catch (_: InterruptedException) { return@thread }
 
             while (running.get()) {
                 try {
                     val proc = xrayProcess
                     val procDead = proc == null || !proc.isAlive
                     if (procDead) {
-                        AppSettings.logW("VLESS_WD", "Процесс Xray завершился неожиданно — переключение резерва")
+                        AppSettings.logW("VLESS_WD", "Процесс Xray остановился — переключаю на резерв")
                         consecutiveFails = 2
                     } else {
-                        val ping = probeLocalXraySocks5(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, timeoutMs = 4000)
+                        val ping = probeLocalXrayTunnel(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, timeoutMs = 3800)
                         if (ping > 0) {
                             consecutiveFails = 0
                             lastLivePingMs = ping
@@ -292,20 +317,22 @@ class VlessXrayEngine(private val context: Context) {
                             )
                         } else {
                             consecutiveFails++
-                            AppSettings.logW("VLESS_WD", "Watchdog таймаут ($consecutiveFails/2) на ${activeNode?.name}")
+                            AppSettings.logW("VLESS_WD", "Нет пинга ($consecutiveFails/2) на ${activeNode?.name}")
                         }
                     }
 
                     if (consecutiveFails >= 2 && autoFailoverEnabled && running.get()) {
                         consecutiveFails = 0
-                        failoverToNext(bin, "обрыв связи (Watchdog)")
+                        failoverToNext(bin, "потерян пинг (Watchdog)")
                     }
 
-                    Thread.sleep(12_000L)
+                    // Если был 1-й пропуск — быстро перепроверяем через 3 сек, иначе штатный интервал 12 сек
+                    val sleepMs = if (consecutiveFails == 1) 3000L else 12_000L
+                    Thread.sleep(sleepMs)
                 } catch (_: InterruptedException) {
                     break
                 } catch (_: Exception) {
-                    try { Thread.sleep(5000L) } catch (_: InterruptedException) { break }
+                    try { Thread.sleep(4000L) } catch (_: InterruptedException) { break }
                 }
             }
         }
@@ -322,6 +349,8 @@ class VlessXrayEngine(private val context: Context) {
             val total = reservePool.size
             val now = System.currentTimeMillis()
 
+            // Идём строго по отсортированному резерву (в порядке убывания рейтинга),
+            // начиная со следующего после отвалившегося узла и обходя весь пул.
             val orderedIndices = buildList {
                 val start = ((activeIdx + 1).coerceAtLeast(0)) % total
                 for (offset in 0 until total) {
@@ -335,7 +364,7 @@ class VlessXrayEngine(private val context: Context) {
 
             publishState("⟳ $reason — ищу живой резерв (всего ${reservePool.size})…")
             var switched = false
-            val maxChecks = minOf(candidates.size, 24)
+            val maxChecks = minOf(candidates.size, 40)
             for (i in 0 until maxChecks) {
                 if (!running.get()) return
                 val idx = candidates[i]
@@ -346,7 +375,7 @@ class VlessXrayEngine(private val context: Context) {
                     failedCooldownUntil[cand.id] = System.currentTimeMillis() + 90_000L
                     continue
                 }
-                val livePing = probeLocalXraySocks5(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, timeoutMs = 3800)
+                val livePing = probeLocalXrayTunnel(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, timeoutMs = 3500)
                 if (livePing > 0) {
                     lastLivePingMs = livePing
                     val cnt = failoversCount.incrementAndGet()
@@ -359,7 +388,7 @@ class VlessXrayEngine(private val context: Context) {
                 }
             }
             if (!switched && running.get()) {
-                publishState("⚠ Все проверенные резервы не ответили — обновите список БС")
+                publishState("⚠ Проверено $maxChecks резервов — нет пинга (запустите «Проверить пинг»)")
             }
         } finally {
             switching.set(false)
@@ -368,7 +397,7 @@ class VlessXrayEngine(private val context: Context) {
 
     private fun awaitSocksPortOpen(port: Int, proc: Process, timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline && proc.isAlive) {
+        while (running.get() && System.currentTimeMillis() < deadline && proc.isAlive) {
             try {
                 Socket().use { s ->
                     s.connect(InetSocketAddress("127.0.0.1", port), 250)
@@ -384,14 +413,23 @@ class VlessXrayEngine(private val context: Context) {
         return false
     }
 
-    private fun probeLocalXraySocks5(port: Int, timeoutMs: Int): Int {
+    /**
+     * Сквозной HTTPS-пинг через локальный Xray SOCKS5: сначала gstatic/generate_204, при отказе — cp.cloudflare.com.
+     */
+    private fun probeLocalXrayTunnel(port: Int, timeoutMs: Int): Int {
+        val p1 = probeSingleHostViaSocks5(port, "www.gstatic.com", "/generate_204", timeoutMs)
+        if (p1 > 0) return p1
+        return probeSingleHostViaSocks5(port, "cp.cloudflare.com", "/generate_204", minOf(timeoutMs, 2600))
+    }
+
+    private fun probeSingleHostViaSocks5(port: Int, targetHost: String, path: String, timeoutMs: Int): Int {
         val t0 = System.nanoTime()
         var raw: Socket? = null
         var ssl: SSLSocket? = null
         return try {
             raw = Socket()
             raw.tcpNoDelay = true
-            raw.connect(InetSocketAddress("127.0.0.1", port), 1500)
+            raw.connect(InetSocketAddress("127.0.0.1", port), 1400)
             raw.soTimeout = timeoutMs
             val out = raw.getOutputStream()
             val inp = DataInputStream(raw.getInputStream())
@@ -400,7 +438,6 @@ class VlessXrayEngine(private val context: Context) {
             out.flush()
             if (inp.readUnsignedByte() != 5 || inp.readUnsignedByte() != 0) return -1
 
-            val targetHost = "www.gstatic.com"
             val hb = targetHost.toByteArray(Charsets.US_ASCII)
             val req = ByteArray(4 + 1 + hb.size + 2)
             req[0] = 5; req[1] = 1; req[2] = 0; req[3] = 3; req[4] = hb.size.toByte()
@@ -425,7 +462,7 @@ class VlessXrayEngine(private val context: Context) {
             ssl.soTimeout = timeoutMs
             ssl.startHandshake()
 
-            val httpReq = "GET /generate_204 HTTP/1.1\r\nHost: $targetHost\r\nConnection: close\r\n\r\n"
+            val httpReq = "GET $path HTTP/1.1\r\nHost: $targetHost\r\nConnection: close\r\n\r\n"
             ssl.outputStream.write(httpReq.toByteArray(Charsets.US_ASCII))
             ssl.outputStream.flush()
 

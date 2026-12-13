@@ -97,7 +97,9 @@ data class SettingsSnapshot(
     val vlessPreferMobileReality: Boolean = true,
     val vlessAutoFailover: Boolean = true,
     val vlessBypassRuDirect: Boolean = true,
-    val vlessExcludeRuNodes: Boolean = false
+    val vlessExcludeRuNodes: Boolean = false,
+    val vlessAutoNetworkSwitch: Boolean = true,
+    val vlessWifiHourlySync: Boolean = true
 ) {
     fun tgProxyModeEnum(): TelegramProxyMode = TelegramProxyMode.fromCode(tgProxyMode)
 
@@ -404,6 +406,10 @@ object AppSettings {
     private const val KEY_VLESS_BYPASS_RU = "vless_bypass_ru_v1"
     private const val KEY_VLESS_EXCLUDE_RU = "vless_exclude_ru_v1"
     private const val KEY_VLESS_SOURCES_JSON = "vless_sources_v1"
+    private const val KEY_VLESS_AUTO_NET_SWITCH = "vless_auto_net_switch_v1"
+    private const val KEY_VLESS_WIFI_HOURLY_SYNC = "vless_wifi_hourly_sync_v1"
+    private const val KEY_VLESS_MANUAL_TRANSPORT = "vless_manual_transport_v1"
+    private const val KEY_VLESS_LAST_SYNC_MS = "vless_last_sync_ms_v1"
 
     val ANDROID_TELEMETRY_DIRECT = listOf(
         "play.googleapis.com",
@@ -642,7 +648,9 @@ object AppSettings {
             vlessPreferMobileReality = p.getBoolean(KEY_VLESS_PREFER_REALITY, true),
             vlessAutoFailover = p.getBoolean(KEY_VLESS_AUTO_FAILOVER, true),
             vlessBypassRuDirect = p.getBoolean(KEY_VLESS_BYPASS_RU, true),
-            vlessExcludeRuNodes = p.getBoolean(KEY_VLESS_EXCLUDE_RU, false)
+            vlessExcludeRuNodes = p.getBoolean(KEY_VLESS_EXCLUDE_RU, false),
+            vlessAutoNetworkSwitch = p.getBoolean(KEY_VLESS_AUTO_NET_SWITCH, true),
+            vlessWifiHourlySync = p.getBoolean(KEY_VLESS_WIFI_HOURLY_SYNC, true)
         )
     }
 
@@ -699,6 +707,8 @@ object AppSettings {
             .putBoolean(KEY_VLESS_AUTO_FAILOVER, s.vlessAutoFailover)
             .putBoolean(KEY_VLESS_BYPASS_RU, s.vlessBypassRuDirect)
             .putBoolean(KEY_VLESS_EXCLUDE_RU, s.vlessExcludeRuNodes)
+            .putBoolean(KEY_VLESS_AUTO_NET_SWITCH, s.vlessAutoNetworkSwitch)
+            .putBoolean(KEY_VLESS_WIFI_HOURLY_SYNC, s.vlessWifiHourlySync)
             .apply()
         syncSettingsToActiveProfile(context, s)
     }
@@ -1800,14 +1810,69 @@ object AppSettings {
             .apply()
     }
 
+    fun getVlessLastSyncMs(context: Context): Long {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_VLESS_LAST_SYNC_MS, 0L)
+    }
+
+    fun setVlessLastSyncMs(context: Context, tsMs: Long = System.currentTimeMillis()) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_VLESS_LAST_SYNC_MS, tsMs)
+            .apply()
+    }
+
+    fun setVlessManualOverrideForTransport(context: Context, transportKey: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_VLESS_MANUAL_TRANSPORT, transportKey.trim().uppercase())
+            .apply()
+    }
+
+    fun getVlessManualOverrideTransport(context: Context): String {
+        return (context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_VLESS_MANUAL_TRANSPORT, "") ?: "").trim().uppercase()
+    }
+
+    fun clearVlessManualOverride(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_VLESS_MANUAL_TRANSPORT)
+            .apply()
+    }
+
+    /**
+     * Определяет, должен ли быть включён БС/VLESS для текущего типа сети:
+     * - При Wi-Fi / Ethernet: по умолчанию ВЫКЛ (работает быстрый SmartDNS + ByeDPI).
+     * - При Мобильной сети: по умолчанию ВКЛ (обход белых списков оператора).
+     * - Если пользователь вручную переключил кнопку на текущей сети, ручной выбор удерживается до смены типа сети.
+     */
+    fun resolveEffectiveVlessForNetwork(context: Context, s: SettingsSnapshot, netKind: ActiveNetKind): Boolean {
+        if (!s.vlessAutoNetworkSwitch) return s.vlessEnabled
+        val tKey = when (netKind) {
+            ActiveNetKind.WIFI, ActiveNetKind.ETHERNET -> "WIFI"
+            ActiveNetKind.MOBILE -> "MOBILE"
+            ActiveNetKind.NONE -> return s.vlessEnabled
+        }
+        val manualT = getVlessManualOverrideTransport(context)
+        if (manualT.isNotEmpty()) {
+            if (manualT == tKey) {
+                return s.vlessEnabled
+            } else {
+                // Тип сети реально сменился (Wi-Fi <-> Мобильная) — сбрасываем ручное удержание!
+                clearVlessManualOverride(context)
+            }
+        }
+        return netKind == ActiveNetKind.MOBILE
+    }
+
     fun saveVlessPool(context: Context, nodes: List<VlessNode>) {
         try {
             val arr = JSONArray()
             for (n in nodes.take(1000)) {
                 arr.put(n.toJson())
             }
-            val pid = getActiveProfileId(context).replace(Regex("[^a-zA-Z0-9_-]"), "_")
-            val file = java.io.File(context.filesDir, "vless_pool_$pid.json")
+            val file = java.io.File(context.filesDir, "vless_pool_global.json")
             file.writeText(arr.toString())
         } catch (e: Exception) {
             logW("VLESS", "Ошибка сохранения пула VLESS: ${e.message}")
@@ -1815,11 +1880,108 @@ object AppSettings {
     }
 
     fun loadVlessPool(context: Context): List<VlessNode> {
+        val globalFile = java.io.File(context.filesDir, "vless_pool_global.json")
+        if (globalFile.isFile) {
+            return readVlessNodeListFile(globalFile)
+        }
+        // Автомиграция из старых по-профильных файлов vless_pool_*.json (чтобы не потерять резерв!)
+        val merged = LinkedHashMap<String, VlessNode>()
+        try {
+            context.filesDir.listFiles { f -> f.isFile && f.name.startsWith("vless_pool_") && f.name.endsWith(".json") }
+                ?.forEach { f ->
+                    for (n in readVlessNodeListFile(f)) {
+                        merged.putIfAbsent(n.id, n)
+                    }
+                }
+        } catch (_: Exception) {
+        }
+        val list = merged.values.toList()
+        if (list.isNotEmpty()) {
+            saveVlessPool(context, list)
+        }
+        return list
+    }
+
+    /**
+     * Полный офлайн-кэш всех скачанных узлов (для проверки пинга на мобильной сети, где GitHub закрыт белыми списками).
+     */
+    fun saveVlessDownloadedCache(context: Context, nodes: List<VlessNode>) {
+        try {
+            val arr = JSONArray()
+            for (n in nodes.take(3500)) {
+                arr.put(n.toJson())
+            }
+            val file = java.io.File(context.filesDir, "vless_downloaded_cache.json")
+            file.writeText(arr.toString())
+        } catch (e: Exception) {
+            logW("VLESS", "Ошибка сохранения офлайн-кэша VLESS: ${e.message}")
+        }
+    }
+
+    fun loadVlessDownloadedCache(context: Context): List<VlessNode> {
+        val file = java.io.File(context.filesDir, "vless_downloaded_cache.json")
+        if (!file.isFile) return emptyList()
+        return readVlessNodeListFile(file)
+    }
+
+    /**
+     * Сохраняет скачанные списки в офлайн-кэш и мягко пополняет резервный пул новыми узлами
+     * В КОНЕЦ (не сбивая уже проверенный рейтинг и НЕ переключая текущий активный узел!).
+     */
+    fun mergeDownloadedIntoCacheAndReserve(
+        context: Context,
+        downloaded: List<VlessNode>,
+        preferMobileReality: Boolean
+    ): Pair<Int, List<VlessNode>> {
+        val existingCache = loadVlessDownloadedCache(context)
+        val cacheMap = LinkedHashMap<String, VlessNode>()
+        // Новые узлы кладём первыми (свежие ключи актуальнее), старые добавляем в хвост кэша
+        for (n in downloaded) cacheMap.putIfAbsent(n.id, n)
+        for (n in existingCache) cacheMap.putIfAbsent(n.id, n)
+        val mergedCache = cacheMap.values.take(3500)
+        saveVlessDownloadedCache(context, mergedCache)
+
+        val existingReserve = loadVlessPool(context)
+        val updatedReserve: List<VlessNode> = if (existingReserve.isEmpty()) {
+            // Если резерв был пуст — сразу подготавливаем стартовый резерв с приоритетом Reality+Vision и XHTTP
+            val prioritized = downloaded.sortedWith(
+                compareBy<VlessNode> { if (preferMobileReality) it.tier.rank else 0 }
+                    .thenBy { it.host }
+            )
+            val perEp = HashMap<String, Int>()
+            val seeded = ArrayList<VlessNode>()
+            for (n in prioritized) {
+                val ep = "${n.host}:${n.port}"
+                val c = perEp[ep] ?: 0
+                if (c < 3) {
+                    perEp[ep] = c + 1
+                    seeded.add(n)
+                    if (seeded.size >= 300) break
+                }
+            }
+            saveVlessPool(context, seeded)
+            seeded
+        } else {
+            // Если резерв уже есть — НЕ перетасовываем топ и НЕ меняем активный узел,
+            // просто дописываем свежие кандидаты в хвост (до лимита 1000).
+            val reserveMap = LinkedHashMap<String, VlessNode>()
+            for (n in existingReserve) reserveMap[n.id] = n
+            val freshSorted = downloaded.sortedBy { if (preferMobileReality) it.tier.rank else 0 }
+            for (n in freshSorted) {
+                if (reserveMap.size >= 1000) break
+                reserveMap.putIfAbsent(n.id, n)
+            }
+            val outList = reserveMap.values.toList()
+            saveVlessPool(context, outList)
+            outList
+        }
+        setVlessLastSyncMs(context, System.currentTimeMillis())
+        return mergedCache.size to updatedReserve
+    }
+
+    private fun readVlessNodeListFile(file: java.io.File): List<VlessNode> {
         val out = mutableListOf<VlessNode>()
         try {
-            val pid = getActiveProfileId(context).replace(Regex("[^a-zA-Z0-9_-]"), "_")
-            val file = java.io.File(context.filesDir, "vless_pool_$pid.json")
-            if (!file.isFile) return emptyList()
             val raw = file.readText()
             if (raw.isBlank()) return emptyList()
             val arr = JSONArray(raw)
