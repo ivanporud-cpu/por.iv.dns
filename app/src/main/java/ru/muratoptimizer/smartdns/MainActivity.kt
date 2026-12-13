@@ -132,9 +132,6 @@ class MainActivity : AppCompatActivity() {
     // --- Tab 1: Home ---
     private lateinit var btnPower: FrameLayout
     private lateinit var viewPowerShimmer: CatafoteWaveView
-    private var viewCatafoteVlessToggle: CatafoteWaveView? = null
-    private var viewCatafoteVlessNext: CatafoteWaveView? = null
-    private var viewCatafoteRefreshAll: CatafoteWaveView? = null
     private lateinit var tvPowerTitle: TextView
     private lateinit var btnHomeVlessToggle: TextView
     private lateinit var btnHomeVlessNext: TextView
@@ -851,20 +848,6 @@ class MainActivity : AppCompatActivity() {
         viewPowerShimmer = findViewById(R.id.viewPowerShimmer)
         viewPowerShimmer.isPowerButton = true
         viewPowerShimmer.cornerRadiusDp = 20f
-        viewCatafoteVlessToggle = findViewById(R.id.viewCatafoteVlessToggle)
-        viewCatafoteVlessToggle?.cornerRadiusDp = 12f
-        viewCatafoteVlessNext = findViewById(R.id.viewCatafoteVlessNext)
-        viewCatafoteVlessNext?.apply {
-            cornerRadiusDp = 12f
-            mode = CatafoteWaveView.Mode.AMBER
-            phaseOffset = 1.4f
-        }
-        viewCatafoteRefreshAll = findViewById(R.id.viewCatafoteRefreshAll)
-        viewCatafoteRefreshAll?.apply {
-            cornerRadiusDp = 10f
-            mode = CatafoteWaveView.Mode.LOADING
-            phaseOffset = 2.1f
-        }
         btnPower.setOnTouchListener { _, ev ->
             if (ev.action == android.view.MotionEvent.ACTION_DOWN) {
                 viewPowerShimmer.triggerRipple(ev.x, ev.y, 1.25f)
@@ -915,18 +898,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 false
             }
-        }
-        btnHomeVlessToggle.setOnTouchListener { _, ev ->
-            if (ev.action == android.view.MotionEvent.ACTION_DOWN) viewCatafoteVlessToggle?.triggerRipple(ev.x, ev.y, 1.2f)
-            false
-        }
-        btnHomeVlessNext.setOnTouchListener { _, ev ->
-            if (ev.action == android.view.MotionEvent.ACTION_DOWN) viewCatafoteVlessNext?.triggerRipple(ev.x, ev.y, 1.2f)
-            false
-        }
-        btnRefreshAllTiles.setOnTouchListener { _, ev ->
-            if (ev.action == android.view.MotionEvent.ACTION_DOWN) viewCatafoteRefreshAll?.triggerRipple(ev.x, ev.y, 1.2f)
-            false
         }
         btnModeAll = findViewById(R.id.btnModeAll)
         btnModeList = findViewById(R.id.btnModeList)
@@ -5559,14 +5530,9 @@ class MainActivity : AppCompatActivity() {
         val hasBin = VlessXrayEngine.isXrayAvailable(this)
         val autoTag = if (settings.vlessAutoNetworkSwitch) " · авто" else ""
 
-        if (viewCatafoteVlessToggle != null) {
-            btnHomeVlessToggle.setBackgroundColor(Color.TRANSPARENT)
-            viewCatafoteVlessToggle?.mode = if (settings.vlessEnabled) CatafoteWaveView.Mode.OK else CatafoteWaveView.Mode.IDLE
-        } else {
-            btnHomeVlessToggle.setBackgroundResource(
-                if (settings.vlessEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle
-            )
-        }
+        btnHomeVlessToggle.setBackgroundResource(
+            if (settings.vlessEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle
+        )
         PorivNetWidgetProvider.requestUpdateAll(this)
         btnHomeVlessToggle.text = if (settings.vlessEnabled) {
             "🛡 БС/VLESS: ВКЛ$autoTag"

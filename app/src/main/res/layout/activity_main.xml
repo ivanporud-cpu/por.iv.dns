@@ -383,69 +383,41 @@
                     android:layout_height="wrap_content"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
-                    <FrameLayout
+                    <TextView
+                        android:id="@+id/btnHomeVlessToggle"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="wrap_content"
                         android:layout_weight="1.65"
-                        android:clipToOutline="true">
-                        <ru.muratoptimizer.smartdns.CatafoteWaveView
-                            android:id="@+id/viewCatafoteVlessToggle"
-                            android:layout_width="match_parent"
-                            android:layout_height="match_parent"
-                            android:clickable="false"
-                            android:focusable="false" />
-                        <TextView
-                            android:id="@+id/btnHomeVlessToggle"
-                            android:layout_width="match_parent"
-                            android:layout_height="match_parent"
-                            android:background="@android:color/transparent"
-                            android:clickable="true"
-                            android:ellipsize="end"
-                            android:focusable="true"
-                            android:gravity="center"
-                            android:maxLines="1"
-                            android:paddingHorizontal="10dp"
-                            android:shadowColor="#CC000000"
-                            android:shadowDx="0"
-                            android:shadowDy="1"
-                            android:shadowRadius="4"
-                            android:text="🛡 БС/VLESS: ВЫКЛ"
-                            android:textColor="@color/text_primary"
-                            android:textSize="12sp"
-                            android:textStyle="bold" />
-                    </FrameLayout>
-                    <FrameLayout
+                        android:background="@drawable/bg_seg_idle"
+                        android:clickable="true"
+                        android:ellipsize="end"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:maxLines="1"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="9dp"
+                        android:text="🛡 БС/VLESS: ВЫКЛ"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                    <TextView
+                        android:id="@+id/btnHomeVlessNext"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="wrap_content"
                         android:layout_marginStart="6dp"
                         android:layout_weight="0.85"
-                        android:clipToOutline="true">
-                        <ru.muratoptimizer.smartdns.CatafoteWaveView
-                            android:id="@+id/viewCatafoteVlessNext"
-                            android:layout_width="match_parent"
-                            android:layout_height="match_parent"
-                            android:clickable="false"
-                            android:focusable="false" />
-                        <TextView
-                            android:id="@+id/btnHomeVlessNext"
-                            android:layout_width="match_parent"
-                            android:layout_height="match_parent"
-                            android:background="@android:color/transparent"
-                            android:clickable="true"
-                            android:ellipsize="end"
-                            android:focusable="true"
-                            android:gravity="center"
-                            android:maxLines="1"
-                            android:paddingHorizontal="8dp"
-                            android:shadowColor="#CC000000"
-                            android:shadowDx="0"
-                            android:shadowDy="1"
-                            android:shadowRadius="4"
-                            android:text="⏭ Резерв"
-                            android:textColor="#FEF3C7"
-                            android:textSize="11.5sp"
-                            android:textStyle="bold" />
-                    </FrameLayout>
+                        android:background="@drawable/bg_focus_item"
+                        android:clickable="true"
+                        android:ellipsize="end"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:maxLines="1"
+                        android:paddingHorizontal="8dp"
+                        android:paddingVertical="9dp"
+                        android:text="⏭ Резерв"
+                        android:textColor="#FBBF24"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
                 <TextView
                     android:id="@+id/tvHomeVlessNodeStatus"
@@ -484,34 +456,19 @@
                         android:textColor="@color/text_secondary"
                         android:textSize="10.5sp"
                         android:textStyle="bold" />
-                    <FrameLayout
+                    <TextView
+                        android:id="@+id/btnRefreshAllTiles"
                         android:layout_width="wrap_content"
-                        android:layout_height="28dp"
-                        android:clipToOutline="true">
-                        <ru.muratoptimizer.smartdns.CatafoteWaveView
-                            android:id="@+id/viewCatafoteRefreshAll"
-                            android:layout_width="match_parent"
-                            android:layout_height="match_parent"
-                            android:clickable="false"
-                            android:focusable="false" />
-                        <TextView
-                            android:id="@+id/btnRefreshAllTiles"
-                            android:layout_width="wrap_content"
-                            android:layout_height="match_parent"
-                            android:background="@android:color/transparent"
-                            android:clickable="true"
-                            android:focusable="true"
-                            android:gravity="center"
-                            android:paddingHorizontal="10dp"
-                            android:shadowColor="#CC000000"
-                            android:shadowDx="0"
-                            android:shadowDy="1"
-                            android:shadowRadius="4"
-                            android:text="⟳ Все"
-                            android:textColor="#FFFFFF"
-                            android:textSize="10.5sp"
-                            android:textStyle="bold" />
-                    </FrameLayout>
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_seg_idle"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:paddingHorizontal="9dp"
+                        android:paddingVertical="4dp"
+                        android:text="⟳ Все"
+                        android:textColor="#38BDF8"
+                        android:textSize="10.5sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
             <LinearLayout
                 android:layout_width="match_parent"
