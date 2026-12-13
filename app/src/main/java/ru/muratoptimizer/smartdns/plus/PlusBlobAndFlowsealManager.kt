@@ -50,17 +50,45 @@ object PlusBlobAndFlowsealManager {
         "tls_sferum" to "tls_clienthello_www_sferum_ru.bin"
     )
 
+    /**
+     * Рекомендуемая универсальная мульти-групповая стратегия ciadpi 17.3-max:
+     * - Таймеры только на рукопожатие (-T1.5:16384 -W0.8:2:16384) — YouTube не зависает при паузе/перемотке.
+     * - Отсечение QUIC UDP:443 (--drop-quic + --rst) и обход Discord UDP (-Kd -l {blob:active_discord}).
+     * - Параллельный перебор TLS-групп + RFC 7685 padding (--tls-pad 1500) + .bin-блоб Google.
+     */
+    const val RECOMMENDED_CIADPI_MAX_STRATEGY: String =
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kd --udp-ttl 0 -l {blob:active_discord} -a6 -An -Kh -V80 -Mh -s1+h -An -Kt -o1 -s1+s -d3+s -r1+sl -At,s -Kt -r1+sl -d1 -s3+s -At,s -Kt -d1 -s3+s -At,s -Kt -o1 -r1+sl -At,s -Kt -n google.com -Qr,d -l {blob:tls_google} --tls-pad 1500 -r1+sl -f-1 -t6"
+
+    /**
+     * Полный набор из 24 стратегий ciadpi 17.3-max (Happy Eyeballs, --autottl, --tls-pad, --disorder-ttl,
+     * --drop-quic, --quic-rand, --quic-upgrade, Discord UDP и 27 бинарных .bin-блобов).
+     * Добавляется к списку DPI при включении тумблера «Блобы .bin и стратегии ciadpi-max» в Настройки -> Plus.
+     */
     val PLUS_BLOB_STRATEGIES: List<String> = listOf(
-        "-Kt -n {sni} -l {blob:tls_google} -f-1 -t6 -r1+s -s0+s",
-        "-Kt -n {sni} -l {blob:tls_max} -f-1 -t5 -r1+s -s0+s",
-        "-Kt -n {sni} -l {blob:tls_max} -f-1 -t8 -d1 -d0+s",
-        "-Kt -n {sni} -l {blob:tls_sferum} -f-1 -t5 -s0+s -s3+s",
-        "-Kt -n {sni} -l {blob:tls_google2} -f-1 -t6 -o1 -r1+s",
-        "-Kt -n {sni} -l {blob:tls_4pda} -f-1 -t5 -d1 -d0+s",
-        "-Kt -n {sni} -l {blob:tls_sochi_park} -f-1 -t6 -o1 -r1+s -s0+s",
-        "-Kt -n {sni} -l {blob:tls_google3} -f-1 -t7 -r1+s -d1",
-        "-Kt -n {sni} -l {blob:tls_5ka} -f-1 -t5 -s1+s -d3+s -r1+s",
-        "-Kt -n {sni} -l {blob:tls_awswaf} -f-1 -t6 -o1 -s1+s -d3+s"
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kd --udp-ttl 0 -l {blob:active_discord} -a6 -An -Kh -V80 -Mh -s1+h -An -Kt -o1 -s1+s -d3+s -r1+sl -At,s -Kt -r1+sl -d1 -s3+s -At,s -Kt -d1 -s3+s -At,s -Kt -o1 -r1+sl -At,s -Kt -n google.com -Qr,d -l {blob:tls_google} --tls-pad 1500 -r1+sl -f-1 -t6",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kd --udp-ttl 0 -l {blob:active_discord} -a6 -An -Kh -V80 -Mh -s1+h -An -Kt -r1+sl -d1 -s3+s -At,s -Kt -d1 -s3+s -At,s -Kt -o1 -s1+s -d3+s -r1+sl",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kd --udp-ttl 0 -l {blob:active_discord} -a6 -An -Kh -V80 -Mh -s1+h -An -Kt -d1 -s3+s -At,s -Kt -r1+sl -d1 -d0+sl",
+        "-T3 -W2:2 -Kq --udp-ttl 0 --quic-rand -l {blob:quic_google2} -a4 --quic-upgrade --udp-pad 32:1200:1300 -An -Kd --udp-ttl 0 -l {blob:active_discord} -a6 --fake-data2 {blob:quic_google2} --udp-fake2 3 -An -Kh -V80 -Mh -s1+h -An -Kt -r1+sl -d1 -d0+sl -At,r,s,c -Ls -Kt -n www.google.com -Qr,d -l {blob:tls_google} -f-1 --autottl 2:3-12 -t6 -r1+sl -s0+sl -At,r,s,c -Ls -Kt -n www.google.com -Qr,h -s0+s -f0+se --autottl 2:3-12 -t6 -At,r,s,c -Ls -Kt -o1 -r-5+se",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kd --udp-ttl 0 -l {blob:active_discord} -a6 -An -Kh -V80 -Mh -s1+h -An -Kt -r1+sl -s0+sd -s3+sd -s-1+se -At,s -Kt -d1 -s3+s -At,s -Kt -n {sni} -Qr,d -l {blob:tls_sochi_park} -f-1 --autottl 2:3-10 -t5 -d1 -d0+sl --disorder-ttl 2",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kd --udp-ttl 0 -l {blob:active_discord} -a6 -An -Kh -V80 -Mh -s1+h -An -Kt -n {sni} -Qr,h -s0+s -f0+se --autottl 2:3-10 -t5 -At,s -Kt -n {sni} -Qr,d -l {blob:tls_google} --tls-pad 1500 -f-1 --autottl 2:3-12 -t6 -r1+sl -s0+sl",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kd --udp-ttl 0 -l {blob:active_discord} -a6 -An -Kh -V80 -Mh -s1+h -An -Kt -n {sni} -Qr,d -l {blob:tls_google} --tls-pad 1500 -f-1 -t6 -r1+sl -d1 -d0+sl",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --udp-ttl 0 --quic-rand -l {blob:quic_rutube} -a5 --quic-upgrade -An -Kd --udp-ttl 0 -l {blob:active_discord} -a6 -An -Kh -V80 -Mh -s1+h -An -Kt -n {sni} -Qr,d -l {blob:tls_sferum} -f-1 --autottl 2:3-12 -t6 -d1 -d0+sl",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -r1+sl -d1 -d0+sl --disorder-ttl 2",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -r1+sl -d1 -d0+sl --disorder-ttl 3",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -d1 -d2+sd -d2+sl -d-3+se --disorder-ttl 2",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -o1 -r1+sl -s0+sl -d0+sl",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -q1 -r1+sl -s0+sl --disorder-ttl 2",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -n {sni} -Qr,d -l {blob:tls_max} -f-1 -t5 -r1+sl -s0+sl",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -n {sni} -Qr,d -l {blob:tls_max} -f-1 -t8 -r1+sl -s0+sl",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -n {sni} -Qr,d -l {blob:tls_google} -f-1 -t4 -d1 -d0+sl",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -n {sni} -Qr,d -l {blob:tls_google} -f-1 -t7 -d1 -d0+sl",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -n {sni} -Qr,d -l {blob:tls_google3} -f-1 --autottl 2:3-12 -t6 -r1+sl -s0+sd -s3+sd -s-1+se",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -n {sni} -Qr,d -l {blob:tls_sochi_park} -f-1 -t6 -o1 -r1+sl -s0+sl",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -n {sni} -Qr,d -l {blob:tls_4pda} -f-1 -t5 -d1 -d0+sl --disorder-ttl 2",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -n {sni} -Qr,d -l {blob:tls_sferum} -f-1 -t5 -s0+sd -s3+sd -s-1+se",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -r1+sl -s1 -s0+sl -o2+sl -f-1 -t6 -n {sni} -Qr,d",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --udp-ttl 0 -l {blob:quic_google2} -a4 --fake-data2 {blob:quic_google3} --udp-fake2 1 --udp-pad 32:1200:1300 -An -Kt -r1+sl -s0+sl -s-1+se",
+        "-T1.5:16384 -W0.8:2:16384 -Kq --drop-quic -An -Ku -V443 --rst -An -Kt -o1 -r-5+se -At,s -Kt -d1 -s3+s"
     )
 
     private val blobPlaceholderRegex = Regex("""\{blob:([^}]+)\}""", RegexOption.IGNORE_CASE)
@@ -172,4 +200,60 @@ object PlusBlobAndFlowsealManager {
             if (r.isSuccessful) r.body?.bytes() else null
         }
     } catch (_: Exception) { null }
+
+    /**
+     * Возвращает путь к файлу кэша автообучения доменов (--host-cache-file) для ciadpi 17.3-max.
+     * Имя файла привязано к CRC32-отпечатку профиля и команды стратегии, чтобы после смены
+     * стратегии старые индексы групп автоматически удалялись и не портили маршрутизацию.
+     */
+    fun resolveHostCacheFilePath(context: Context, profileId: String, command: String): String? {
+        return try {
+            val cacheDir = File(context.filesDir, "host_cache")
+            if (!cacheDir.exists() && !cacheDir.mkdirs()) return null
+            val safeProf = profileId.replace(Regex("""[^a-zA-Z0-9_-]"""), "_").ifEmpty { "default" }
+            val crc = java.util.zip.CRC32()
+            crc.update("$safeProf\u0000${command.trim()}".toByteArray(Charsets.UTF_8))
+            val fp = java.lang.Long.toHexString(crc.value)
+            val fileName = "host_cache_${safeProf}_$fp.txt"
+            cacheDir.listFiles()?.forEach { stale ->
+                val n = stale.name
+                if (n != fileName && n.startsWith("host_cache_${safeProf}_")) {
+                    try { stale.delete() } catch (_: Exception) {}
+                }
+            }
+            File(cacheDir, fileName).absolutePath
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun countHostCacheEntries(context: Context): Int {
+        return try {
+            val cacheDir = File(context.filesDir, "host_cache")
+            if (!cacheDir.isDirectory) return 0
+            var total = 0
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.endsWith(".txt")) {
+                    total += f.readLines().count { it.isNotBlank() && !it.startsWith("#") }
+                }
+            }
+            total
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    fun clearHostCache(context: Context): Int {
+        return try {
+            val cacheDir = File(context.filesDir, "host_cache")
+            if (!cacheDir.isDirectory) return 0
+            var removed = 0
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.delete()) removed++
+            }
+            removed
+        } catch (_: Exception) {
+            0
+        }
+    }
 }

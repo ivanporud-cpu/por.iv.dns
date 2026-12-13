@@ -2822,7 +2822,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="8dp"
-                        android:text="0/4 ▾"
+                        android:text="0/5 ▾"
                         android:textColor="#A78BFA"
                         android:textSize="12.5sp"
                         android:textStyle="bold" />
@@ -3079,7 +3079,7 @@
                             <TextView
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:text="📦 Блобы (.bin) и стратегии Flowseal для DPI"
+                                android:text="📦 Блобы (.bin) и 24 стратегии ciadpi 17.3-max"
                                 android:textColor="@color/text_primary"
                                 android:textSize="12.5sp"
                                 android:textStyle="bold" />
@@ -3116,6 +3116,85 @@
                         android:textColor="#38BDF8"
                         android:textSize="11sp"
                         android:textStyle="bold" />
+
+                    <!-- 5. Ядро ciadpi 17.3-max: Host Autolearn + 1-клик применение -->
+                    <LinearLayout
+                        android:id="@+id/rowPlusHostAutolearn"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="9dp"
+                        android:background="@drawable/bg_focus_item"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:padding="11dp">
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="🧠 Автообучение доменов (ciadpi 17.3-max)"
+                                android:textColor="@color/text_primary"
+                                android:textSize="12.5sp"
+                                android:textStyle="bold" />
+                            <TextView
+                                android:id="@+id/tvPlusHostAutolearnSub"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="2dp"
+                                android:text="Запоминает рабочую группу по SNI/домену на диске (ускоряет YouTube и повторные открытия)"
+                                android:textColor="@color/text_secondary"
+                                android:textSize="10.5sp" />
+                        </LinearLayout>
+                        <TextView
+                            android:id="@+id/tvPlusHostAutolearnState"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="8dp"
+                            android:text="ВЫКЛ"
+                            android:textColor="#667B9C"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="5dp"
+                        android:orientation="horizontal">
+                        <TextView
+                            android:id="@+id/btnPlusApplyMaxStrategy"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1.45"
+                            android:background="@drawable/bg_focus_item"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:padding="8dp"
+                            android:text="🚀 Включить режим ciadpi-max"
+                            android:textColor="#34D399"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+                        <TextView
+                            android:id="@+id/btnPlusClearHostCache"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="0.85"
+                            android:background="@drawable/bg_focus_item"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:padding="8dp"
+                            android:text="🗑 Сброс кэша"
+                            android:textColor="#FBBF24"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
 
                 </LinearLayout>
             </LinearLayout>

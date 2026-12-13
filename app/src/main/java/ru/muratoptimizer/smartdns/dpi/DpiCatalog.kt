@@ -259,7 +259,7 @@ object DpiCatalog {
      */
     fun parseStrategiesText(raw: String): List<String> {
         val out = LinkedHashSet<String>()
-        val validFlagRe = Regex("""(?:^|\s)-(?:[dsroOfqtSnMAQKTbEgp]|-?(?:split|disorder|oob|fake|tlsrec|auto|mod-http|hosts|ipset))""")
+        val validFlagRe = Regex("""(?:^|\s)-(?:[dsroOfqtSnMAQKTWVLuaybEgpl]|-?(?:split|disorder|oob|fake|tlsrec|auto|mod-http|hosts|ipset|autottl|tls-pad|drop-quic|disorder-ttl|quic-rand|quic-upgrade|host-cache|udp-pad|udp-ttl|rst))""")
         for (rawLine in raw.lines()) {
             var line = rawLine.trim()
             if (line.isEmpty() || line.startsWith("#") || line.startsWith("//") || line.startsWith(";")) continue
@@ -271,7 +271,7 @@ object DpiCatalog {
             if (!line.startsWith("-")) continue
             // Пропускаем несовместимые команды от zapret/goodbyedpi
             if (line.contains("--dpi-desync") || line.contains("--wf-tcp") || line.contains("--wf-udp") || line.contains("winws")) continue
-            if (line.length < 3 || line.length > 420) continue
+            if (line.length < 3 || line.length > 900) continue
             if (!validFlagRe.containsMatchIn(line)) continue
             out.add(line)
         }
@@ -293,6 +293,9 @@ object DpiCatalog {
             if (cmd.contains("-f-") || cmd.contains("-Qr") || cmd.contains("{sni}")) score += 15
             if (cmd.contains("-s1") || cmd.contains("-s2") || cmd.contains("-s3")) score += 12
             if (cmd.contains("-a1")) score += 8
+            if (cmd.contains("-T1.5:16384") || cmd.contains("-W0.8:2:16384")) score += 22
+            if (cmd.contains("--drop-quic")) score += 14
+            if (cmd.contains("--autottl") || cmd.contains("--tls-pad") || cmd.contains("--disorder-ttl")) score += 15
             return score
         }
         return strategies.distinct().sortedByDescending { ytScore(it) }
@@ -422,7 +425,8 @@ object DpiCatalog {
         port: Int,
         sni: String = DEFAULT_DPI_SNI,
         skipDesyncIpsetPath: String? = null,
-        context: Context? = null
+        context: Context? = null,
+        hostCacheFilePath: String? = null
     ): Array<String> {
         val cleanSni = sni.trim().ifEmpty { DEFAULT_DPI_SNI }
         var expanded = command.trim().replace("{sni}", cleanSni)
@@ -449,6 +453,11 @@ object DpiCatalog {
         if (!hasPort) {
             out.add("--port")
             out.add(port.toString())
+        }
+        val hcPath = hostCacheFilePath?.trim().orEmpty()
+        if (hcPath.isNotEmpty() && tokens.none { it == "--host-cache-file" || it.startsWith("--host-cache-file=") }) {
+            out.add("--host-cache-file")
+            out.add(hcPath)
         }
         val ipsetPath = skipDesyncIpsetPath?.trim().orEmpty()
         if (ipsetPath.isNotEmpty()) {

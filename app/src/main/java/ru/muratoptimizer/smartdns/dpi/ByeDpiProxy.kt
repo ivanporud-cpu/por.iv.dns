@@ -27,5 +27,12 @@ class ByeDpiProxy {
     private external fun jniSetBlockQuic(enabled: Boolean)
     private external fun jniSetTelegramRelayPort(port: Int)
     private external fun jniStartProxy(args: Array<String>): Int
+    fun getCoreVersion(): String = try {
+        jniGetCoreVersion().ifBlank { "unknown" }
+    } catch (_: Throwable) {
+        "unavailable"
+    }
+
     private external fun jniStopProxy(): Int
+    private external fun jniGetCoreVersion(): String
 }

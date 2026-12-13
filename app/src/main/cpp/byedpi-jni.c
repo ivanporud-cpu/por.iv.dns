@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "byedpi/error.h"
+#include "byedpi/params.h"
 #include "main.h"
 
 extern int server_fd;
@@ -347,7 +348,7 @@ Java_ru_muratoptimizer_smartdns_dpi_ByeDpiProxy_jniStartProxy(
         }
     }
 
-    LOG(LOG_S, "starting byedpi proxy with %d args (dnsRedirectPort=%d)", argc, (int) g_local_dns_port);
+    LOG(LOG_S, "starting ciadpi %s with %d args (dnsRedirectPort=%d)", CIADPI_VERSION, argc, (int) g_local_dns_port);
     pthread_mutex_lock(&proxy_mutex);
     server_fd = -1;
     proxy_running = 1;
@@ -375,4 +376,15 @@ Java_ru_muratoptimizer_smartdns_dpi_ByeDpiProxy_jniStopProxy(
     int result = proxy_running && server_fd >= 0 ? shutdown(server_fd, SHUT_RDWR) : -1;
     pthread_mutex_unlock(&proxy_mutex);
     return result;
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_muratoptimizer_smartdns_dpi_ByeDpiProxy_jniGetCoreVersion(
+        JNIEnv *env,
+        __attribute__((unused)) jobject thiz) {
+#ifdef CIADPI_VERSION
+    return (*env)->NewStringUTF(env, CIADPI_VERSION);
+#else
+    return (*env)->NewStringUTF(env, "vanilla");
+#endif
 }

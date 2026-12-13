@@ -9,7 +9,9 @@ import android.os.Build
 import android.os.PowerManager
 import android.telephony.TelephonyManager
 import android.util.Log
+import ru.muratoptimizer.smartdns.dpi.ByeDpiProxy
 import ru.muratoptimizer.smartdns.dpi.DpiProtocol
+import ru.muratoptimizer.smartdns.plus.PlusBlobAndFlowsealManager
 import ru.muratoptimizer.smartdns.dpi.DpiScanReport
 import ru.muratoptimizer.smartdns.dpi.DpiStrategyResult
 import ru.muratoptimizer.smartdns.plus.TgWsPlusManager
@@ -200,7 +202,8 @@ object DiagLogger {
     private fun collectNativeLibLines(context: Context): List<String> {
         val out = mutableListOf<String>()
         val nativeDir = context.applicationInfo.nativeLibraryDir
-        out.add("ABIs=[${Build.SUPPORTED_ABIS.joinToString(",")}] | nativeLibraryDir=$nativeDir")
+        val ciadpiVer = try { ByeDpiProxy().getCoreVersion() } catch (_: Throwable) { "err" }
+        out.add("ciadpi_core=$ciadpiVer | ABIs=[${Build.SUPPORTED_ABIS.joinToString(",")}] | nativeLibraryDir=$nativeDir")
         if (nativeDir != null) {
             val dir = File(nativeDir)
             val files = dir.listFiles()?.sortedBy { it.name }.orEmpty()
@@ -639,7 +642,7 @@ object DiagLogger {
         sb.append("dns_strat=${activeStrat?.let { "${it.name}[${it.transport.label}->${it.endpoint}](${settings.activeStrategyPingMs}ms)" } ?: "auto"} | mode=${settings.mode} excludeGemini=${settings.excludeGeminiInAllMode} directDns=${settings.directUpstreamDns} blockIpv6Quic=${settings.blockIpv6OnSmartDns}\n")
         sb.append("dpi_cmd='${settings.dpiCommand}' sni=${settings.dpiSni} ping=${settings.dpiActivePingMs}ms\n")
         sb.append("whitelist: enabled=${settings.useAppWhitelist} count=${settings.whitelistedApps.size} apps=${settings.whitelistedApps.take(15).joinToString(",")}\n")
-        sb.append("plus_cfg: malwDot=${settings.plusAiMalwDotEnabled}('${settings.plusCustomAiDotEndpoint}') ruBypass=${settings.plusBypassRuApps} tgWs=${settings.plusTgWsEnabled}(run=${TgWsPlusManager.isRunning()} port=${TgWsPlusManager.state.port}) blobs=${settings.plusBlobsEnabled}\n")
+        sb.append("plus_cfg: malwDot=${settings.plusAiMalwDotEnabled}('${settings.plusCustomAiDotEndpoint}') ruBypass=${settings.plusBypassRuApps} tgWs=${settings.plusTgWsEnabled}(run=${TgWsPlusManager.isRunning()} port=${TgWsPlusManager.state.port}) blobs=${settings.plusBlobsEnabled} hostAutolearn=${settings.plusHostAutolearnEnabled}(entries=${PlusBlobAndFlowsealManager.countHostCacheEntries(context)})\n")
         sb.append("tg_cfg: mode=${settings.tgProxyMode} mediaGuard=${settings.tgMediaGuardEnabled} tgSnap='${TelegramStateBus.snapshot().statusText}'\n")
 
         sb.append("\n[SIM_AND_CARRIER]\n")

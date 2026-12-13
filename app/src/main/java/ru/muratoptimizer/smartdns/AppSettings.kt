@@ -109,13 +109,14 @@ data class SettingsSnapshot(
     val plusTgWsCfEnabled: Boolean = true,
     val plusTgWsHttp80: Boolean = true,
     val plusTgWsFakeTlsDomain: String = "",
-    val plusBlobsEnabled: Boolean = false
+    val plusBlobsEnabled: Boolean = false,
+    val plusHostAutolearnEnabled: Boolean = false
 ) {
     fun tgProxyModeEnum(): TelegramProxyMode = TelegramProxyMode.fromCode(tgProxyMode)
 
     fun tunnelFingerprint(): String {
         val wl = if (useAppWhitelist) whitelistedApps.sorted().joinToString(",") else "ALL"
-        return "vless=$vlessEnabled:$vlessBypassRuDirect:$vlessAutoFailover:$vlessOperatorCode|dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer|plus=$plusBypassRuApps:$plusBlobsEnabled"
+        return "vless=$vlessEnabled:$vlessBypassRuDirect:$vlessAutoFailover:$vlessOperatorCode|dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer|plus=$plusBypassRuApps:$plusBlobsEnabled:$plusHostAutolearnEnabled"
     }
 
     fun activeStrategyOrNull(): StrategyCandidate? {
@@ -429,6 +430,7 @@ object AppSettings {
     private const val KEY_PLUS_TG_WS_HTTP80 = "plus_tg_ws_http80_v1"
     private const val KEY_PLUS_TG_WS_FAKETLS = "plus_tg_ws_faketls_v1"
     private const val KEY_PLUS_BLOBS_ENABLED = "plus_blobs_enabled_v1"
+    private const val KEY_PLUS_HOST_AUTOLEARN = "plus_host_autolearn_v1"
 
     val ANDROID_TELEMETRY_DIRECT = listOf(
         "play.googleapis.com",
@@ -678,7 +680,8 @@ object AppSettings {
             plusTgWsCfEnabled = p.getBoolean(KEY_PLUS_TG_WS_CF, true),
             plusTgWsHttp80 = p.getBoolean(KEY_PLUS_TG_WS_HTTP80, true),
             plusTgWsFakeTlsDomain = (p.getString(KEY_PLUS_TG_WS_FAKETLS, "") ?: "").trim(),
-            plusBlobsEnabled = p.getBoolean(KEY_PLUS_BLOBS_ENABLED, false)
+            plusBlobsEnabled = p.getBoolean(KEY_PLUS_BLOBS_ENABLED, false),
+            plusHostAutolearnEnabled = p.getBoolean(KEY_PLUS_HOST_AUTOLEARN, false)
         )
     }
 
@@ -746,6 +749,7 @@ object AppSettings {
             .putBoolean(KEY_PLUS_TG_WS_HTTP80, s.plusTgWsHttp80)
             .putString(KEY_PLUS_TG_WS_FAKETLS, s.plusTgWsFakeTlsDomain.trim())
             .putBoolean(KEY_PLUS_BLOBS_ENABLED, s.plusBlobsEnabled)
+            .putBoolean(KEY_PLUS_HOST_AUTOLEARN, s.plusHostAutolearnEnabled)
             .apply()
         syncSettingsToActiveProfile(context, s)
     }

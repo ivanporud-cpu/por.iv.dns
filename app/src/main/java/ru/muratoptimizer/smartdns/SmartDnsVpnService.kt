@@ -34,6 +34,7 @@ import ru.muratoptimizer.smartdns.vless.MobileOperatorProfile
 import ru.muratoptimizer.smartdns.vless.VlessXrayEngine
 import ru.muratoptimizer.smartdns.vless.WhitelistCidrCache
 import ru.muratoptimizer.smartdns.plus.RuAppBypassCatalog
+import ru.muratoptimizer.smartdns.plus.PlusBlobAndFlowsealManager
 import ru.muratoptimizer.smartdns.plus.TgWsPlusManager
 import java.io.File
 import java.io.FileInputStream
@@ -661,13 +662,17 @@ class SmartDnsVpnService : VpnService() {
         }
 
         val tgIpsetPath = if (activeTgRelayPort > 0) ensureTelegramBypassIpsetFile() else null
+        val hostCachePath = if (cfg.plusHostAutolearnEnabled && !wantVlessXray) {
+            PlusBlobAndFlowsealManager.resolveHostCacheFilePath(this, cfg.activeProfileId, cfg.dpiCommand)
+        } else null
         val argv = DpiCatalog.buildByeDpiArgv(
             command = cfg.dpiCommand,
             host = DpiProtocol.VPN_PROXY_HOST,
             port = DpiProtocol.VPN_PROXY_PORT,
             sni = cfg.dpiSni,
             skipDesyncIpsetPath = tgIpsetPath,
-            context = this
+            context = this,
+            hostCacheFilePath = hostCachePath
         )
         AppSettings.logI("VPN", "Запуск режима [${cfg.activeEngineSummary()}]: proxy=$targetProxyHost:$targetProxyPort (remote=$useRemoteBridge), dnsPort=${DpiProtocol.LOCAL_SMARTDNS_PORT}, tgRelayPort=$activeTgRelayPort")
         AppSettings.logNet(this, "VPN_DPI_DNS_START")

@@ -307,6 +307,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvPlusBlobsSub: TextView
     private lateinit var tvPlusBlobsState: TextView
     private lateinit var btnPlusFlowsealUpdate: TextView
+    private lateinit var rowPlusHostAutolearn: View
+    private lateinit var tvPlusHostAutolearnSub: TextView
+    private lateinit var tvPlusHostAutolearnState: TextView
+    private lateinit var btnPlusApplyMaxStrategy: TextView
+    private lateinit var btnPlusClearHostCache: TextView
     private var plusSubmenuExpanded: Boolean = false
     private var plusFlowsealUpdating: Boolean = false
     private var cachedInstalledRuAppsCount: Int = -1
@@ -1004,6 +1009,11 @@ class MainActivity : AppCompatActivity() {
         tvPlusBlobsSub = findViewById(R.id.tvPlusBlobsSub)
         tvPlusBlobsState = findViewById(R.id.tvPlusBlobsState)
         btnPlusFlowsealUpdate = findViewById(R.id.btnPlusFlowsealUpdate)
+        rowPlusHostAutolearn = findViewById(R.id.rowPlusHostAutolearn)
+        tvPlusHostAutolearnSub = findViewById(R.id.tvPlusHostAutolearnSub)
+        tvPlusHostAutolearnState = findViewById(R.id.tvPlusHostAutolearnState)
+        btnPlusApplyMaxStrategy = findViewById(R.id.btnPlusApplyMaxStrategy)
+        btnPlusClearHostCache = findViewById(R.id.btnPlusClearHostCache)
         rowCustomDomains = findViewById(R.id.rowCustomDomains)
         tvDomainsSummary = findViewById(R.id.tvDomainsSummary)
         rowAutoBoot = findViewById(R.id.rowAutoBoot)
@@ -1064,6 +1074,7 @@ class MainActivity : AppCompatActivity() {
                 rowPlusSubmenuHeader, rowPlusMalwDot, btnPlusCustomDot, btnPlusTestDot,
                 rowPlusRuBypass, btnPlusRuBypassList, rowPlusTgWs, btnPlusTgWsConnect, btnPlusTgWsConfig,
                 rowPlusBlobs, btnPlusFlowsealUpdate,
+                rowPlusHostAutolearn, btnPlusApplyMaxStrategy, btnPlusClearHostCache,
                 btnResetStrategy, rowCustomDomains, rowAutoBoot, rowAutoCloseGui, btnRemoteServersFetch, btnRemoteServersPing, btnRemoteServersImportFile, btnRemoteServerAdd, btnRemoteServerApi, btnRemoteSessionLimit, btnRemoteAutoReconnectSame, rowIpv6Block, rowTgMediaGuard, rowQuickTile, rowUpdates,
                 rowLoggingToggle, btnDownloadJournal, btnDownloadLog
             ))
@@ -1800,7 +1811,7 @@ class MainActivity : AppCompatActivity() {
                     val cnt = withContext(Dispatchers.IO) { PlusBlobAndFlowsealManager.ensureBlobsExtracted(this@MainActivity) }
                     renderDpiScanTab(selectActive = true)
                     renderPlusSubmenu()
-                    Toast.makeText(this@MainActivity, "✓ Блобы .bin активированы ($cnt файлов · +10 стратегий в DPI)", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "✓ Блобы .bin и 24 стратегии ciadpi 17.3-max активированы ($cnt блобов)", Toast.LENGTH_LONG).show()
                 }
             } else {
                 renderDpiScanTab(selectActive = true)
@@ -1809,6 +1820,27 @@ class MainActivity : AppCompatActivity() {
             }
         }
         btnPlusFlowsealUpdate.setOnClickListener { runPlusFlowsealUpdate() }
+        rowPlusHostAutolearn.setOnClickListener {
+            val next = !settings.plusHostAutolearnEnabled
+            updateSettings(settings.copy(plusHostAutolearnEnabled = next), reloadVpn = VpnStateBus.isRunning() && !settings.vlessEnabled)
+            renderPlusSubmenu()
+            Toast.makeText(
+                this,
+                if (next) "✓ Host Autolearn (ciadpi 17.3-max) включён"
+                else "Host Autolearn выключен",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        btnPlusApplyMaxStrategy.setOnClickListener { applyRecommendedCiadpiMaxMode() }
+        btnPlusClearHostCache.setOnClickListener {
+            val removed = PlusBlobAndFlowsealManager.clearHostCache(this)
+            renderPlusSubmenu()
+            Toast.makeText(
+                this,
+                if (removed > 0) "✓ Кэш автообучения очищен ($removed файл.)" else "Кэш автообучения уже пуст",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
 
         btnDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false, triggerBtn = btnDownloadJournal, origLabel = "⬇ Журнал DNS") }
         btnDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDownloadLog, origLabel = "⬇ Полный лог") }
@@ -5713,9 +5745,11 @@ class MainActivity : AppCompatActivity() {
         if (settings.plusBypassRuApps) activeCount++
         if (settings.plusTgWsEnabled || tgState.running) activeCount++
         if (settings.plusBlobsEnabled) activeCount++
+        if (settings.plusHostAutolearnEnabled) activeCount++
 
         val arrow = if (plusSubmenuExpanded) "▴" else "▾"
-        tvPlusSubmenuBadge.text = if (activeCount > 0) "ВКЛ $activeCount/4 $arrow" else "0/4 $arrow"
+        tvPlusSubmenuBadge.text = if (activeCount > 0) "ВКЛ $activeCount/5 $arrow" else "0/5 $arrow"
+        tvPlusSubmenuSub.text = "Ядро ciadpi 17.3-max · DoT malw.link · РФ-банки · TG WS · Блобы · Host Autolearn"
         tvPlusSubmenuBadge.setTextColor(Color.parseColor(if (activeCount > 0) "#34D399" else "#A78BFA"))
         layoutPlusSubmenuBody.visibility = if (plusSubmenuExpanded) View.VISIBLE else View.GONE
 
@@ -5765,9 +5799,43 @@ class MainActivity : AppCompatActivity() {
 
         setToggleLabel(tvPlusBlobsState, settings.plusBlobsEnabled)
         tvPlusBlobsSub.text = if (settings.plusBlobsEnabled) {
-            "Активно: +10 стратегий с .bin-блобами в DPI и пакеты Flowseal (списки не заменяются)"
+            "Активно: +24 стратегии ciadpi 17.3-max с .bin-блобами, --autottl, --tls-pad и Discord UDP в DPI"
         } else {
-            "27 фейковых .bin-блобов (Google, Max, Sferum, QUIC) + списки Flowseal для DPI"
+            "27 фейковых .bin-блобов + 24 стратегии ciadpi 17.3-max + списки Flowseal для DPI"
+        }
+
+        setToggleLabel(tvPlusHostAutolearnState, settings.plusHostAutolearnEnabled)
+        val hcCnt = PlusBlobAndFlowsealManager.countHostCacheEntries(this)
+        tvPlusHostAutolearnSub.text = if (settings.plusHostAutolearnEnabled) {
+            "Активно: --host-cache-file (обучено доменов: $hcCnt · привязано к текущей стратегии)"
+        } else {
+            "Ядро ciadpi 17.3-max · Запоминает рабочую группу по SNI/домену (в кэше: $hcCnt)"
+        }
+    }
+
+    private fun applyRecommendedCiadpiMaxMode() {
+        uiScope.launch {
+            withContext(Dispatchers.IO) {
+                PlusBlobAndFlowsealManager.ensureBlobsExtracted(this@MainActivity)
+            }
+            val cmd = PlusBlobAndFlowsealManager.RECOMMENDED_CIADPI_MAX_STRATEGY
+            updateSettings(
+                settings.copy(
+                    dpiEnabled = true,
+                    dpiCommand = cmd,
+                    plusBlobsEnabled = true,
+                    plusHostAutolearnEnabled = true
+                ),
+                reloadVpn = VpnStateBus.isRunning()
+            )
+            renderSettings()
+            renderDpiScanTab(selectActive = true)
+            renderPlusSubmenu()
+            Toast.makeText(
+                this@MainActivity,
+                "✓ Включён режим ciadpi 17.3-max (YouTube + Discord + .bin-блобы + Host Autolearn)",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 

@@ -44,6 +44,9 @@ jobs:
           if [ ! -f app/src/main/cpp/byedpi/error.h ]; then
             rm -rf app/src/main/cpp/byedpi
             git clone --depth 1 https://github.com/hufrea/byedpi.git app/src/main/cpp/byedpi
+          else
+            echo "[OK] Using embedded ByeDPI C core:"
+            grep -E "CIADPI_VERSION|VERSION" app/src/main/cpp/byedpi/params.h || true
           fi
           NEED_HEV=0
           for abi in armeabi-v7a arm64-v8a x86 x86_64; do
