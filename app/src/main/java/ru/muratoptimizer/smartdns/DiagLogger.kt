@@ -640,7 +640,7 @@ object DiagLogger {
         sb.append("dpi_cmd='${settings.dpiCommand}' sni=${settings.dpiSni} ping=${settings.dpiActivePingMs}ms\n")
         sb.append("whitelist: enabled=${settings.useAppWhitelist} count=${settings.whitelistedApps.size} apps=${settings.whitelistedApps.take(15).joinToString(",")}\n")
         sb.append("plus_cfg: malwDot=${settings.plusAiMalwDotEnabled}('${settings.plusCustomAiDotEndpoint}') ruBypass=${settings.plusBypassRuApps} tgWs=${settings.plusTgWsEnabled}(run=${TgWsPlusManager.isRunning()} port=${TgWsPlusManager.state.port}) blobs=${settings.plusBlobsEnabled}\n")
-        sb.append("tg_cfg: mode=${settings.tgProxyMode} mediaGuard=${settings.tgMediaGuardEnabled} tgSnap='${TelegramStateBus.snapshot.statusText}'\n")
+        sb.append("tg_cfg: mode=${settings.tgProxyMode} mediaGuard=${settings.tgMediaGuardEnabled} tgSnap='${TelegramStateBus.snapshot().statusText}'\n")
 
         sb.append("\n[SIM_AND_CARRIER]\n")
         for (ln in collectSimAndCarrierLines(context)) sb.append("  $ln\n")

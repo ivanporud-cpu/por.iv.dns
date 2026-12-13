@@ -552,7 +552,7 @@ class VlessXrayEngine(
 
     private fun resolveServerHostIpv4(host: String): String {
         val h = host.trim()
-        if (h.matches(Regex("^\d+\.\d+\.\d+\.\d+$")) || h.contains(':')) return ""
+        if (h.matches(Regex("""^\d+\.\d+\.\d+\.\d+$""")) || h.contains(':')) return ""
         return try {
             val net = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
             val addrs = if (net != null) net.getAllByName(h) else java.net.InetAddress.getAllByName(h)
