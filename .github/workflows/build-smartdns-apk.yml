@@ -72,7 +72,7 @@ jobs:
             local abi="$1"
             local zip_name="$2"
             local fallback_zip="$3"
-            local dst_dir="app/src/main/jniLibs/${abi}"
+            local dst_dir="app/src/main/xrayLibs/${abi}"
             mkdir -p "$dst_dir"
             if [ -f "${dst_dir}/libxray.so" ] && [ -s "${dst_dir}/libxray.so" ]; then
               echo "[OK] ${dst_dir}/libxray.so already present"
@@ -91,7 +91,7 @@ jobs:
 
           fetch_xray "arm64-v8a" "Xray-android-arm64-v8a.zip" "Xray-linux-arm64-v8a.zip"
           fetch_xray "x86_64" "Xray-android-amd64.zip" "Xray-linux-64.zip"
-          fetch_xray "armeabi-v7a" "Xray-linux-arm32-v7a.zip" "Xray-linux-arm32-v6.zip"
+          fetch_xray "armeabi-v7a" "Xray-android-arm32-v7a.zip" "Xray-linux-arm32-v7a.zip"
           fetch_xray "x86" "Xray-linux-32.zip" "Xray-linux-32.zip"
 
       - name: Ensure stable signing keystore
@@ -132,9 +132,18 @@ jobs:
             echo "VERSION_CODE=${NEW_CODE}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Prepare named Release APK
+      - name: Verify libxray.so packed inside APK & prepare named Release APK
         run: |
+          set -euo pipefail
           APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          echo "Checking native libs inside $APK_SRC:"
+          unzip -l "$APK_SRC" | grep -E "lib/.+\.so" || true
+          XRAY_CNT=$(unzip -l "$APK_SRC" | grep -c "libxray.so" || true)
+          if [ "$XRAY_CNT" -lt 1 ]; then
+            echo "ERROR: libxray.so missing from $APK_SRC!"
+            exit 1
+          fi
+          echo "[OK] Found $XRAY_CNT libxray.so binaries inside APK"
           mkdir -p release_out
           cp "$APK_SRC" "release_out/SmartDNS_Bypass_v${{ steps.ver.outputs.VERSION_NAME }}.apk"
 
