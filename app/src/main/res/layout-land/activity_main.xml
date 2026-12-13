@@ -328,35 +328,49 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:orientation="vertical">
-            <!-- Главная кнопка включения PorivNet -->
-            <LinearLayout
+            <!-- Главная кнопка включения PorivNet (высота увеличена на 1/3: 91dp + переливание) -->
+            <FrameLayout
                 android:id="@+id/btnPower"
                 android:layout_width="match_parent"
-                android:layout_height="68dp"
+                android:layout_height="91dp"
                 android:background="@drawable/bg_power_off"
                 android:clickable="true"
-                android:focusable="true"
-                android:gravity="center"
-                android:orientation="horizontal"
-                android:paddingHorizontal="18dp">
-                <ImageView
-                    android:id="@+id/ivPowerGlyph"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
-                    android:contentDescription="PorivNet"
-                    android:padding="2dp"
-                    android:src="@drawable/ic_power" />
-                <TextView
-                    android:id="@+id/tvPowerTitle"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="12dp"
-                    android:letterSpacing="0.06"
-                    android:text="PORIVNET"
-                    android:textColor="@color/text_primary"
-                    android:textSize="20sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
+                android:clipToOutline="true"
+                android:focusable="true">
+                <View
+                    android:id="@+id/viewPowerShimmer"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/bg_power_shimmer_red"
+                    android:clickable="false"
+                    android:focusable="false" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:clickable="false"
+                    android:focusable="false"
+                    android:gravity="center"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="18dp">
+                    <ImageView
+                        android:id="@+id/ivPowerGlyph"
+                        android:layout_width="40dp"
+                        android:layout_height="40dp"
+                        android:contentDescription="PorivNet"
+                        android:padding="2dp"
+                        android:src="@drawable/ic_power" />
+                    <TextView
+                        android:id="@+id/tvPowerTitle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="12dp"
+                        android:letterSpacing="0.06"
+                        android:text="PORIVNET"
+                        android:textColor="@color/text_primary"
+                        android:textSize="22sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </FrameLayout>
             <!-- Быстрое управление БС/VLESS и индикатор активного узла на Главной -->
             <LinearLayout
                 android:id="@+id/cardHomeVlessQuick"
@@ -621,6 +635,14 @@
                     android:orientation="vertical"
                     android:paddingHorizontal="10dp"
                     android:paddingVertical="7dp">
+                    <View
+                        android:id="@+id/viewShimmerYoutube"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:visibility="gone" />
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -669,6 +691,14 @@
                     android:orientation="vertical"
                     android:paddingHorizontal="10dp"
                     android:paddingVertical="7dp">
+                    <View
+                        android:id="@+id/viewShimmerTelegram"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:visibility="gone" />
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -722,6 +752,14 @@
                     android:orientation="vertical"
                     android:paddingHorizontal="10dp"
                     android:paddingVertical="7dp">
+                    <View
+                        android:id="@+id/viewShimmerGemini"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:visibility="gone" />
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -770,6 +808,14 @@
                     android:orientation="vertical"
                     android:paddingHorizontal="10dp"
                     android:paddingVertical="7dp">
+                    <View
+                        android:id="@+id/viewShimmerChatgpt"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:visibility="gone" />
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -823,6 +869,14 @@
                     android:orientation="vertical"
                     android:paddingHorizontal="10dp"
                     android:paddingVertical="7dp">
+                    <View
+                        android:id="@+id/viewShimmerClaude"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:visibility="gone" />
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -871,6 +925,14 @@
                     android:orientation="vertical"
                     android:paddingHorizontal="10dp"
                     android:paddingVertical="7dp">
+                    <View
+                        android:id="@+id/viewShimmerGrok"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:visibility="gone" />
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -924,6 +986,14 @@
                     android:orientation="vertical"
                     android:paddingHorizontal="10dp"
                     android:paddingVertical="7dp">
+                    <View
+                        android:id="@+id/viewShimmerCursor"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:visibility="gone" />
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -972,6 +1042,14 @@
                     android:orientation="vertical"
                     android:paddingHorizontal="10dp"
                     android:paddingVertical="7dp">
+                    <View
+                        android:id="@+id/viewShimmerCopilot"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:visibility="gone" />
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -1025,6 +1103,14 @@
                     android:orientation="vertical"
                     android:paddingHorizontal="10dp"
                     android:paddingVertical="7dp">
+                    <View
+                        android:id="@+id/viewShimmerElevenlabs"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:visibility="gone" />
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -1073,6 +1159,14 @@
                     android:orientation="vertical"
                     android:paddingHorizontal="10dp"
                     android:paddingVertical="7dp">
+                    <View
+                        android:id="@+id/viewShimmerPerplexity"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/bg_tile_shimmer_red"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:visibility="gone" />
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"

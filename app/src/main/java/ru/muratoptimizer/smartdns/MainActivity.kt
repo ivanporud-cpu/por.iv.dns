@@ -90,7 +90,8 @@ class MainActivity : AppCompatActivity() {
         val box: LinearLayout,
         val mark: TextView,
         val sub: TextView,
-        val targetTab: Int
+        val targetTab: Int,
+        val redShimmer: View? = null
     )
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -129,7 +130,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var panelSettings: LinearLayout
 
     // --- Tab 1: Home ---
-    private lateinit var btnPower: LinearLayout
+    private lateinit var btnPower: FrameLayout
+    private lateinit var viewPowerShimmer: View
     private lateinit var tvPowerTitle: TextView
     private lateinit var btnHomeVlessToggle: TextView
     private lateinit var btnHomeVlessNext: TextView
@@ -700,6 +702,10 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
         isActivityVisible = false
         stopTileCarousel()
+        if (::viewPowerShimmer.isInitialized) viewPowerShimmer.clearAnimation()
+        if (::serviceTiles.isInitialized) {
+            for (tv in serviceTiles.values) tv.redShimmer?.clearAnimation()
+        }
         speedHandler.removeCallbacks(speedTickRunnable)
         wifiMonitor?.stop()
         VpnStateBus.removeListener(stateListener)
@@ -839,6 +845,7 @@ class MainActivity : AppCompatActivity() {
 
         // Home
         btnPower = findViewById(R.id.btnPower)
+        viewPowerShimmer = findViewById(R.id.viewPowerShimmer)
         tvPowerTitle = findViewById(R.id.tvPowerTitle)
         btnHomeVlessToggle = findViewById(R.id.btnHomeVlessToggle)
         btnHomeVlessNext = findViewById(R.id.btnHomeVlessNext)
@@ -861,16 +868,16 @@ class MainActivity : AppCompatActivity() {
         tvWhitelistBadge = findViewById(R.id.tvWhitelistBadge)
         btnRefreshAllTiles = findViewById(R.id.btnRefreshAllTiles)
         serviceTiles = linkedMapOf(
-            "youtube" to ServiceTileViews(findViewById(R.id.tileYoutube), findViewById(R.id.tvTileYoutubeMark), findViewById(R.id.tvTileYoutubeSub), 3),
-            "telegram" to ServiceTileViews(findViewById(R.id.tileTelegram), findViewById(R.id.tvTileTelegramMark), findViewById(R.id.tvTileTelegramSub), 4),
-            "gemini" to ServiceTileViews(findViewById(R.id.tileGemini), findViewById(R.id.tvTileGeminiMark), findViewById(R.id.tvTileGeminiSub), 1),
-            "chatgpt" to ServiceTileViews(findViewById(R.id.tileChatgpt), findViewById(R.id.tvTileChatgptMark), findViewById(R.id.tvTileChatgptSub), 1),
-            "claude" to ServiceTileViews(findViewById(R.id.tileClaude), findViewById(R.id.tvTileClaudeMark), findViewById(R.id.tvTileClaudeSub), 1),
-            "grok" to ServiceTileViews(findViewById(R.id.tileGrok), findViewById(R.id.tvTileGrokMark), findViewById(R.id.tvTileGrokSub), 1),
-            "cursor" to ServiceTileViews(findViewById(R.id.tileCursor), findViewById(R.id.tvTileCursorMark), findViewById(R.id.tvTileCursorSub), 1),
-            "copilot" to ServiceTileViews(findViewById(R.id.tileCopilot), findViewById(R.id.tvTileCopilotMark), findViewById(R.id.tvTileCopilotSub), 1),
-            "elevenlabs" to ServiceTileViews(findViewById(R.id.tileElevenlabs), findViewById(R.id.tvTileElevenlabsMark), findViewById(R.id.tvTileElevenlabsSub), 1),
-            "perplexity" to ServiceTileViews(findViewById(R.id.tilePerplexity), findViewById(R.id.tvTilePerplexityMark), findViewById(R.id.tvTilePerplexitySub), 3)
+            "youtube" to ServiceTileViews(findViewById(R.id.tileYoutube), findViewById(R.id.tvTileYoutubeMark), findViewById(R.id.tvTileYoutubeSub), 3, findViewById(R.id.viewShimmerYoutube)),
+            "telegram" to ServiceTileViews(findViewById(R.id.tileTelegram), findViewById(R.id.tvTileTelegramMark), findViewById(R.id.tvTileTelegramSub), 4, findViewById(R.id.viewShimmerTelegram)),
+            "gemini" to ServiceTileViews(findViewById(R.id.tileGemini), findViewById(R.id.tvTileGeminiMark), findViewById(R.id.tvTileGeminiSub), 1, findViewById(R.id.viewShimmerGemini)),
+            "chatgpt" to ServiceTileViews(findViewById(R.id.tileChatgpt), findViewById(R.id.tvTileChatgptMark), findViewById(R.id.tvTileChatgptSub), 1, findViewById(R.id.viewShimmerChatgpt)),
+            "claude" to ServiceTileViews(findViewById(R.id.tileClaude), findViewById(R.id.tvTileClaudeMark), findViewById(R.id.tvTileClaudeSub), 1, findViewById(R.id.viewShimmerClaude)),
+            "grok" to ServiceTileViews(findViewById(R.id.tileGrok), findViewById(R.id.tvTileGrokMark), findViewById(R.id.tvTileGrokSub), 1, findViewById(R.id.viewShimmerGrok)),
+            "cursor" to ServiceTileViews(findViewById(R.id.tileCursor), findViewById(R.id.tvTileCursorMark), findViewById(R.id.tvTileCursorSub), 1, findViewById(R.id.viewShimmerCursor)),
+            "copilot" to ServiceTileViews(findViewById(R.id.tileCopilot), findViewById(R.id.tvTileCopilotMark), findViewById(R.id.tvTileCopilotSub), 1, findViewById(R.id.viewShimmerCopilot)),
+            "elevenlabs" to ServiceTileViews(findViewById(R.id.tileElevenlabs), findViewById(R.id.tvTileElevenlabsMark), findViewById(R.id.tvTileElevenlabsSub), 1, findViewById(R.id.viewShimmerElevenlabs)),
+            "perplexity" to ServiceTileViews(findViewById(R.id.tilePerplexity), findViewById(R.id.tvTilePerplexityMark), findViewById(R.id.tvTilePerplexitySub), 3, findViewById(R.id.viewShimmerPerplexity))
         )
         btnModeAll = findViewById(R.id.btnModeAll)
         btnModeList = findViewById(R.id.btnModeList)
@@ -2379,6 +2386,17 @@ class MainActivity : AppCompatActivity() {
         tile.mark.text = mark
         tile.mark.setTextColor(Color.parseColor(markColor))
         tile.sub.text = sub
+        tile.redShimmer?.let { sh ->
+            if (state == -1) {
+                if (sh.visibility != View.VISIBLE || sh.animation == null) {
+                    sh.visibility = View.VISIBLE
+                    sh.startAnimation(android.view.animation.AnimationUtils.loadAnimation(this, R.anim.tile_red_shimmer_sweep))
+                }
+            } else {
+                sh.clearAnimation()
+                sh.visibility = View.GONE
+            }
+        }
     }
 
     private fun startTileCarousel() {
@@ -3113,6 +3131,18 @@ class MainActivity : AppCompatActivity() {
         tv.setTextColor(Color.parseColor(if (enabled) "#34D399" else "#667B9C"))
     }
 
+    private fun applyPowerShimmer(isRunning: Boolean) {
+        if (!::viewPowerShimmer.isInitialized) return
+        viewPowerShimmer.setBackgroundResource(
+            if (isRunning) R.drawable.bg_power_shimmer_green else R.drawable.bg_power_shimmer_red
+        )
+        viewPowerShimmer.visibility = View.VISIBLE
+        viewPowerShimmer.clearAnimation()
+        viewPowerShimmer.startAnimation(
+            android.view.animation.AnimationUtils.loadAnimation(this, R.anim.power_shimmer_sweep)
+        )
+    }
+
     private fun renderRuntime(snap: VpnRuntimeSnapshot) {
         val engines = settings.activeEngineSummary()
         val wlShort = if (settings.useAppWhitelist) " · Белый список (${settings.whitelistedApps.size})" else ""
@@ -3137,6 +3167,7 @@ class MainActivity : AppCompatActivity() {
                 }, 600L)
             }
             btnPower.setBackgroundResource(R.drawable.bg_power_on)
+            applyPowerShimmer(isRunning = true)
             tvPowerTitle.text = if (settings.vlessEnabled) "PORIVNET · БС" else "PORIVNET"
             tvHeaderStatus.text = "● Активен · ${snap.activeModeBanner}$wlShort"
             tvHeaderStatus.setTextColor(Color.parseColor("#34D399"))
@@ -3144,6 +3175,7 @@ class MainActivity : AppCompatActivity() {
             wasVpnRunningForTraffic = false
             wasVpnRunningForUpdate = false
             btnPower.setBackgroundResource(R.drawable.bg_power_off)
+            applyPowerShimmer(isRunning = false)
             tvPowerTitle.text = if (settings.vlessEnabled) "PORIVNET · БС" else "PORIVNET"
             tvHeaderStatus.text = "Выключен · $engines"
             tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
