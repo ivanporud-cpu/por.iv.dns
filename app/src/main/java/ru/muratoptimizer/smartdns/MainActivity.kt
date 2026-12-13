@@ -478,7 +478,7 @@ class MainActivity : AppCompatActivity() {
         override fun run() {
             if (!tileCarouselRunning) return
             val screenOn = try {
-                val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                val pm = getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
                 pm?.isInteractive ?: true
             } catch (_: Exception) { true }
             if (screenOn && activeTabIndex == 0 && !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning) {

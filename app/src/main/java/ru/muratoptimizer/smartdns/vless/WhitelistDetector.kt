@@ -63,8 +63,9 @@ object WhitelistDetector {
         var sock: Socket? = null
         return try {
             val addr = if (net != null) net.getByName(host) else java.net.InetAddress.getByName(host)
-            sock = if (net != null) net.socketFactory.createSocket() else Socket()
-            sock.connect(InetSocketAddress(addr, port), timeoutMs)
+            val s = if (net != null) net.socketFactory.createSocket() else Socket()
+            sock = s
+            s.connect(InetSocketAddress(addr, port), timeoutMs)
             true
         } catch (_: Exception) {
             false

@@ -42,7 +42,7 @@ class PorivNetBsTileService : TileService() {
             ActiveNetKind.NONE -> ""
         }
         if (tKey.isNotEmpty()) {
-            AppSettings.setVlessManualOverrideTransport(this, tKey)
+            AppSettings.setVlessManualOverrideForTransport(this, tKey)
         }
         AppSettings.save(this, cur.copy(vlessEnabled = nextVless))
         DiagLogger.i("TILE_BS", "Переключение БС/VLESS из шторки -> ${if (nextVless) "ВКЛ" else "ВЫКЛ"}")
