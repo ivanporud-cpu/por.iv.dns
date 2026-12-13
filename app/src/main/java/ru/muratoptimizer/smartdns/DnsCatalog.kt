@@ -215,9 +215,8 @@ object DnsCatalog {
             category = "SmartDNS-AI",
             dohUrl = "https://dns.malw.link/dns-query",
             dohHost = "dns.malw.link",
-            udpIps = listOf("179.254.166.171", "164.5.224.81",
-            bootstrapIps = listOf("164.5.224.81", "179.254.166.171", "172.64.33.141")),
-            bootstrapIps = listOf("179.254.166.171", "164.5.224.81"),
+            udpIps = listOf("179.254.166.171", "164.5.224.81"),
+            bootstrapIps = listOf("164.5.224.81", "179.254.166.171", "172.64.33.141"),
             note = "SmartDNS + SNI Proxy"
         ),
         ProviderSeed(
@@ -226,9 +225,8 @@ object DnsCatalog {
             category = "SmartDNS-AI",
             dohUrl = "https://dns.comss.one/dns-query",
             dohHost = "dns.comss.one",
-            udpIps = listOf("109.73.193.146", "212.109.195.93", "212.109.221.20", "83.220.169.155",
-            bootstrapIps = listOf("212.109.221.20", "45.8.146.110", "91.107.124.176")),
-            bootstrapIps = listOf("109.73.193.146", "212.109.195.93"),
+            udpIps = listOf("109.73.193.146", "212.109.195.93", "212.109.221.20", "83.220.169.155"),
+            bootstrapIps = listOf("212.109.221.20", "45.8.146.110", "91.107.124.176", "109.73.193.146", "212.109.195.93"),
             note = "Comss.one SmartDNS"
         ),
         ProviderSeed(
