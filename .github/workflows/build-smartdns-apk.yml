@@ -144,6 +144,8 @@ jobs:
             exit 1
           fi
           echo "[OK] Found $XRAY_CNT libxray.so binaries inside APK"
+          TGWS_CNT=$(unzip -l "$APK_SRC" | grep -c "libtgwsproxy.so" || true)
+          echo "[INFO] Found $TGWS_CNT libtgwsproxy.so binaries inside APK"
           mkdir -p release_out
           cp "$APK_SRC" "release_out/SmartDNS_Bypass_v${{ steps.ver.outputs.VERSION_NAME }}.apk"
 

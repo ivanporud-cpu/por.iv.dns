@@ -117,43 +117,60 @@ class VlessXrayEngine(
         var launched = false
         var lastErr = "Не удалось запустить Xray"
 
-        // Сначала проверяем предпочтительный узел быстрым TCP-пингом (1.2с):
-        // если он доступен на текущем операторе — стартуем мгновенно!
+        // 1. Сначала пробуем предпочтительный узел и ОБЯЗАТЕЛЬНО проверяем реальный HTTPS-туннель
+        //    (на мобильных БС TCP SYN-ACK часто проходит, а TLS режется оператором!).
         val prefNode = reservePool[startIdx]
-        val initialIndices: List<Int> = if (quickTcpCheck(prefNode.host, prefNode.port, 1200) > 0) {
-            listOf(startIdx)
-        } else {
-            publishState("⚡ Ищу доступные на этом операторе узлы (из ${reservePool.size})…")
-            val allOrdered = buildList {
-                for (off in 0 until reservePool.size) add((startIdx + off) % reservePool.size)
-            }
-            val tcpLive = findTcpReachableIndices(allOrdered, maxToReturn = 12, chunkSize = 60)
-            if (tcpLive.isNotEmpty()) tcpLive else listOf(startIdx)
-        }
-
-        for (idx in initialIndices) {
-            if (!running.get()) return false to "Остановлено пользователем"
-            val cand = reservePool[idx]
-            val (ok, err) = launchXrayForNode(bin, cand, idx)
+        if (quickTcpCheck(prefNode.host, prefNode.port, 1200) > 0) {
+            val (ok, err) = launchXrayForNode(bin, prefNode, startIdx)
             if (ok) {
-                // Если мы выбирали из резерва (не со старта на проверенном), сразу проверим сквозной HTTPS!
-                if (initialIndices.size == 1 || probeLocalXrayTunnel(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, 3200) > 0) {
+                val realMs = probeLocalXrayTunnel(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, 3200)
+                if (realMs > 0) {
+                    lastLivePingMs = realMs
                     launched = true
-                    break
+                    publishState("✓ Активен #${startIdx + 1}/${reservePool.size} · ${realMs} мс · ${prefNode.tier.badge}")
                 } else {
-                    failedCooldownUntil[cand.id] = System.currentTimeMillis() + 90_000L
+                    failedCooldownUntil[prefNode.id] = System.currentTimeMillis() + 90_000L
                 }
             } else {
                 lastErr = err
-                failedCooldownUntil[cand.id] = System.currentTimeMillis() + 60_000L
             }
         }
-        // Даже если сквозной тест на первом проходе не успел — оставляем запущенным первый TCP-живой,
-        // чтобы .ru/белые списки работали напрямую через DNS оператора, а Watchdog продолжил перебор!
-        if (!launched && running.get() && initialIndices.isNotEmpty()) {
-            val fallbackIdx = initialIndices.first()
-            val (ok, err) = launchXrayForNode(bin, reservePool[fallbackIdx], fallbackIdx)
-            if (ok) launched = true else lastErr = err
+
+        // 2. Если предпочтительный узел не прошёл реальный HTTPS на этом операторе —
+        //    быстрый параллельный отбор живого узла (TCP 24 потока + пакетный Xray-тест по 16 узлов!)
+        if (!launched && running.get()) {
+            publishState("⚡ Ищу рабочий узел для этого оператора (из ${reservePool.size})…")
+            val allOrdered = buildList {
+                for (off in 0 until reservePool.size) {
+                    val idx = (startIdx + off) % reservePool.size
+                    if (idx != startIdx || reservePool.size == 1) add(idx)
+                }
+            }
+            val tcpLive = findTcpReachableIndices(allOrdered, maxToReturn = 32, chunkSize = 80)
+            val batchWinner = if (tcpLive.isNotEmpty()) findFirstRealWorkingByBatch(bin, tcpLive) else null
+            if (batchWinner != null && running.get()) {
+                val (winIdx, winPing) = batchWinner
+                val (ok, err) = launchXrayForNode(bin, reservePool[winIdx], winIdx)
+                if (ok) {
+                    lastLivePingMs = winPing
+                    launched = true
+                    publishState("✓ Активен #${winIdx + 1}/${reservePool.size} · ${winPing} мс · ${reservePool[winIdx].tier.badge}")
+                } else {
+                    lastErr = err
+                }
+            }
+            // Если реальный HTTPS не найден сразу — всё равно запускаем первый TCP-живой,
+            // чтобы .ru/белые списки работали напрямую через 127.0.0.1:1053 (DNS оператора), пока Watchdog ищет!
+            if (!launched && running.get()) {
+                val fallbackIdx = tcpLive.firstOrNull() ?: startIdx
+                val (ok, err) = launchXrayForNode(bin, reservePool[fallbackIdx], fallbackIdx)
+                if (ok) {
+                    launched = true
+                    publishState("⚠ Запущен #${fallbackIdx + 1} (.ru работают напрямую, ищу живой зарубеж…)")
+                } else {
+                    lastErr = err
+                }
+            }
         }
 
         if (!launched) {
@@ -395,30 +412,22 @@ class VlessXrayEngine(
             val nonCool = orderedIndices.filter { (failedCooldownUntil[reservePool[it].id] ?: 0L) <= now }
             val candidates = if (nonCool.isNotEmpty()) nonCool else orderedIndices
 
-            publishState("⟳ $reason — быстрый TCP-отбор живых из ${candidates.size} резервов…")
-            val tcpReachable = findTcpReachableIndices(candidates, maxToReturn = 24, chunkSize = 60)
-            val toTry = if (tcpReachable.isNotEmpty()) tcpReachable else candidates.take(10)
+            publishState("⟳ $reason — ищу живой резерв из ${candidates.size}…")
+            val tcpReachable = findTcpReachableIndices(candidates, maxToReturn = 32, chunkSize = 80)
+            val toTry = if (tcpReachable.isNotEmpty()) tcpReachable else candidates.take(16)
 
             var switched = false
-            for (idx in toTry) {
-                if (!running.get()) return
-                val cand = reservePool[idx]
-                publishState("⟳ Тест резерва #${idx + 1}/$total: ${cand.name.take(20)}…")
-                val (ok, _) = launchXrayForNode(bin, cand, idx)
-                if (!ok) {
-                    failedCooldownUntil[cand.id] = System.currentTimeMillis() + 90_000L
-                    continue
-                }
-                val livePing = probeLocalXrayTunnel(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, timeoutMs = 3500)
-                if (livePing > 0) {
+            val batchWinner = findFirstRealWorkingByBatch(bin, toTry)
+            if (batchWinner != null && running.get()) {
+                val (winIdx, livePing) = batchWinner
+                val cand = reservePool[winIdx]
+                val (ok, _) = launchXrayForNode(bin, cand, winIdx)
+                if (ok) {
                     lastLivePingMs = livePing
                     val cnt = failoversCount.incrementAndGet()
-                    AppSettings.logI("VLESS_WD", "✓ Автопереключение #$cnt -> #${idx + 1} ${cand.name} (${livePing}мс)")
-                    publishState("✓ Резерв #${idx + 1}/$total · ${livePing} мс · перекл.: $cnt")
+                    AppSettings.logI("VLESS_WD", "✓ Автопереключение #$cnt -> #${winIdx + 1} ${cand.name} (${livePing}мс)")
+                    publishState("✓ Резерв #${winIdx + 1}/$total · ${livePing} мс · перекл.: $cnt")
                     switched = true
-                    break
-                } else {
-                    failedCooldownUntil[cand.id] = System.currentTimeMillis() + 90_000L
                 }
             }
             if (!switched && running.get()) {
@@ -427,6 +436,76 @@ class VlessXrayEngine(
         } finally {
             switching.set(false)
         }
+    }
+
+    /**
+     * Запускает временный пакетный Xray на портах 11250..11265 и параллельно за ~3.5 сек проверяет
+     * реальный HTTPS-выход сразу у 16 кандидатов. Возвращает (poolIndex, pingMs) самого быстрого живого узла!
+     */
+    private fun findFirstRealWorkingByBatch(bin: File, indices: List<Int>): Pair<Int, Int>? {
+        val basePort = 11250
+        val batchSize = 16
+        var offset = 0
+        while (offset < indices.size && running.get()) {
+            val end = minOf(offset + batchSize, indices.size)
+            val chunkIdx = indices.subList(offset, end)
+            val chunkNodes = chunkIdx.mapNotNull { reservePool.getOrNull(it) }
+            if (chunkNodes.isEmpty()) break
+
+            val cfgFile = File(context.cacheDir, "xray_quick_pick.json")
+            var proc: Process? = null
+            try {
+                val sysDns = WifiProfileMonitor.getUnderlyingIpv4DnsServers(context)
+                cfgFile.writeText(VlessCatalog.buildBatchTestConfigJson(chunkNodes, basePort, sysDns))
+                val pb = ProcessBuilder(bin.absolutePath, "run", "-c", cfgFile.absolutePath)
+                pb.directory(context.cacheDir)
+                pb.redirectErrorStream(true)
+                pb.environment()["XRAY_LOCATION_ASSET"] = context.cacheDir.absolutePath
+                proc = pb.start()
+
+                val pRef = proc
+                thread(name = "XrayQuickDrain", isDaemon = true) {
+                    try { pRef.inputStream.bufferedReader().use { r -> while (r.readLine() != null) {} } } catch (_: Exception) {}
+                }
+
+                if (awaitSocksPortOpen(basePort, proc, 2500L)) {
+                    val hits = Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
+                    val ex = Executors.newFixedThreadPool(minOf(16, chunkNodes.size))
+                    try {
+                        val tasks = chunkIdx.mapIndexed { pos, poolIdx ->
+                            Callable {
+                                if (!running.get()) return@Callable
+                                val ms = probeLocalXrayTunnel(basePort + pos, 3200)
+                                if (ms > 0) {
+                                    hits.add(poolIdx to ms)
+                                } else {
+                                    reservePool.getOrNull(poolIdx)?.let { n ->
+                                        failedCooldownUntil[n.id] = System.currentTimeMillis() + 90_000L
+                                    }
+                                }
+                            }
+                        }
+                        ex.invokeAll(tasks, 5, TimeUnit.SECONDS)
+                    } finally {
+                        ex.shutdownNow()
+                    }
+                    val best = hits.minByOrNull { it.second }
+                    if (best != null) return best
+                }
+            } catch (_: Exception) {
+            } finally {
+                if (proc != null) {
+                    try { proc.destroy() } catch (_: Exception) {}
+                    try {
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O && proc.isAlive) {
+                            proc.destroyForcibly()
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+            offset = end
+        }
+        return null
     }
 
     private fun quickTcpCheck(host: String, port: Int, timeoutMs: Int): Int {

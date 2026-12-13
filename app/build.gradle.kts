@@ -15,10 +15,10 @@ val signingKeyAlias = System.getenv("SIGNING_KEY_ALIAS").takeIf { !it.isNullOrBl
 val signingKeyPass = System.getenv("SIGNING_KEY_PASSWORD").takeIf { !it.isNullOrBlank() } ?: "smartdns2026"
 
 // --- Автоматический инкремент версии при каждой автосборке (CI и локально) ---
-val baseCode = 229
+val baseCode = 235
 val baseMajor = 2
-val baseMinor = 5
-val basePatch = 4
+val baseMinor = 6
+val basePatch = 0
 
 val isCiBuild = (System.getenv("CI") ?: "").equals("true", ignoreCase = true) ||
     !System.getenv("GITHUB_RUN_NUMBER").isNullOrBlank()
@@ -76,7 +76,7 @@ android {
 
     sourceSets {
         getByName("main") {
-            jniLibs.srcDirs("src/main/jniLibs", "src/main/xrayLibs")
+            jniLibs.srcDirs("src/main/jniLibs", "src/main/xrayLibs", "src/main/tglibs")
         }
     }
 
@@ -84,6 +84,7 @@ android {
         jniLibs {
             useLegacyPackaging = true
             keepDebugSymbols += "**/libxray.so"
+            keepDebugSymbols += "**/libtgwsproxy.so"
         }
     }
 
@@ -144,6 +145,7 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("net.java.dev.jna:jna:5.14.0@aar")
 }
 
 tasks.register("exportVersionInfo") {

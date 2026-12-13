@@ -5,7 +5,10 @@ import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import android.net.Network
 import okhttp3.RequestBody.Companion.toRequestBody
+import ru.muratoptimizer.smartdns.plus.PlusDotResolver
+import java.net.Inet4Address
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -52,8 +55,42 @@ class SmartDnsResolver(
     @Volatile
     private var systemDirectDnsIps: List<String> = emptyList()
 
+    @Volatile
+    private var underlyingNetworkProvider: (() -> Network?)? = null
+
+    fun setUnderlyingNetworkProvider(provider: (() -> Network?)?) {
+        underlyingNetworkProvider = provider
+    }
+
     fun updateSystemDirectDns(ips: List<String>) {
         systemDirectDnsIps = ips.filter { it.isNotBlank() && !it.startsWith("127.") && it != "10.215.0.2" && it != "10.215.0.3" }.distinct()
+    }
+
+    /**
+     * Нативный резолв через физическую сеть Android (Network.getAllByName -> netd оператора).
+     * Работает на 100% мобильных сетей РФ, включая IPv6-only + 464XLAT и жёсткие белые списки,
+     * когда UDP-запросы к 77.88.8.8 / 1.1.1.1 / 8.8.8.8 заблокированы оператором!
+     */
+    private fun resolveViaUnderlyingAndroidNetwork(queryWire: ByteArray, host: String, qType: Int): ByteArray? {
+        if (qType == DnsCodec.TYPE_AAAA || qType == DnsCodec.TYPE_HTTPS || qType == DnsCodec.TYPE_SVCB) {
+            return DnsCodec.buildEmptyNoErrorResponse(queryWire)
+        }
+        if (qType != DnsCodec.TYPE_A) return null
+        return try {
+            val net = underlyingNetworkProvider?.invoke()
+            val addrs = if (net != null) net.getAllByName(host) else InetAddress.getAllByName(host)
+            val v4 = addrs.filterIsInstance<Inet4Address>()
+                .mapNotNull { it.hostAddress }
+                .filter { !isBogusSinkholeIp(it) }
+                .distinct()
+            if (v4.isNotEmpty()) {
+                DnsCodec.buildSyntheticAResponse(queryWire, v4, ttlSec = 60)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private val dohSemaphore = Semaphore(6, true)
@@ -258,6 +295,31 @@ class SmartDnsResolver(
         val q = DnsCodec.parseQuestion(queryWire) ?: return DnsCodec.buildServFailResponse(queryWire)
         val host = q.qName
         val t0 = System.nanoTime()
+
+        // В режиме БС/VLESS локальный 127.0.0.1:1053 обслуживает прямые запросы Xray (хост VLESS + .ru/БС домены)
+        // через нативный резолвер физического оператора (Network.getAllByName -> netd) + запасной UDP.
+        if (settings.vlessEnabled) {
+            if (q.qType == DnsCodec.TYPE_AAAA || q.qType == DnsCodec.TYPE_HTTPS || q.qType == DnsCodec.TYPE_SVCB) {
+                return DnsCodec.buildEmptyNoErrorResponse(queryWire)
+            }
+            val vCacheKey = "vless_dir:$host:${q.qType}"
+            val vCached = getFreshCache(vCacheKey)
+            if (vCached != null) {
+                return DnsCodec.rewriteTxId(vCached.responseWire, queryWire)
+            }
+            val nativeResp = resolveViaUnderlyingAndroidNetwork(queryWire, host, q.qType)
+                ?: forwardDirectUdp(queryWire, settings.directUpstreamDns)
+            val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt()
+            if (nativeResp != null) {
+                val ip = DnsCodec.parseAnswerIpv4s(nativeResp).firstOrNull() ?: "ok"
+                dnsCache[vCacheKey] = CacheEntry(System.currentTimeMillis(), nativeResp, "CARRIER-DNS", ip)
+                recordDnsJournal(host, q.qType, "CARRIER-DNS", ip, ms, true)
+                return DnsCodec.rewriteTxId(nativeResp, queryWire)
+            }
+            recordDnsJournal(host, q.qType, "CARRIER-ERR", "no answer", ms, false)
+            return DnsCodec.buildServFailResponse(queryWire)
+        }
+
         val useSmart = settings.shouldRouteViaSmartDns(host)
 
         if (!useSmart) {
@@ -275,6 +337,7 @@ class SmartDnsResolver(
                 return DnsCodec.rewriteTxId(cached.responseWire, queryWire)
             }
             val directResp = forwardDirectUdp(queryWire, settings.directUpstreamDns)
+                ?: resolveViaUnderlyingAndroidNetwork(queryWire, host, q.qType)
             val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt()
             if (directResp != null) {
                 val ip = DnsCodec.parseAnswerIpv4s(directResp).firstOrNull() ?: "ok"
@@ -315,7 +378,26 @@ class SmartDnsResolver(
                 var finalProv = ""
                 var finalIp = ""
 
-                val activeStrat = settings.activeStrategyOrNull()
+                // Доп. функция Plus: DoT dns.malw.link:853 (или свой DoT) для AI-доменов (только если включено в Настройки -> Plus)
+                if (settings.plusAiMalwDotEnabled && isAiPlusDotHost(host)) {
+                    val dotRes = PlusDotResolver.resolveAiOverDot(
+                        queryWire = queryWire,
+                        customEndpoint = settings.plusCustomAiDotEndpoint,
+                        protectSocket = protectSocket
+                    )
+                    if (dotRes != null && hasValidAAnswer(dotRes.first, q.qType)) {
+                        val firstDotIp = DnsCodec.parseAnswerIpv4s(dotRes.first).firstOrNull().orEmpty()
+                        val isGeoDirect = q.qType == DnsCodec.TYPE_A && firstDotIp.isNotEmpty() &&
+                            isKnownDirectGeoBlockedIp(host, firstDotIp)
+                        if (!isGeoDirect) {
+                            finalResp = dotRes.first
+                            finalProv = dotRes.second
+                            finalIp = firstDotIp.ifEmpty { "ok" }
+                        }
+                    }
+                }
+
+                val activeStrat = if (finalResp == null) settings.activeStrategyOrNull() else null
                 if (activeStrat != null) {
                     val outcome = resolveViaActiveStrategy(activeStrat, q.qType, queryWire)
                     if (hasValidAAnswer(outcome.resp, q.qType)) {
@@ -685,6 +767,15 @@ class SmartDnsResolver(
             val ips = DnsCodec.parseAnswerIpv4s(packet)
             if (ips.isEmpty()) return true
             return ips.any { !isBogusSinkholeIp(it) }
+        }
+
+        fun isAiPlusDotHost(host: String): Boolean {
+            val h = host.lowercase().trimEnd('.')
+            if (isGoogleAiRelayHost(h)) return true
+            if (SettingsSnapshot.matchesAny(h, AppSettings.PACK_OPENAI)) return true
+            if (SettingsSnapshot.matchesAny(h, AppSettings.PACK_CLAUDE)) return true
+            if (SettingsSnapshot.matchesAny(h, AppSettings.PACK_DEV_AI)) return true
+            return false
         }
 
         fun isGoogleAiRelayHost(host: String): Boolean {

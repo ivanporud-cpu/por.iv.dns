@@ -230,5 +230,28 @@ class WifiProfileMonitor(private val context: Context) {
                 else -> emptyList()
             }
         }
+
+        /**
+         * Возвращает активную физическую не-VPN сеть (Wi-Fi / Ethernet / Mobile) для прямого
+         * нативного резолва через Android netd (Network.getAllByName), работающего на IPv4, IPv6-only и 464XLAT.
+         */
+        @Suppress("DEPRECATION")
+        fun getActiveUnderlyingNetwork(context: Context): Network? {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
+            var ethNet: Network? = null
+            var mobNet: Network? = null
+            try {
+                for (net in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return net
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) ethNet = net
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) mobNet = net
+                }
+            } catch (_: Exception) {
+            }
+            return ethNet ?: mobNet
+        }
     }
 }

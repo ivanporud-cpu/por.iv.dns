@@ -87,6 +87,7 @@ open class DpiNativeService : Service() {
         val blockQuic = data.getBoolean(DpiProtocol.KEY_BLOCK_QUIC, false)
         val tgRelayPort = data.getInt(DpiProtocol.KEY_TG_RELAY_PORT, 0)
         val skipByeDpi = data.getBoolean(DpiProtocol.KEY_SKIP_BYEDPI, false)
+        val tunMtu = data.getInt(DpiProtocol.KEY_TUN_MTU, 8500).coerceIn(1280, 9000)
         val pfd: ParcelFileDescriptor? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             data.getParcelable(DpiProtocol.KEY_TUN_FD, ParcelFileDescriptor::class.java)
         } else {
@@ -132,9 +133,12 @@ open class DpiNativeService : Service() {
                 if (pfd != null) {
                     val tunnelConfig = buildString {
                         appendLine("tunnel:")
-                        appendLine("  mtu: 8500")
+                        appendLine("  mtu: $tunMtu")
+                        appendLine("  ipv4: 10.215.0.1")
                         appendLine("misc:")
-                        appendLine("  task-stack-size: 81920")
+                        appendLine("  task-stack-size: 86016")
+                        appendLine("  connect-timeout: 8000")
+                        appendLine("  udp-read-write-timeout: 30000")
                         appendLine("socks5:")
                         appendLine("  address: $host")
                         appendLine("  port: $port")

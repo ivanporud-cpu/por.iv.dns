@@ -164,7 +164,8 @@ object DpiStrategyTester {
                     command = cmd,
                     host = DpiProtocol.TEST_PROXY_HOST,
                     port = DpiProtocol.TEST_PROXY_PORT,
-                    sni = sni
+                    sni = sni,
+                    context = context
                 )
 
                 val nativeClient = DpiNativeClient(

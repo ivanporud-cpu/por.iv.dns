@@ -69,7 +69,14 @@ import ru.muratoptimizer.smartdns.vless.VlessSortMode
 import ru.muratoptimizer.smartdns.vless.VlessStateBus
 import ru.muratoptimizer.smartdns.vless.VlessSubSource
 import ru.muratoptimizer.smartdns.vless.VlessSubscriptionTester
+import ru.muratoptimizer.smartdns.vless.MobileOperatorProfile
 import ru.muratoptimizer.smartdns.vless.VlessXrayEngine
+import ru.muratoptimizer.smartdns.vless.WhitelistCidrCache
+import ru.muratoptimizer.smartdns.plus.PlusBlobAndFlowsealManager
+import ru.muratoptimizer.smartdns.plus.PlusDotResolver
+import ru.muratoptimizer.smartdns.plus.RuAppBypassCatalog
+import ru.muratoptimizer.smartdns.plus.TgWsPlusManager
+import ru.muratoptimizer.smartdns.plus.TgWsPlusState
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -228,6 +235,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnVlessSortRating: TextView
     private lateinit var btnVlessSortPing: TextView
     private lateinit var btnVlessSortCoverage: TextView
+    private lateinit var spinnerVlessOperator: Spinner
+    private lateinit var tvVlessOperatorHint: TextView
     private lateinit var spinnerVlessNodes: Spinner
     private lateinit var tvVlessSelectedSummary: TextView
     private lateinit var tvVlessNodeDetail: TextView
@@ -242,6 +251,7 @@ class MainActivity : AppCompatActivity() {
     private var vlessScanRunning: Boolean = false
     private val vlessCancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
     private var suppressVlessSpinner: Boolean = false
+    private var suppressVlessOperatorSpinner: Boolean = false
 
     private val vlessStateListener: (VlessRuntimeSnapshot) -> Unit = { snap ->
         runOnUiThread {
@@ -274,6 +284,41 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rowCustomDoh: LinearLayout
     private lateinit var tvCustomDohVal: TextView
     private lateinit var btnResetStrategy: TextView
+    // Plus sub-menu inside Settings (independent optional add-ons)
+    private lateinit var rowPlusSubmenuHeader: View
+    private lateinit var tvPlusSubmenuSub: TextView
+    private lateinit var tvPlusSubmenuBadge: TextView
+    private lateinit var layoutPlusSubmenuBody: LinearLayout
+    private lateinit var rowPlusMalwDot: View
+    private lateinit var tvPlusMalwDotSub: TextView
+    private lateinit var tvPlusMalwDotState: TextView
+    private lateinit var btnPlusCustomDot: TextView
+    private lateinit var btnPlusTestDot: TextView
+    private lateinit var rowPlusRuBypass: View
+    private lateinit var tvPlusRuBypassSub: TextView
+    private lateinit var tvPlusRuBypassState: TextView
+    private lateinit var btnPlusRuBypassList: TextView
+    private lateinit var rowPlusTgWs: View
+    private lateinit var tvPlusTgWsSub: TextView
+    private lateinit var tvPlusTgWsState: TextView
+    private lateinit var btnPlusTgWsConnect: TextView
+    private lateinit var btnPlusTgWsConfig: TextView
+    private lateinit var rowPlusBlobs: View
+    private lateinit var tvPlusBlobsSub: TextView
+    private lateinit var tvPlusBlobsState: TextView
+    private lateinit var btnPlusFlowsealUpdate: TextView
+    private var plusSubmenuExpanded: Boolean = false
+    private var plusFlowsealUpdating: Boolean = false
+    private var cachedInstalledRuAppsCount: Int = -1
+
+    private val plusTgWsListener: (TgWsPlusState) -> Unit = { _ ->
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                renderPlusSubmenu()
+            }
+        }
+    }
+
     private lateinit var rowCustomDomains: LinearLayout
     private lateinit var tvDomainsSummary: TextView
     private lateinit var rowAutoBoot: LinearLayout
@@ -519,9 +564,11 @@ class MainActivity : AppCompatActivity() {
         tgBots = AppSettings.loadTelegramBots(this)
         tgSocksPool = AppSettings.loadTelegramSocksPool(this)
         tgMtprotoPool = AppSettings.loadTelegramMtprotoPool(this)
-        vlessPool = VlessCatalog.sortPool(AppSettings.loadVlessPool(this), vlessSortMode, settings.vlessPreferMobileReality)
+        WhitelistCidrCache.ensureLoaded(this)
+        vlessPool = VlessCatalog.sortPool(AppSettings.loadVlessPool(this), vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
         vlessSources = AppSettings.loadVlessSources(this)
-        vlessPool = VlessCatalog.sortPool(AppSettings.loadVlessPool(this), vlessSortMode, settings.vlessPreferMobileReality)
+        WhitelistCidrCache.ensureLoaded(this)
+        vlessPool = VlessCatalog.sortPool(AppSettings.loadVlessPool(this), vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
 
         AppSettings.logI(
             "APP",
@@ -627,6 +674,7 @@ class MainActivity : AppCompatActivity() {
         }
         TelegramStateBus.addListener(tgStateListener)
         VlessStateBus.addListener(vlessStateListener)
+        TgWsPlusManager.addListener(plusTgWsListener)
         renderVlessRuntime(VlessStateBus.snapshot)
         if (wifiMonitor == null) {
             wifiMonitor = WifiProfileMonitor(this)
@@ -653,6 +701,7 @@ class MainActivity : AppCompatActivity() {
         DiagLogger.removeListener(diagListener)
         TelegramStateBus.removeListener(tgStateListener)
         VlessStateBus.removeListener(vlessStateListener)
+        TgWsPlusManager.removeListener(plusTgWsListener)
         scheduleAutoCloseGuiIfNeeded()
     }
 
@@ -901,6 +950,8 @@ class MainActivity : AppCompatActivity() {
         btnVlessSortRating = findViewById(R.id.btnVlessSortRating)
         btnVlessSortPing = findViewById(R.id.btnVlessSortPing)
         btnVlessSortCoverage = findViewById(R.id.btnVlessSortCoverage)
+        spinnerVlessOperator = findViewById(R.id.spinnerVlessOperator)
+        tvVlessOperatorHint = findViewById(R.id.tvVlessOperatorHint)
         spinnerVlessNodes = findViewById(R.id.spinnerVlessNodes)
         tvVlessSelectedSummary = findViewById(R.id.tvVlessSelectedSummary)
         tvVlessNodeDetail = findViewById(R.id.tvVlessNodeDetail)
@@ -930,6 +981,29 @@ class MainActivity : AppCompatActivity() {
         rowCustomDoh = findViewById(R.id.rowCustomDoh)
         tvCustomDohVal = findViewById(R.id.tvCustomDohVal)
         btnResetStrategy = findViewById(R.id.btnResetStrategy)
+        // Plus sub-menu in Settings
+        rowPlusSubmenuHeader = findViewById(R.id.rowPlusSubmenuHeader)
+        tvPlusSubmenuSub = findViewById(R.id.tvPlusSubmenuSub)
+        tvPlusSubmenuBadge = findViewById(R.id.tvPlusSubmenuBadge)
+        layoutPlusSubmenuBody = findViewById(R.id.layoutPlusSubmenuBody)
+        rowPlusMalwDot = findViewById(R.id.rowPlusMalwDot)
+        tvPlusMalwDotSub = findViewById(R.id.tvPlusMalwDotSub)
+        tvPlusMalwDotState = findViewById(R.id.tvPlusMalwDotState)
+        btnPlusCustomDot = findViewById(R.id.btnPlusCustomDot)
+        btnPlusTestDot = findViewById(R.id.btnPlusTestDot)
+        rowPlusRuBypass = findViewById(R.id.rowPlusRuBypass)
+        tvPlusRuBypassSub = findViewById(R.id.tvPlusRuBypassSub)
+        tvPlusRuBypassState = findViewById(R.id.tvPlusRuBypassState)
+        btnPlusRuBypassList = findViewById(R.id.btnPlusRuBypassList)
+        rowPlusTgWs = findViewById(R.id.rowPlusTgWs)
+        tvPlusTgWsSub = findViewById(R.id.tvPlusTgWsSub)
+        tvPlusTgWsState = findViewById(R.id.tvPlusTgWsState)
+        btnPlusTgWsConnect = findViewById(R.id.btnPlusTgWsConnect)
+        btnPlusTgWsConfig = findViewById(R.id.btnPlusTgWsConfig)
+        rowPlusBlobs = findViewById(R.id.rowPlusBlobs)
+        tvPlusBlobsSub = findViewById(R.id.tvPlusBlobsSub)
+        tvPlusBlobsState = findViewById(R.id.tvPlusBlobsState)
+        btnPlusFlowsealUpdate = findViewById(R.id.btnPlusFlowsealUpdate)
         rowCustomDomains = findViewById(R.id.rowCustomDomains)
         tvDomainsSummary = findViewById(R.id.tvDomainsSummary)
         rowAutoBoot = findViewById(R.id.rowAutoBoot)
@@ -987,6 +1061,9 @@ class MainActivity : AppCompatActivity() {
                 btnDpiEditSni, btnDpiStartScan, btnDpiDownloadLog, btnDpiTestSelected, btnDpiCheckYtVideo, btnDpiImportStrategies, btnDpiSortPing, btnDpiSortCoverage, tvDpiActiveCmd,
                 rowWifiProfileBind, rowRunFullAutoSetup,
                 rowWhitelistToggle, rowWhitelistApps, rowGeohide, rowBezmezhau, rowDnsAi, rowCustomDoh,
+                rowPlusSubmenuHeader, rowPlusMalwDot, btnPlusCustomDot, btnPlusTestDot,
+                rowPlusRuBypass, btnPlusRuBypassList, rowPlusTgWs, btnPlusTgWsConnect, btnPlusTgWsConfig,
+                rowPlusBlobs, btnPlusFlowsealUpdate,
                 btnResetStrategy, rowCustomDomains, rowAutoBoot, rowAutoCloseGui, btnRemoteServersFetch, btnRemoteServersPing, btnRemoteServersImportFile, btnRemoteServerAdd, btnRemoteServerApi, btnRemoteSessionLimit, btnRemoteAutoReconnectSame, rowIpv6Block, rowTgMediaGuard, rowQuickTile, rowUpdates,
                 rowLoggingToggle, btnDownloadJournal, btnDownloadLog
             ))
@@ -1082,6 +1159,29 @@ class MainActivity : AppCompatActivity() {
         attachTvSpinnerRemoteSupport(spinnerDpiStrategies, "DPI-стратегия ByeDPI")
         attachTvSpinnerRemoteSupport(spinnerTgMtproto, "MTProto-прокси для Telegram")
         attachTvSpinnerRemoteSupport(spinnerRemoteServers, "Удалённый VPN-сервер")
+        attachTvSpinnerRemoteSupport(spinnerVlessOperator, "Мобильный оператор (профиль обхода БС)")
+        renderVlessOperatorSpinner()
+        spinnerVlessOperator.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressVlessOperatorSpinner) return
+                val chosen = MobileOperatorProfile.values().getOrNull(position) ?: return
+                if (chosen.code != settings.vlessOperatorCode) {
+                    val effOp = MobileOperatorProfile.resolveEffective(this@MainActivity, chosen.code)
+                    updateSettings(settings.copy(vlessOperatorCode = chosen.code), reloadVpn = false)
+                    vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, effOp)
+                    AppSettings.saveVlessPool(this@MainActivity, vlessPool)
+                    SmartDnsVpnService.notifyVlessPoolUpdated(this@MainActivity)
+                    renderVlessTab(selectActive = true)
+                    Toast.makeText(
+                        this@MainActivity,
+                        "📡 Оператор БС: ${chosen.title} (активно ${VlessCatalog.sourcesForOperator(vlessSources, effOp).size} ист.)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
         attachTvSpinnerRemoteSupport(spinnerVlessNodes, "VLESS-узел (полный резерв БС)")
         spinnerVlessNodes.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
@@ -1579,7 +1679,7 @@ class MainActivity : AppCompatActivity() {
         btnVlessPreferReality.setOnClickListener {
             val next = !settings.vlessPreferMobileReality
             updateSettings(settings.copy(vlessPreferMobileReality = next), reloadVpn = false)
-            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, next)
+            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, next, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
             AppSettings.saveVlessPool(this, vlessPool)
             SmartDnsVpnService.notifyVlessPoolUpdated(this)
             renderVlessTab(selectActive = true)
@@ -1622,27 +1722,93 @@ class MainActivity : AppCompatActivity() {
         btnVlessDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnVlessDownloadLog, origLabel = "⬇ Лог") }
         btnVlessSortRating.setOnClickListener {
             vlessSortMode = VlessSortMode.BY_RATING
-            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality)
+            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
             AppSettings.saveVlessPool(this, vlessPool)
             SmartDnsVpnService.notifyVlessPoolUpdated(this)
             renderVlessTab(selectActive = true)
         }
         btnVlessSortPing.setOnClickListener {
             vlessSortMode = VlessSortMode.BY_PING
-            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality)
+            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
             AppSettings.saveVlessPool(this, vlessPool)
             SmartDnsVpnService.notifyVlessPoolUpdated(this)
             renderVlessTab(selectActive = true)
         }
         btnVlessSortCoverage.setOnClickListener {
             vlessSortMode = VlessSortMode.BY_COVERAGE
-            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality)
+            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
             AppSettings.saveVlessPool(this, vlessPool)
             SmartDnsVpnService.notifyVlessPoolUpdated(this)
             renderVlessTab(selectActive = true)
         }
         btnVlessManageSources.setOnClickListener { showVlessSourcesManagerDialog() }
         btnVlessAddCustomUrl.setOnClickListener { showAddCustomVlessUrlDialog() }
+
+        // Plus sub-menu clicks (Настройки -> Доп. функции Plus)
+        rowPlusSubmenuHeader.setOnClickListener {
+            plusSubmenuExpanded = !plusSubmenuExpanded
+            layoutPlusSubmenuBody.visibility = if (plusSubmenuExpanded) View.VISIBLE else View.GONE
+            if (plusSubmenuExpanded && cachedInstalledRuAppsCount < 0) {
+                uiScope.launch {
+                    val cnt = withContext(Dispatchers.IO) { RuAppBypassCatalog.findInstalledRuApps(this@MainActivity).size }
+                    cachedInstalledRuAppsCount = cnt
+                    renderPlusSubmenu()
+                }
+            }
+            renderPlusSubmenu()
+        }
+        rowPlusMalwDot.setOnClickListener {
+            val next = !settings.plusAiMalwDotEnabled
+            updateSettings(settings.copy(plusAiMalwDotEnabled = next), reloadVpn = VpnStateBus.isRunning())
+            if (VpnStateBus.isRunning()) SmartDnsVpnService.clearCache(this)
+            renderPlusSubmenu()
+            Toast.makeText(
+                this,
+                if (next) "✓ Plus AI DoT (malw.link:853) включён (с авто-откатом на основной SmartDNS)"
+                else "Plus AI DoT выключен (работает стандартный SmartDNS)",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        btnPlusCustomDot.setOnClickListener { showPlusCustomDotDialog() }
+        btnPlusTestDot.setOnClickListener { runPlusDotLiveProbe() }
+        rowPlusRuBypass.setOnClickListener {
+            val next = !settings.plusBypassRuApps
+            updateSettings(settings.copy(plusBypassRuApps = next), reloadVpn = VpnStateBus.isRunning())
+            renderPlusSubmenu()
+            val msg = when {
+                next && settings.useAppWhitelist -> "Включено, но сработает после отключения «Белого списка» приложений"
+                next -> "✓ Автообход РФ-банков и Госуслуг включён"
+                else -> "Автообход РФ-банков выключен"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+        btnPlusRuBypassList.setOnClickListener { showPlusInstalledRuAppsDialog() }
+        rowPlusTgWs.setOnClickListener { togglePlusTgWsProxy() }
+        btnPlusTgWsConnect.setOnClickListener {
+            if (!TgWsPlusManager.isRunning()) {
+                Toast.makeText(this, "Сначала включите Telegram WS-прокси выше", Toast.LENGTH_SHORT).show()
+            } else {
+                TgWsPlusManager.openInTelegram(this)
+            }
+        }
+        btnPlusTgWsConfig.setOnClickListener { showPlusTgWsConfigDialog() }
+        rowPlusBlobs.setOnClickListener {
+            val next = !settings.plusBlobsEnabled
+            updateSettings(settings.copy(plusBlobsEnabled = next), reloadVpn = false)
+            if (next) {
+                uiScope.launch {
+                    val cnt = withContext(Dispatchers.IO) { PlusBlobAndFlowsealManager.ensureBlobsExtracted(this@MainActivity) }
+                    renderDpiScanTab(selectActive = true)
+                    renderPlusSubmenu()
+                    Toast.makeText(this@MainActivity, "✓ Блобы .bin активированы ($cnt файлов · +10 стратегий в DPI)", Toast.LENGTH_LONG).show()
+                }
+            } else {
+                renderDpiScanTab(selectActive = true)
+                renderPlusSubmenu()
+                Toast.makeText(this, "Блобы .bin отключены (работают стандартные стратегии DPI)", Toast.LENGTH_SHORT).show()
+            }
+        }
+        btnPlusFlowsealUpdate.setOnClickListener { runPlusFlowsealUpdate() }
 
         btnDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false, triggerBtn = btnDownloadJournal, origLabel = "⬇ Журнал DNS") }
         btnDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDownloadLog, origLabel = "⬇ Полный лог") }
@@ -2139,6 +2305,7 @@ class MainActivity : AppCompatActivity() {
         tvDomainsSummary.text = domSummaryText
         tvAiDomainsQuickSub.text = domSummaryText
         renderHomeVlessWidget(VlessStateBus.snapshot)
+        renderPlusSubmenu()
         renderWifiStatusLine()
 
         rowQuickTile.visibility = if (isTelevision()) View.GONE else View.VISIBLE
@@ -5025,11 +5192,13 @@ class MainActivity : AppCompatActivity() {
 
         uiScope.launch {
             val summary = withContext(Dispatchers.IO) {
+                val effOp = MobileOperatorProfile.resolveEffective(this@MainActivity, settings.vlessOperatorCode)
                 VlessSubscriptionTester.downloadListsOnly(
                     context = this@MainActivity,
                     sources = curSources,
                     excludeRuNodes = excludeRu,
                     preferMobileReality = preferReality,
+                    operator = effOp,
                     cancelFlag = vlessCancelFlag,
                     onProgress = { done, total, msg ->
                         if (!silentBackground) {
@@ -5117,11 +5286,13 @@ class MainActivity : AppCompatActivity() {
 
         uiScope.launch {
             val summary = withContext(Dispatchers.IO) {
+                val effOp = MobileOperatorProfile.resolveEffective(this@MainActivity, settings.vlessOperatorCode)
                 VlessSubscriptionTester.testLocalNodesOnly(
                     context = this@MainActivity,
                     preferMobileReality = preferReality,
                     excludeRuNodes = excludeRu,
                     sortMode = sortMode,
+                    operator = effOp,
                     cancelFlag = vlessCancelFlag,
                     onProgress = { done, total, msg ->
                         runOnUiThread {
@@ -5305,7 +5476,26 @@ class MainActivity : AppCompatActivity() {
         btnVlessSortPing.setBackgroundResource(if (vlessSortMode == VlessSortMode.BY_PING) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnVlessSortCoverage.setBackgroundResource(if (vlessSortMode == VlessSortMode.BY_COVERAGE) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
 
-        val enSrc = vlessSources.count { it.enabled }
+        renderVlessOperatorSpinner()
+        val chosenOp = MobileOperatorProfile.fromCode(settings.vlessOperatorCode)
+        val (simOp, simName) = MobileOperatorProfile.detectSimOperator(this)
+        val effOp = if (chosenOp == MobileOperatorProfile.AUTO) simOp else chosenOp
+        val opSources = VlessCatalog.sourcesForOperator(vlessSources, effOp)
+        val cidrCnt = WhitelistCidrCache.getCidrCount()
+        tvVlessOperatorHint.text = buildString {
+            if (chosenOp == MobileOperatorProfile.AUTO) {
+                val simTxt = if (simName.isNotBlank()) "$simName → ${simOp.title}" else simOp.title
+                append("SIM: $simTxt · ")
+            }
+            append(effOp.shortHint)
+            if (cidrCnt > 0) append(" (CIDR-база: $cidrCnt подсетей)")
+        }
+        if (!vlessDownloadRunning) {
+            val opShort = effOp.title.substringBefore(" (")
+            btnVlessDownloadLists.text = if (effOp == MobileOperatorProfile.ALL) "📥 Загрузить списки" else "📥 Загрузить ($opShort)"
+        }
+
+        val enSrc = opSources.size
         val custSrc = vlessSources.count { it.isCustom }
         val cacheCnt = AppSettings.loadVlessDownloadedCache(this).size
         val lastMs = AppSettings.getVlessLastSyncMs(this)
@@ -5445,7 +5635,7 @@ class MainActivity : AppCompatActivity() {
                     val merged = LinkedHashMap<String, VlessNode>()
                     for (n in marked) merged[n.id] = n
                     for (n in vlessPool) merged.putIfAbsent(n.id, n)
-                    vlessPool = VlessCatalog.sortPool(merged.values.toList(), vlessSortMode, settings.vlessPreferMobileReality)
+                    vlessPool = VlessCatalog.sortPool(merged.values.toList(), vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
                     AppSettings.saveVlessPool(this, vlessPool)
                     AppSettings.mergeDownloadedIntoCacheAndReserve(this, marked, settings.vlessPreferMobileReality)
                     val first = marked.first()
@@ -5487,6 +5677,283 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Отмена", null)
             .showTv()
+    }
+
+
+    private fun renderVlessOperatorSpinner() {
+        if (!::spinnerVlessOperator.isInitialized) return
+        val (simOp, simName) = MobileOperatorProfile.detectSimOperator(this)
+        val allOps = MobileOperatorProfile.values()
+        val labels = allOps.map { op ->
+            if (op == MobileOperatorProfile.AUTO) {
+                val det = if (simName.isNotBlank()) "$simName → ${simOp.title}" else simOp.title
+                "Авто ($det)"
+            } else {
+                op.title
+            }
+        }
+        val selIdx = allOps.indexOfFirst { it.code == settings.vlessOperatorCode }.coerceAtLeast(0)
+        val ad = ArrayAdapter(this, R.layout.item_spinner_dark, labels).apply {
+            setDropDownViewResource(R.layout.item_spinner_dropdown_dark)
+        }
+        suppressVlessOperatorSpinner = true
+        spinnerVlessOperator.adapter = ad
+        spinnerVlessOperator.setSelection(selIdx, false)
+        spinnerVlessOperator.post { suppressVlessOperatorSpinner = false }
+    }
+
+    // ==================== ПОДМЕНЮ «✨ ДОП. ФУНКЦИИ (PLUS)» В НАСТРОЙКАХ ====================
+
+    private fun renderPlusSubmenu() {
+        if (!::tvPlusSubmenuBadge.isInitialized) return
+
+        val tgState = TgWsPlusManager.state
+        var activeCount = 0
+        if (settings.plusAiMalwDotEnabled) activeCount++
+        if (settings.plusBypassRuApps) activeCount++
+        if (settings.plusTgWsEnabled || tgState.running) activeCount++
+        if (settings.plusBlobsEnabled) activeCount++
+
+        val arrow = if (plusSubmenuExpanded) "▴" else "▾"
+        tvPlusSubmenuBadge.text = if (activeCount > 0) "ВКЛ $activeCount/4 $arrow" else "0/4 $arrow"
+        tvPlusSubmenuBadge.setTextColor(Color.parseColor(if (activeCount > 0) "#34D399" else "#A78BFA"))
+        layoutPlusSubmenuBody.visibility = if (plusSubmenuExpanded) View.VISIBLE else View.GONE
+
+        setToggleLabel(tvPlusMalwDotState, settings.plusAiMalwDotEnabled)
+        val dotServerLabel = settings.plusCustomAiDotEndpoint.ifBlank { "dns.malw.link:853" }
+        tvPlusMalwDotSub.text = if (settings.plusAiMalwDotEnabled) {
+            "Активно: $dotServerLabel (AI-домены → DoT, при сбое откат на основной SmartDNS)"
+        } else {
+            "Сервер: $dotServerLabel · Выкл. (работает ваш стандартный SmartDNS)"
+        }
+        btnPlusCustomDot.text = if (settings.plusCustomAiDotEndpoint.isNotBlank()) {
+            "⚙ DoT: ${settings.plusCustomAiDotEndpoint.take(18)}"
+        } else {
+            "⚙ Свой DoT (tls://…)"
+        }
+
+        setToggleLabel(tvPlusRuBypassState, settings.plusBypassRuApps)
+        val foundStr = if (cachedInstalledRuAppsCount >= 0) "Найдено: $cachedInstalledRuAppsCount прил." else "База: ${RuAppBypassCatalog.RU_BYPASS_PACKAGES.size} прил."
+        tvPlusRuBypassSub.text = when {
+            settings.plusBypassRuApps && settings.useAppWhitelist ->
+                "⚠ Включён «Белый список» — автообход сработает, когда Белый список выключен ($foundStr)"
+            settings.plusBypassRuApps ->
+                "Активно: $foundStr (Сбер, Т-Банк, Альфа, ВТБ, Ozon, WB, Госуслуги идут мимо VPN)"
+            else ->
+                "$foundStr · Сбер, Т-Банк, Альфа, ВТБ, Ozon, WB, Госуслуги напрямую"
+        }
+
+        val tgAvail = TgWsPlusManager.isAvailable()
+        if (!tgAvail) {
+            tvPlusTgWsState.text = "НЕТ ABI"
+            tvPlusTgWsState.setTextColor(Color.parseColor("#FBBF24"))
+            tvPlusTgWsSub.text = "Библиотека libtgwsproxy.so поддерживает ARM / ARM64 (на x86 недоступна)"
+        } else if (tgState.running) {
+            tvPlusTgWsState.text = "ВКЛ :${tgState.port}"
+            tvPlusTgWsState.setTextColor(Color.parseColor("#34D399"))
+            val domTag = if (tgState.activeDomain.isNotBlank()) " · CF: ${tgState.activeDomain}" else ""
+            tvPlusTgWsSub.text = "● Работает на 127.0.0.1:${tgState.port}$domTag (не мешает SOCKS5-релею)"
+        } else {
+            setToggleLabel(tvPlusTgWsState, false)
+            tvPlusTgWsSub.text = if (tgState.lastError.isNotBlank()) {
+                "⚠ ${tgState.lastError}"
+            } else {
+                "Локальный Rust-мост MTProto WS (127.0.0.1:1443) — работает без списков SOCKS5"
+            }
+        }
+        btnPlusTgWsConnect.alpha = if (tgState.running) 1.0f else 0.55f
+
+        setToggleLabel(tvPlusBlobsState, settings.plusBlobsEnabled)
+        tvPlusBlobsSub.text = if (settings.plusBlobsEnabled) {
+            "Активно: +10 стратегий с .bin-блобами в DPI и пакеты Flowseal (списки не заменяются)"
+        } else {
+            "27 фейковых .bin-блобов (Google, Max, Sferum, QUIC) + списки Flowseal для DPI"
+        }
+    }
+
+    private fun showPlusCustomDotDialog() {
+        val input = EditText(this).apply {
+            hint = "dns.malw.link или tls://host:853|1.2.3.4"
+            setText(settings.plusCustomAiDotEndpoint)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            setPadding(36, 28, 36, 28)
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Свой AI DoT-сервер (Plus)")
+            .setMessage("Оставьте пустым для встроенного dns.malw.link:853, либо укажите свой DoT (tls://host:853).")
+            .setView(input)
+            .setPositiveButton("Сохранить") { _, _ ->
+                val v = input.text.toString().trim()
+                if (v.isNotEmpty() && PlusDotResolver.parseCustomDotSpec(v) == null) {
+                    Toast.makeText(this, "Некорректный формат DoT (пример: dns.malw.link или tls://host:853)", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                updateSettings(settings.copy(plusCustomAiDotEndpoint = v), reloadVpn = false)
+                if (VpnStateBus.isRunning()) SmartDnsVpnService.clearCache(this)
+                renderPlusSubmenu()
+                Toast.makeText(this, if (v.isEmpty()) "Используется dns.malw.link:853" else "✓ Сохранён DoT: $v", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Сбросить") { _, _ ->
+                updateSettings(settings.copy(plusCustomAiDotEndpoint = ""), reloadVpn = false)
+                renderPlusSubmenu()
+            }
+            .setNegativeButton("Отмена", null)
+            .showTv()
+    }
+
+    private fun runPlusDotLiveProbe() {
+        btnPlusTestDot.isEnabled = false
+        btnPlusTestDot.text = "⟳ Тест…"
+        val customEp = settings.plusCustomAiDotEndpoint
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) { PlusDotResolver.probeMalwDotLive(customEp) }
+            btnPlusTestDot.isEnabled = true
+            btnPlusTestDot.text = "⚡ Тест DoT"
+            AlertDialog.Builder(this@MainActivity, R.style.TvDarkDialog)
+                .setTitle("Тест AI DoT (${res.rttMs} мс)")
+                .setMessage("Сервер: ${res.serverLabel}\nДомен: gemini.google.com\nРезультат: ${res.detail}")
+                .setPositiveButton("ОК", null)
+                .showTv()
+        }
+    }
+
+    private fun showPlusInstalledRuAppsDialog() {
+        uiScope.launch {
+            val installed = withContext(Dispatchers.IO) { RuAppBypassCatalog.findInstalledRuApps(this@MainActivity) }
+            cachedInstalledRuAppsCount = installed.size
+            renderPlusSubmenu()
+            val body = if (installed.isEmpty()) {
+                "Из ${RuAppBypassCatalog.RU_BYPASS_PACKAGES.size} российских банков, маркетплейсов и госсервисов на этом устройстве пока ничего не найдено."
+            } else {
+                "Найдено ${installed.size} из ${RuAppBypassCatalog.RU_BYPASS_PACKAGES.size} приложений:\n\n" +
+                    installed.joinToString("\n") { "• ${it.first} (${it.second})" }
+            }
+            AlertDialog.Builder(this@MainActivity, R.style.TvDarkDialog)
+                .setTitle("🏦 РФ-приложения для автообхода")
+                .setMessage(body)
+                .setPositiveButton("ОК", null)
+                .showTv()
+        }
+    }
+
+    private fun togglePlusTgWsProxy() {
+        if (!TgWsPlusManager.isAvailable()) {
+            Toast.makeText(this, "libtgwsproxy.so поддерживается только на ARM / ARM64 устройствах", Toast.LENGTH_LONG).show()
+            return
+        }
+        val turningOn = !TgWsPlusManager.isRunning()
+        updateSettings(settings.copy(plusTgWsEnabled = turningOn), reloadVpn = false)
+        if (turningOn) {
+            tvPlusTgWsState.text = "СТАРТ…"
+            tvPlusTgWsState.setTextColor(Color.parseColor("#38BDF8"))
+            TgWsPlusManager.startAsync(this) { ok, msg ->
+                runOnUiThread {
+                    if (!ok) updateSettings(settings.copy(plusTgWsEnabled = false), reloadVpn = false)
+                    renderPlusSubmenu()
+                    Toast.makeText(this, if (ok) "✓ TG WS-прокси: $msg" else "✖ $msg", Toast.LENGTH_LONG).show()
+                }
+            }
+        } else {
+            TgWsPlusManager.stopAsync {
+                runOnUiThread {
+                    renderPlusSubmenu()
+                    Toast.makeText(this, "TG WS-прокси остановлен", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun showPlusTgWsConfigDialog() {
+        TgWsPlusManager.refreshStats(this)
+        val st = TgWsPlusManager.state
+        val items = arrayOf(
+            "Cloudflare WS режим: ${if (settings.plusTgWsCfEnabled) "ВКЛ" else "ВЫКЛ"} (нажмите для смены)",
+            "Порт 80 HTTP WS (быстрый обход): ${if (settings.plusTgWsHttp80) "ВКЛ" else "ВЫКЛ"}",
+            "FakeTLS домен: ${settings.plusTgWsFakeTlsDomain.ifBlank { "авто (dd-секрет)" }}",
+            "📋 Скопировать ссылку tg://proxy (127.0.0.1:${st.port})",
+            "📊 Показать статистику Rust-ядра"
+        )
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("✈ Параметры Telegram WS (Plus)")
+            .setTvItems(items) { which ->
+                when (which) {
+                    0 -> {
+                        updateSettings(settings.copy(plusTgWsCfEnabled = !settings.plusTgWsCfEnabled), reloadVpn = false)
+                        if (TgWsPlusManager.isRunning()) TgWsPlusManager.stopAsync { TgWsPlusManager.startAsync(this) }
+                        renderPlusSubmenu()
+                    }
+                    1 -> {
+                        updateSettings(settings.copy(plusTgWsHttp80 = !settings.plusTgWsHttp80), reloadVpn = false)
+                        if (TgWsPlusManager.isRunning()) TgWsPlusManager.stopAsync { TgWsPlusManager.startAsync(this) }
+                        renderPlusSubmenu()
+                    }
+                    2 -> {
+                        val inp = EditText(this).apply {
+                            hint = "Например: google.com (или пусто)"
+                            setText(settings.plusTgWsFakeTlsDomain)
+                            setTextColor(Color.WHITE)
+                            setHintTextColor(Color.parseColor("#94A3B8"))
+                            setPadding(36, 28, 36, 28)
+                            setSingleLine(true)
+                        }
+                        AlertDialog.Builder(this, R.style.TvDarkDialog)
+                            .setTitle("FakeTLS домен для TG WS")
+                            .setView(inp)
+                            .setPositiveButton("Сохранить") { _, _ ->
+                                updateSettings(settings.copy(plusTgWsFakeTlsDomain = inp.text.toString().trim()), reloadVpn = false)
+                                if (TgWsPlusManager.isRunning()) TgWsPlusManager.stopAsync { TgWsPlusManager.startAsync(this) }
+                                renderPlusSubmenu()
+                            }
+                            .setNegativeButton("Отмена", null)
+                            .showTv()
+                    }
+                    3 -> {
+                        val uri = TgWsPlusManager.buildTelegramUri(this)
+                        val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("TG WS Proxy", uri))
+                        Toast.makeText(this, "✓ Ссылка скопирована: $uri", Toast.LENGTH_LONG).show()
+                    }
+                    4 -> {
+                        val statsTxt = st.statsSummary.ifBlank { "Прокси не запущен или статистика пока пуста." }
+                        val domTxt = st.activeDomain.ifBlank { "не выбран" }
+                        AlertDialog.Builder(this, R.style.TvDarkDialog)
+                            .setTitle("Статистика libtgwsproxy")
+                            .setMessage("Статус: ${if (st.running) "Работает (127.0.0.1:${st.port})" else "Остановлен"}\nCF-домен: $domTxt\n\n$statsTxt")
+                            .setPositiveButton("ОК", null)
+                            .showTv()
+                    }
+                }
+            }
+            .setNegativeButton("Закрыть", null)
+            .showTv()
+    }
+
+    private fun runPlusFlowsealUpdate() {
+        if (plusFlowsealUpdating) return
+        plusFlowsealUpdating = true
+        btnPlusFlowsealUpdate.isEnabled = false
+        btnPlusFlowsealUpdate.text = "⟳ Загрузка Flowseal и .bin-блобов…"
+
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                PlusBlobAndFlowsealManager.updateFlowsealFromGithub(this@MainActivity) { done, total, label ->
+                    runOnUiThread { btnPlusFlowsealUpdate.text = "⟳ $done/$total · ${label.take(26)}" }
+                }
+            }
+            plusFlowsealUpdating = false
+            btnPlusFlowsealUpdate.isEnabled = true
+            btnPlusFlowsealUpdate.text = "⬇ Обновить .bin-блобы и списки Flowseal (GitHub)"
+
+            val msg = if (res.ok) {
+                "✓ Flowseal обновлён: Google (${res.googleDomains} дом.), General (${res.generalDomains} дом.), .bin-блобов: ${res.blobsUpdated}"
+            } else {
+                "✖ ${res.error}"
+            }
+            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            renderPlusSubmenu()
+        }
     }
 
     // ==================== СТИЛИЗАЦИЯ СПИСКОВ И ДИАЛОГОВ ДЛЯ ANDROID TV (ЯРКИЙ КУРСОР ПУЛЬТА) ====================

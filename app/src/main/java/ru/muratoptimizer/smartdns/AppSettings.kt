@@ -99,13 +99,23 @@ data class SettingsSnapshot(
     val vlessBypassRuDirect: Boolean = true,
     val vlessExcludeRuNodes: Boolean = false,
     val vlessAutoNetworkSwitch: Boolean = true,
-    val vlessWifiHourlySync: Boolean = true
+    val vlessWifiHourlySync: Boolean = true,
+    val vlessOperatorCode: String = "auto",
+    // --- Дополнительные функции (Plus, все ВЫКЛ по умолчанию — не перебивают основные модули) ---
+    val plusAiMalwDotEnabled: Boolean = false,
+    val plusCustomAiDotEndpoint: String = "",
+    val plusBypassRuApps: Boolean = false,
+    val plusTgWsEnabled: Boolean = false,
+    val plusTgWsCfEnabled: Boolean = true,
+    val plusTgWsHttp80: Boolean = true,
+    val plusTgWsFakeTlsDomain: String = "",
+    val plusBlobsEnabled: Boolean = false
 ) {
     fun tgProxyModeEnum(): TelegramProxyMode = TelegramProxyMode.fromCode(tgProxyMode)
 
     fun tunnelFingerprint(): String {
         val wl = if (useAppWhitelist) whitelistedApps.sorted().joinToString(",") else "ALL"
-        return "vless=$vlessEnabled:$vlessBypassRuDirect:$vlessAutoFailover|dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer"
+        return "vless=$vlessEnabled:$vlessBypassRuDirect:$vlessAutoFailover:$vlessOperatorCode|dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer|plus=$plusBypassRuApps:$plusBlobsEnabled"
     }
 
     fun activeStrategyOrNull(): StrategyCandidate? {
@@ -410,6 +420,15 @@ object AppSettings {
     private const val KEY_VLESS_WIFI_HOURLY_SYNC = "vless_wifi_hourly_sync_v1"
     private const val KEY_VLESS_MANUAL_TRANSPORT = "vless_manual_transport_v1"
     private const val KEY_VLESS_LAST_SYNC_MS = "vless_last_sync_ms_v1"
+    private const val KEY_VLESS_OPERATOR_CODE = "vless_operator_code_v1"
+    private const val KEY_PLUS_AI_MALW_DOT = "plus_ai_malw_dot_v1"
+    private const val KEY_PLUS_CUSTOM_AI_DOT = "plus_custom_ai_dot_v1"
+    private const val KEY_PLUS_BYPASS_RU_APPS = "plus_bypass_ru_apps_v1"
+    private const val KEY_PLUS_TG_WS_ENABLED = "plus_tg_ws_enabled_v1"
+    private const val KEY_PLUS_TG_WS_CF = "plus_tg_ws_cf_v1"
+    private const val KEY_PLUS_TG_WS_HTTP80 = "plus_tg_ws_http80_v1"
+    private const val KEY_PLUS_TG_WS_FAKETLS = "plus_tg_ws_faketls_v1"
+    private const val KEY_PLUS_BLOBS_ENABLED = "plus_blobs_enabled_v1"
 
     val ANDROID_TELEMETRY_DIRECT = listOf(
         "play.googleapis.com",
@@ -650,7 +669,16 @@ object AppSettings {
             vlessBypassRuDirect = p.getBoolean(KEY_VLESS_BYPASS_RU, true),
             vlessExcludeRuNodes = p.getBoolean(KEY_VLESS_EXCLUDE_RU, false),
             vlessAutoNetworkSwitch = p.getBoolean(KEY_VLESS_AUTO_NET_SWITCH, true),
-            vlessWifiHourlySync = p.getBoolean(KEY_VLESS_WIFI_HOURLY_SYNC, true)
+            vlessWifiHourlySync = p.getBoolean(KEY_VLESS_WIFI_HOURLY_SYNC, true),
+            vlessOperatorCode = (p.getString(KEY_VLESS_OPERATOR_CODE, "auto") ?: "auto").trim().ifEmpty { "auto" },
+            plusAiMalwDotEnabled = p.getBoolean(KEY_PLUS_AI_MALW_DOT, false),
+            plusCustomAiDotEndpoint = (p.getString(KEY_PLUS_CUSTOM_AI_DOT, "") ?: "").trim(),
+            plusBypassRuApps = p.getBoolean(KEY_PLUS_BYPASS_RU_APPS, false),
+            plusTgWsEnabled = p.getBoolean(KEY_PLUS_TG_WS_ENABLED, false),
+            plusTgWsCfEnabled = p.getBoolean(KEY_PLUS_TG_WS_CF, true),
+            plusTgWsHttp80 = p.getBoolean(KEY_PLUS_TG_WS_HTTP80, true),
+            plusTgWsFakeTlsDomain = (p.getString(KEY_PLUS_TG_WS_FAKETLS, "") ?: "").trim(),
+            plusBlobsEnabled = p.getBoolean(KEY_PLUS_BLOBS_ENABLED, false)
         )
     }
 
@@ -709,6 +737,15 @@ object AppSettings {
             .putBoolean(KEY_VLESS_EXCLUDE_RU, s.vlessExcludeRuNodes)
             .putBoolean(KEY_VLESS_AUTO_NET_SWITCH, s.vlessAutoNetworkSwitch)
             .putBoolean(KEY_VLESS_WIFI_HOURLY_SYNC, s.vlessWifiHourlySync)
+            .putString(KEY_VLESS_OPERATOR_CODE, s.vlessOperatorCode.trim().ifEmpty { "auto" })
+            .putBoolean(KEY_PLUS_AI_MALW_DOT, s.plusAiMalwDotEnabled)
+            .putString(KEY_PLUS_CUSTOM_AI_DOT, s.plusCustomAiDotEndpoint.trim())
+            .putBoolean(KEY_PLUS_BYPASS_RU_APPS, s.plusBypassRuApps)
+            .putBoolean(KEY_PLUS_TG_WS_ENABLED, s.plusTgWsEnabled)
+            .putBoolean(KEY_PLUS_TG_WS_CF, s.plusTgWsCfEnabled)
+            .putBoolean(KEY_PLUS_TG_WS_HTTP80, s.plusTgWsHttp80)
+            .putString(KEY_PLUS_TG_WS_FAKETLS, s.plusTgWsFakeTlsDomain.trim())
+            .putBoolean(KEY_PLUS_BLOBS_ENABLED, s.plusBlobsEnabled)
             .apply()
         syncSettingsToActiveProfile(context, s)
     }
@@ -1931,7 +1968,8 @@ object AppSettings {
     fun mergeDownloadedIntoCacheAndReserve(
         context: Context,
         downloaded: List<VlessNode>,
-        preferMobileReality: Boolean
+        preferMobileReality: Boolean,
+        operator: ru.muratoptimizer.smartdns.vless.MobileOperatorProfile = ru.muratoptimizer.smartdns.vless.MobileOperatorProfile.ALL
     ): Pair<Int, List<VlessNode>> {
         val existingCache = loadVlessDownloadedCache(context)
         val cacheMap = LinkedHashMap<String, VlessNode>()
@@ -1944,10 +1982,12 @@ object AppSettings {
         val existingReserve = loadVlessPool(context)
         val updatedReserve: List<VlessNode> = if (existingReserve.isEmpty()) {
             // Если резерв был пуст — сразу подготавливаем стартовый резерв с приоритетом Reality+Vision и XHTTP
-            val prioritized = downloaded.sortedWith(
-                compareBy<VlessNode> { if (preferMobileReality) it.tier.rank else 0 }
-                    .thenBy { it.host }
-            )
+            val prioritized = downloaded
+                .map { it.copy(score = VlessCatalog.computeScore(it, preferMobileReality, operator)) }
+                .sortedWith(
+                    compareByDescending<VlessNode> { it.score }
+                        .thenBy { if (preferMobileReality) it.tier.rank else 0 }
+                )
             val perEp = HashMap<String, Int>()
             val seeded = ArrayList<VlessNode>()
             for (n in prioritized) {

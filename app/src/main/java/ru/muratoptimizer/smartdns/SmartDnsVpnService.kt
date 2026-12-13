@@ -30,7 +30,11 @@ import ru.muratoptimizer.smartdns.telegram.TelegramProxyMode
 import ru.muratoptimizer.smartdns.vless.VlessCatalog
 import ru.muratoptimizer.smartdns.vless.VlessStateBus
 import ru.muratoptimizer.smartdns.vless.VlessSubscriptionTester
+import ru.muratoptimizer.smartdns.vless.MobileOperatorProfile
 import ru.muratoptimizer.smartdns.vless.VlessXrayEngine
+import ru.muratoptimizer.smartdns.vless.WhitelistCidrCache
+import ru.muratoptimizer.smartdns.plus.RuAppBypassCatalog
+import ru.muratoptimizer.smartdns.plus.TgWsPlusManager
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -78,6 +82,8 @@ class SmartDnsVpnService : VpnService() {
             protectSocket = { sock -> protect(sock) },
             protectDatagram = { dg -> protect(dg) }
         )
+        resolver.setUnderlyingNetworkProvider { WifiProfileMonitor.getActiveUnderlyingNetwork(this) }
+        WhitelistCidrCache.ensureLoaded(this)
         currentSettings = AppSettings.load(this)
         resolver.updatePinnedRoutes(AppSettings.loadRankedRoutes(this))
     }
@@ -200,6 +206,20 @@ class SmartDnsVpnService : VpnService() {
             }
             AppSettings.logW("VPN", "Белый список включён, но ни одного установленного приложения не найдено — пропускаю весь трафик")
         }
+        if (cfg.plusBypassRuApps) {
+            var ruBypassed = 0
+            for (pkg in RuAppBypassCatalog.RU_BYPASS_PACKAGES) {
+                if (pkg == packageName) continue
+                try {
+                    builder.addDisallowedApplication(pkg)
+                    ruBypassed++
+                } catch (_: Exception) {
+                }
+            }
+            if (ruBypassed > 0) {
+                AppSettings.logI("PLUS_RU", "Автообход РФ-банков/госсервисов: исключено $ruBypassed приложений")
+            }
+        }
         try {
             builder.addDisallowedApplication(packageName)
         } catch (_: Exception) {
@@ -289,6 +309,9 @@ class SmartDnsVpnService : VpnService() {
         startForegroundSafe()
         registerWakeAndNetworkWatchers()
         startHourlyWifiVlessSyncLoop()
+        if (cfg.plusTgWsEnabled && !TgWsPlusManager.isRunning() && TgWsPlusManager.isAvailable()) {
+            TgWsPlusManager.startAsync(this)
+        }
         if (netId.kind == ActiveNetKind.WIFI || netId.kind == ActiveNetKind.ETHERNET) {
             maybeRunHourlyWifiVlessSync()
         }
@@ -464,11 +487,13 @@ class SmartDnsVpnService : VpnService() {
             try {
                 AppSettings.logI("VLESS_SYNC", "Запуск часового фонового обновления списков БС по Wi-Fi…")
                 val sources = AppSettings.loadVlessSources(this)
+                val op = MobileOperatorProfile.resolveEffective(this, cfg.vlessOperatorCode)
                 val summary = VlessSubscriptionTester.downloadListsOnly(
                     context = this,
                     sources = sources,
                     excludeRuNodes = cfg.vlessExcludeRuNodes,
-                    preferMobileReality = cfg.vlessPreferMobileReality
+                    preferMobileReality = cfg.vlessPreferMobileReality,
+                    operator = op
                 )
                 if (summary.deduplicated > 0) {
                     // Мягко обновляем резерв в движке БЕЗ переключения текущего активного узла!
@@ -504,9 +529,10 @@ class SmartDnsVpnService : VpnService() {
      * - hev-socks5-tunnel поверх TUN (0.0.0.0/0)
      */
     private fun startSimultaneousDpiAndDns(cfg: SettingsSnapshot, gen: Int) {
+        val effectiveMtu = if (cfg.vlessEnabled) 1500 else 8500
         val builder = Builder()
-            .setSession("SmartDNS + ByeDPI")
-            .setMtu(8500)
+            .setSession(if (cfg.vlessEnabled) "SmartDNS · VLESS БС" else "SmartDNS + ByeDPI")
+            .setMtu(effectiveMtu)
             .addAddress(VIRTUAL_CLIENT_IP, 32)
             .addRoute("0.0.0.0", 0)
             .addDnsServer(VIRTUAL_DNS_1)
@@ -634,7 +660,8 @@ class SmartDnsVpnService : VpnService() {
             host = DpiProtocol.VPN_PROXY_HOST,
             port = DpiProtocol.VPN_PROXY_PORT,
             sni = cfg.dpiSni,
-            skipDesyncIpsetPath = tgIpsetPath
+            skipDesyncIpsetPath = tgIpsetPath,
+            context = this
         )
         AppSettings.logI("VPN", "Запуск режима [${cfg.activeEngineSummary()}]: proxy=$targetProxyHost:$targetProxyPort (remote=$useRemoteBridge), dnsPort=${DpiProtocol.LOCAL_SMARTDNS_PORT}, tgRelayPort=$activeTgRelayPort")
         AppSettings.logNet(this, "VPN_DPI_DNS_START")
@@ -664,10 +691,12 @@ class SmartDnsVpnService : VpnService() {
                 if (vPool.isEmpty()) {
                     val cached = AppSettings.loadVlessDownloadedCache(this)
                     if (cached.isNotEmpty()) {
+                        val effOp = MobileOperatorProfile.resolveEffective(this, cfg.vlessOperatorCode)
                         vPool = VlessCatalog.sortPool(
-                            cached.take(300),
+                            cached.take(400),
                             ru.muratoptimizer.smartdns.vless.VlessSortMode.BY_RATING,
-                            cfg.vlessPreferMobileReality
+                            cfg.vlessPreferMobileReality,
+                            effOp
                         )
                     }
                 }
@@ -739,6 +768,7 @@ class SmartDnsVpnService : VpnService() {
                 tgRelayPort = if (useVlessXray) 0 else activeTgRelayPort,
                 tunFd = dupFd,
                 skipByeDpi = useVlessXray,
+                tunMtu = effectiveMtu,
                 timeoutMs = 10_000L
             )
             try { dupFd.close() } catch (_: Exception) {}

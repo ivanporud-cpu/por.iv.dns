@@ -2,6 +2,7 @@ package ru.muratoptimizer.smartdns.dpi
 
 import android.content.Context
 import ru.muratoptimizer.smartdns.AppSettings
+import ru.muratoptimizer.smartdns.plus.PlusBlobAndFlowsealManager
 
 data class DpiSitePack(
     val id: String,
@@ -129,6 +130,16 @@ object DpiCatalog {
             id = "cloudflare_general",
             title = "Cloudflare + Торренты / Speedtest",
             assetFiles = listOf("proxytest_cloudflare.sites", "proxytest_general.sites")
+        ),
+        DpiSitePack(
+            id = "flowseal_google",
+            title = "Plus: Flowseal Google / YouTube",
+            assetFiles = listOf("proxytest_flowseal_google.sites")
+        ),
+        DpiSitePack(
+            id = "flowseal_general",
+            title = "Plus: Flowseal General (РФ)",
+            assetFiles = listOf("proxytest_flowseal_general.sites")
         )
     )
 
@@ -311,6 +322,12 @@ object DpiCatalog {
                 out.add(line.replace("{sni}", cleanSni))
             }
         }
+        if (AppSettings.load(context).plusBlobsEnabled) {
+            PlusBlobAndFlowsealManager.ensureBlobsExtracted(context)
+            for (line in PlusBlobAndFlowsealManager.PLUS_BLOB_STRATEGIES) {
+                out.add(line.replace("{sni}", cleanSni))
+            }
+        }
         if (out.isEmpty()) {
             out.add(DEFAULT_DPI_COMMAND.replace("{sni}", cleanSni))
         }
@@ -347,6 +364,14 @@ object DpiCatalog {
             )
             set.addAll(balanced)
             return set.toList()
+        }
+        if (pack.id == "flowseal_google") {
+            val loaded = PlusBlobAndFlowsealManager.loadFlowsealDomains(context, "google", maxSites)
+            if (loaded.isNotEmpty()) return loaded
+        }
+        if (pack.id == "flowseal_general") {
+            val loaded = PlusBlobAndFlowsealManager.loadFlowsealDomains(context, "general", maxSites)
+            if (loaded.isNotEmpty()) return loaded
         }
 
         for (file in pack.assetFiles) {
@@ -396,10 +421,14 @@ object DpiCatalog {
         host: String,
         port: Int,
         sni: String = DEFAULT_DPI_SNI,
-        skipDesyncIpsetPath: String? = null
+        skipDesyncIpsetPath: String? = null,
+        context: Context? = null
     ): Array<String> {
         val cleanSni = sni.trim().ifEmpty { DEFAULT_DPI_SNI }
-        val expanded = command.trim().replace("{sni}", cleanSni)
+        var expanded = command.trim().replace("{sni}", cleanSni)
+        if (context != null && expanded.contains("{blob:", ignoreCase = true)) {
+            expanded = PlusBlobAndFlowsealManager.expandBlobPlaceholders(context, expanded)
+        }
         val blacklist = setOf("--help", "--version", "-h", "-v", "-D", "--daemon")
         val tokens = shellSplit(expanded)
             .dropWhile { !it.startsWith("-") }

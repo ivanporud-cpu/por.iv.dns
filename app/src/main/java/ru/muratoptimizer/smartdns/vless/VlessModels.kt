@@ -46,8 +46,16 @@ data class VlessSubSource(
     val url: String,
     val category: String = "Whitelist",
     val enabled: Boolean = true,
-    val isCustom: Boolean = false
+    val isCustom: Boolean = false,
+    val operators: Set<String> = emptySet() // пусто = все операторы; иначе коды mts/megafon/beeline/tele2/yota
 ) {
+    fun matchesOperator(op: MobileOperatorProfile): Boolean {
+        if (isCustom || op == MobileOperatorProfile.ALL || op == MobileOperatorProfile.AUTO || operators.isEmpty()) {
+            return true
+        }
+        return op.code in operators
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("name", name)
@@ -55,6 +63,7 @@ data class VlessSubSource(
         put("cat", category)
         put("en", enabled)
         put("cust", isCustom)
+        put("ops", operators.joinToString(","))
     }
 
     companion object {
@@ -62,13 +71,16 @@ data class VlessSubSource(
             val id = o.optString("id", "").trim()
             val url = o.optString("url", "").trim()
             if (id.isEmpty() || url.isEmpty()) return null
+            val opsRaw = o.optString("ops", "").trim()
+            val ops = if (opsRaw.isEmpty()) emptySet() else opsRaw.split(',').map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
             return VlessSubSource(
                 id = id,
                 name = o.optString("name", id).ifBlank { id },
                 url = url,
                 category = o.optString("cat", "Whitelist"),
                 enabled = o.optBoolean("en", true),
-                isCustom = o.optBoolean("cust", false)
+                isCustom = o.optBoolean("cust", false),
+                operators = ops
             )
         }
     }

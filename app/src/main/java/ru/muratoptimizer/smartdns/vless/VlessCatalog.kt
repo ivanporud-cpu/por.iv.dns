@@ -16,114 +16,161 @@ object VlessCatalog {
             name = "zieng2/wl — Mirror hub.mos.ru (работает в БС РФ)",
             url = "https://hub.mos.ru/zieng2/wl/raw/main/list_universal.txt",
             category = "Белые списки (РФ зеркало)",
-            enabled = true
+            enabled = true,
+            operators = emptySet()
         ),
         VlessSubSource(
             id = "zieng2_gitverse",
             name = "zieng2/wl — Mirror gitverse.ru (работает в БС РФ)",
             url = "https://gitverse.ru/api/repos/zieng2/wl/raw/branch/master/list_universal.txt",
             category = "Белые списки (РФ зеркало)",
-            enabled = true
+            enabled = true,
+            operators = emptySet()
         ),
         VlessSubSource(
             id = "zieng2_github",
             name = "zieng2/wl — vless_universal (GitHub)",
             url = "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
             category = "Белые списки",
-            enabled = true
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "zieng2_codeberg",
+            name = "zieng2/wl — Mirror Codeberg",
+            url = "https://codeberg.org/zieng2/wl/raw/branch/main/vless_universal.txt",
+            category = "Белые списки (зеркало)",
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "zieng2_gitlab",
+            name = "zieng2/wl — Mirror GitLab",
+            url = "https://gitlab.com/zieng2/wl/raw/main/vless_universal.txt",
+            category = "Белые списки (зеркало)",
+            enabled = true,
+            operators = emptySet()
         ),
         VlessSubSource(
             id = "zieng2_lite",
-            name = "zieng2/wl — vless_lite (лёгкий БС)",
+            name = "zieng2/wl — vless_lite (лёгкий БС: МТС/Т2/Yota)",
             url = "https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt",
             category = "Белые списки",
-            enabled = true
+            enabled = true,
+            operators = setOf("mts", "tele2", "yota", "megafon")
         ),
         VlessSubSource(
             id = "wlunlocker_wl_all",
             name = "wlunlocker — Whitelist ALL (CIDR+SNI)",
             url = "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_all.txt",
             category = "Белые списки",
-            enabled = true
-        ),
-        VlessSubSource(
-            id = "wlunlocker_bl_mobile",
-            name = "wlunlocker — Blacklist VPN #1 (Мобильный/ТСПУ)",
-            url = "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/blacklist_vpn1.txt",
-            category = "Мобильный обход",
-            enabled = true
+            enabled = true,
+            operators = emptySet()
         ),
         VlessSubSource(
             id = "wlunlocker_cidr1",
-            name = "wlunlocker — Whitelist CIDR 1 RU",
+            name = "wlunlocker — Whitelist CIDR 1 RU (МТС/МегаФон/Т2/Yota)",
             url = "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr1_ru.txt",
-            category = "Белые списки",
-            enabled = true
+            category = "CIDR РФ",
+            enabled = true,
+            operators = setOf("mts", "megafon", "tele2", "yota")
         ),
         VlessSubSource(
             id = "wlunlocker_cidr2",
-            name = "wlunlocker — Whitelist CIDR 2 RU",
+            name = "wlunlocker — Whitelist CIDR 2 RU (строгий БС Т2/Yota/МТС)",
             url = "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr2_ru.txt",
-            category = "Белые списки",
-            enabled = false
+            category = "CIDR РФ",
+            enabled = true,
+            operators = setOf("mts", "tele2", "yota")
         ),
         VlessSubSource(
             id = "wlunlocker_cidr3_eu",
-            name = "wlunlocker — Whitelist CIDR 3 EU",
+            name = "wlunlocker — Whitelist CIDR 3 EU (Билайн/МегаФон)",
             url = "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr3_eu.txt",
-            category = "Белые списки",
-            enabled = true
+            category = "CIDR EU",
+            enabled = true,
+            operators = setOf("beeline", "megafon", "mts")
+        ),
+        VlessSubSource(
+            id = "wlunlocker_bl_mobile",
+            name = "wlunlocker — Blacklist VPN #1 (Билайн/МегаФон/ТСПУ)",
+            url = "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/blacklist_vpn1.txt",
+            category = "Мобильный обход",
+            enabled = true,
+            operators = setOf("beeline", "megafon")
         ),
         VlessSubSource(
             id = "subzio_wl_collection",
             name = "Subzio — WHITE_LIST_PROXY_COLLECTION (72ч, без РФ, AI)",
             url = "https://raw.githubusercontent.com/Subzio/subzio/main/WHITE_LIST_PROXY_COLLECTION.txt",
             category = "Белые списки / LTE",
-            enabled = true
+            enabled = true,
+            operators = emptySet()
         ),
         VlessSubSource(
             id = "subzio_xhttp",
-            name = "Subzio — XHTTP (оптимизировано для LTE)",
+            name = "Subzio — XHTTP (оптимизировано для LTE МТС/МегаФон/Т2/Yota)",
             url = "https://raw.githubusercontent.com/Subzio/subzio/main/XHTTP.txt",
             category = "LTE XHTTP",
-            enabled = true
+            enabled = true,
+            operators = setOf("mts", "megafon", "tele2", "yota", "beeline")
         ),
         VlessSubSource(
             id = "igareck_wl_reality_mobile",
             name = "igareck — VLESS Reality White-Lists Mobile РФ",
             url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
             category = "Reality БС Mobile",
-            enabled = true
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "igareck_wl_reality_gitlab",
+            name = "igareck — Reality Mobile РФ (GitLab зеркало)",
+            url = "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+            category = "Reality БС зеркало",
+            enabled = true,
+            operators = emptySet()
         ),
         VlessSubSource(
             id = "igareck_white_sni",
-            name = "igareck — WHITE-SNI-RU-all",
+            name = "igareck — WHITE-SNI-RU-all (Билайн/МТС/МегаФон)",
             url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-SNI-RU-all.txt",
-            category = "Белые списки",
-            enabled = true
+            category = "Белые SNI",
+            enabled = true,
+            operators = setOf("beeline", "mts", "megafon")
         ),
         VlessSubSource(
             id = "igareck_black_mobile",
             name = "igareck — BLACK_VLESS_RUS_mobile",
             url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
             category = "Мобильный обход",
-            enabled = true
+            enabled = true,
+            operators = setOf("beeline", "megafon")
         ),
         VlessSubSource(
             id = "byewhitelists2",
             name = "ByeWhiteLists2 — Коллекция обхода БС",
             url = "https://raw.githubusercontent.com/ByeWhiteLists/ByeWhiteLists2/main/ByeWhiteLists2.txt",
             category = "Белые списки",
-            enabled = true
+            enabled = true,
+            operators = emptySet()
         ),
         VlessSubSource(
-            id = "avencores_goida_1",
-            name = "AvenCores/goida-vpn-configs #1",
-            url = "https://raw.githubusercontent.com/AvenCores/goida-vpn-configs/main/githubmirror/1.txt",
-            category = "Мобильный обход",
-            enabled = false
+            id = "hardvpn_wl_all",
+            name = "HardVPN — WHITELIST-ALL (VLESS Reality)",
+            url = "https://raw.githubusercontent.com/ksenkovsolo/HardVPN-bypass-WhiteLists-/main/WHITELIST-ALL.txt",
+            category = "Reality БС",
+            enabled = true,
+            operators = setOf("mts", "megafon", "tele2", "yota")
         )
     )
+
+    fun sourcesForOperator(allSources: List<VlessSubSource>, operator: MobileOperatorProfile): List<VlessSubSource> {
+        val enabled = allSources.filter { it.enabled && it.url.isNotBlank() }
+        if (operator == MobileOperatorProfile.ALL || operator == MobileOperatorProfile.AUTO) return enabled
+        val matched = enabled.filter { it.matchesOperator(operator) }
+        return if (matched.isNotEmpty()) matched else enabled
+    }
 
     fun normalizeSubscriptionUrl(raw: String): String {
         val s = raw.trim()
@@ -379,22 +426,43 @@ object VlessCatalog {
         return VlessTier.TROJAN_OTHER
     }
 
-    fun computeScore(node: VlessNode, preferMobileReality: Boolean): Int {
-        if (!node.ok && node.effectivePingMs() >= 9000) return -10000
+    fun computeScore(
+        node: VlessNode,
+        preferMobileReality: Boolean,
+        operator: MobileOperatorProfile = MobileOperatorProfile.ALL
+    ): Int {
         val ping = node.effectivePingMs().coerceIn(10, 5000)
-        val pingPoints = ((3500 - ping).coerceAtLeast(0)) / 4
+        val hasMeasuredPing = node.ok || node.effectivePingMs() < 9000
+        val pingPoints = if (hasMeasuredPing) ((3500 - ping).coerceAtLeast(0)) / 4 else 0
         val coveragePoints = node.passedTargets * 320
-        val tierPoints = if (preferMobileReality) node.tier.scoreBonus else (if (node.tier.isNakedTls443) -40 else 100)
-        val realVerifiedBonus = if (node.realPingMs in 1..8999) 400 else 0
-        return realVerifiedBonus + coveragePoints + tierPoints + pingPoints
+        val baseTier = if (preferMobileReality) node.tier.scoreBonus else (if (node.tier.isNakedTls443) -40 else 100)
+        val opTierDelta = when (node.tier) {
+            VlessTier.REALITY_VISION -> operator.realityVisionBonusDelta
+            VlessTier.XHTTP_LTE -> operator.xhttpBonusDelta
+            VlessTier.WS_GRPC_TLS -> operator.wsBonusDelta
+            else -> 0
+        }
+        val effSni = node.sni.ifBlank { node.hostHeader }
+        val sniBonus = when {
+            MobileOperatorProfile.matchesOperatorSni(effSni, operator) -> 220
+            WhitelistCidrCache.isWhitelistedSni(effSni) -> 140
+            effSni.endsWith(".ru", ignoreCase = true) -> 70
+            else -> 0
+        }
+        val cidrBonus = if (WhitelistCidrCache.isWhitelistedIp(node.host)) {
+            if (operator.preferRussianCidr) 360 else 200
+        } else 0
+        val realVerifiedBonus = if (node.realPingMs in 1..8999) 450 else 0
+        return realVerifiedBonus + coveragePoints + baseTier + opTierDelta + sniBonus + cidrBonus + pingPoints
     }
 
     fun sortPool(
         nodes: List<VlessNode>,
         sortMode: VlessSortMode,
-        preferMobileReality: Boolean
+        preferMobileReality: Boolean,
+        operator: MobileOperatorProfile = MobileOperatorProfile.ALL
     ): List<VlessNode> {
-        val rescored = nodes.map { it.copy(score = computeScore(it, preferMobileReality)) }
+        val rescored = nodes.map { it.copy(score = computeScore(it, preferMobileReality, operator)) }
         return when (sortMode) {
             VlessSortMode.BY_RATING -> rescored.sortedWith(
                 compareByDescending<VlessNode> { it.ok }
@@ -444,34 +512,40 @@ object VlessCatalog {
         "domain:max.ru",
         "domain:rutube.ru",
         "domain:2gis.ru",
-        "domain:mos.ru"
+        "domain:mos.ru",
+        "domain:mts.ru",
+        "domain:megafon.ru",
+        "domain:beeline.ru",
+        "domain:t2.ru",
+        "domain:tele2.ru",
+        "domain:yota.ru",
+        "domain:dzen.ru",
+        "domain:tbank.ru",
+        "domain:alfabank.ru",
+        "domain:vtb.ru",
+        "domain:nalog.gov.ru"
     )
 
     fun buildSingleRunConfigJson(
         node: VlessNode,
         socksPort: Int = LOCAL_VLESS_SOCKS_PORT,
         bypassRuDirect: Boolean = true,
-        systemDnsIps: List<String> = emptyList()
+        systemDnsIps: List<String> = emptyList(),
+        localNativeDnsPort: Int = 1053
     ): String {
         val root = JSONObject()
         root.put("log", JSONObject().put("loglevel", "warning"))
 
-        // Реальные IPv4 DNS мобильного оператора / Wi-Fi из LinkProperties + 77.88.8.8 в запас
         val cleanDirectDns = systemDnsIps
             .map { it.trim() }
             .filter { isIpv4(it) && !it.startsWith("127.") && it != "10.215.0.2" && it != "10.215.0.3" }
             .distinct()
-        val directDnsList = if (cleanDirectDns.isNotEmpty()) {
-            (cleanDirectDns + "77.88.8.8").distinct().take(3)
-        } else {
-            listOf("77.88.8.8", "77.88.8.1")
-        }
 
         val dnsServers = JSONArray()
 
-        // 1. Домены самого VLESS-сервера (если задан доменом) + все российские/белосписочные домены
-        //    резолвятся СТРОГО напрямую через DNS оператора (skipFallback=true),
-        //    поэтому .ru / VK / Госуслуги / Яндекс / банки открываются ВСЕГДА, даже если VLESS-узел переподключается!
+        // 1. Хост VLESS-сервера + (если включено) российские/белосписочные домены резолвим через
+        //    наш локальный мост 127.0.0.1:1053 (SmartDnsLocalDnsServer -> Android Network.getAllByName),
+        //    который работает напрямую через netd мобильного оператора на IPv4, IPv6-only и 464XLAT!
         val directDomainsArr = JSONArray()
         if (!isIpv4(node.host) && !node.host.contains(':')) {
             directDomainsArr.put("full:${node.host}")
@@ -482,7 +556,15 @@ object VlessCatalog {
             }
         }
         if (directDomainsArr.length() > 0) {
-            for (dIp in directDnsList) {
+            dnsServers.put(
+                JSONObject().apply {
+                    put("address", "127.0.0.1")
+                    put("port", localNativeDnsPort)
+                    put("domains", directDomainsArr)
+                    put("skipFallback", true)
+                }
+            )
+            for (dIp in cleanDirectDns.take(1)) {
                 dnsServers.put(
                     JSONObject().apply {
                         put("address", dIp)
@@ -494,16 +576,17 @@ object VlessCatalog {
             }
         }
 
-        // 2. Все зарубежные домены резолвим по TCP (tcp://1.1.1.1 и tcp://8.8.8.8) через VLESS-туннель!
-        //    DNS-over-TCP работает поверх 100% VLESS-транспортов (Reality, XHTTP, WS, gRPC),
-        //    даже если бесплатный сервер режет или не пробрасывает UDP:53!
+        // 2. Все зарубежные домены — DNS-over-TCP через VLESS-туннель (работает на 100% Reality/XHTTP/WS без UDP:53!)
         dnsServers.put("tcp://1.1.1.1")
         dnsServers.put("tcp://8.8.8.8")
 
-        // 3. Финальный запасной DNS — прямой DNS оператора (если туннель временно недоступен)
-        for (dIp in directDnsList.take(1)) {
-            dnsServers.put(dIp)
-        }
+        // 3. Гарантированный локальный запасной резолвер (нативный DNS оператора через 127.0.0.1:1053)
+        dnsServers.put(
+            JSONObject().apply {
+                put("address", "127.0.0.1")
+                put("port", localNativeDnsPort)
+            }
+        )
 
         root.put(
             "dns",
@@ -542,7 +625,13 @@ object VlessCatalog {
 
         val outbounds = JSONArray()
         outbounds.put(buildOutboundJson(node, "proxy"))
-        outbounds.put(JSONObject().apply { put("tag", "dns-out"); put("protocol", "dns") })
+        outbounds.put(
+            JSONObject().apply {
+                put("tag", "dns-out")
+                put("protocol", "dns")
+                put("settings", JSONObject().put("nonIPQuery", "drop"))
+            }
+        )
         outbounds.put(
             JSONObject().apply {
                 put("tag", "direct")
@@ -562,16 +651,16 @@ object VlessCatalog {
                 put("outboundTag", "dns-out")
             }
         )
-        // Прямой выход к DNS оператора связи и Yandex DNS (чтобы резолв .ru и домена VLESS никогда не уходил в proxy!)
-        val directDnsCidrs = JSONArray()
-        for (dIp in (directDnsList + listOf("77.88.8.8", "77.88.8.1")).distinct()) {
+        // Прямой доступ к нашему локальному DNS-мосту 127.0.0.1:1053 и DNS оператора
+        val directDnsCidrs = JSONArray().put("127.0.0.1/32")
+        for (dIp in (cleanDirectDns + listOf("77.88.8.8", "77.88.8.1")).distinct()) {
             directDnsCidrs.put("$dIp/32")
         }
         rules.put(
             JSONObject().apply {
                 put("type", "field")
                 put("ip", directDnsCidrs)
-                put("port", "53")
+                put("port", "53,$localNativeDnsPort")
                 put("outboundTag", "direct")
             }
         )
@@ -590,7 +679,6 @@ object VlessCatalog {
                 put("outboundTag", "direct")
             }
         )
-        // Все российские и белосписочные домены (VK, Яндекс, Госуслуги, банки, маркетплейсы) — напрямую мимо прокси!
         if (bypassRuDirect) {
             val ruDomainArr = JSONArray()
             for (pat in RU_WHITELIST_DOMAIN_PATTERNS) ruDomainArr.put(pat)
@@ -762,7 +850,7 @@ object VlessCatalog {
             val tls = JSONObject().apply {
                 put("serverName", effectiveSni)
                 put("fingerprint", effectiveFp)
-                put("allowInsecure", false)
+                put("allowInsecure", true)
             }
             if (node.alpn.isNotEmpty()) {
                 val arr = JSONArray()

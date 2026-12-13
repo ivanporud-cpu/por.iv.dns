@@ -346,7 +346,8 @@ object YoutubeVideoProber {
             command = command,
             host = TEST_HOST,
             port = TEST_PORT,
-            sni = sni
+            sni = sni,
+            context = context
         )
         val client = DpiNativeClient(context, DpiTestProxyService::class.java, ":native_test")
         try {
@@ -572,7 +573,8 @@ object YoutubeVideoProber {
             command = command,
             host = TEST_HOST,
             port = TEST_PORT,
-            sni = sni
+            sni = sni,
+            context = context
         )
         val client = DpiNativeClient(context, DpiTestProxyService::class.java, ":native_test")
         try {

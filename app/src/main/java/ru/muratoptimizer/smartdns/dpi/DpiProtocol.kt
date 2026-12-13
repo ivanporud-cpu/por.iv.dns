@@ -19,6 +19,7 @@ object DpiProtocol {
     const val KEY_TUN_FD = "tun_fd"
     const val KEY_ERROR = "error"
     const val KEY_SKIP_BYEDPI = "skip_byedpi"
+    const val KEY_TUN_MTU = "tun_mtu"
 
     const val VPN_PROXY_HOST = "127.0.0.1"
     const val VPN_PROXY_PORT = 1080
