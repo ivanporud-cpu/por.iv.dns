@@ -7,9 +7,12 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.RuntimeShader
+import android.os.Build
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.View
+import androidx.annotation.RequiresApi
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -21,12 +24,10 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Оптимизированный нативный рендерер водных катафотов с эффектом магнита кинескопа,
- * живой градиентной рамкой и реакцией на прикосновение.
- * Оптимизации v2.8.7:
- * - Шаг сетки увеличен в 2 раза (в 4 раза меньше точек на кадр)
- * - Частота кадров ограничена ~30 FPS (33 мс)
- * - Таблица синусов (LUT 512) и быстрая математика без Math.pow внутри цикла
+ * Гибридный рендерер водных катафотов с эффектом магнита кинескопа,
+ * живой градиентной рамкой и реакцией на прикосновение (v2.9.0):
+ * - Android 13+ (API 33+): аппаратный GPU-шейдер AGSL (RuntimeShader) — 60 FPS, мелкая сетка 2.8dp, <1% CPU.
+ * - Android 7-12 (API 24-32) и фолбэк: оптимизированный Canvas с LUT-512 и ограничением 30 FPS.
  */
 class CatafoteWaveView @JvmOverloads constructor(
     context: Context,
@@ -62,6 +63,20 @@ class CatafoteWaveView @JvmOverloads constructor(
     private val clipPath = Path()
     private val boundsRect = RectF()
     private val ripples = ArrayList<Ripple>(4)
+
+    // Изолированный GPU-рендерер для Android 13+ (безопасен на API 24-32 — класс не загружается до проверки SDK_INT)
+    private var agslRenderer: AgslRenderer? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        try {
+            AgslRenderer()
+        } catch (_: Throwable) {
+            null
+        }
+    } else {
+        null
+    }
+
+    val isGpuShaderActive: Boolean
+        get() = agslRenderer != null && isHardwareAccelerated
 
     var mode: Mode = Mode.IDLE
         set(value) {
@@ -107,6 +122,15 @@ class CatafoteWaveView @JvmOverloads constructor(
         animActive = active
         removeCallbacks(frameTick)
         if (active && isAttachedToWindow && visibility == VISIBLE && mode != Mode.IDLE) {
+            scheduleNextFrame()
+        }
+    }
+
+    private fun scheduleNextFrame() {
+        if (isGpuShaderActive) {
+            postInvalidateOnAnimation()
+        } else {
+            removeCallbacks(frameTick)
             postOnAnimationDelayed(frameTick, FRAME_INTERVAL_MS)
         }
     }
@@ -115,7 +139,7 @@ class CatafoteWaveView @JvmOverloads constructor(
         super.onAttachedToWindow()
         animActive = (visibility == VISIBLE && mode != Mode.IDLE)
         removeCallbacks(frameTick)
-        if (animActive) postOnAnimationDelayed(frameTick, FRAME_INTERVAL_MS)
+        if (animActive) scheduleNextFrame()
     }
 
     override fun onDetachedFromWindow() {
@@ -128,7 +152,7 @@ class CatafoteWaveView @JvmOverloads constructor(
         super.onVisibilityChanged(changedView, visibility)
         removeCallbacks(frameTick)
         animActive = (visibility == VISIBLE && isAttachedToWindow && mode != Mode.IDLE)
-        if (animActive) postOnAnimationDelayed(frameTick, FRAME_INTERVAL_MS)
+        if (animActive) scheduleNextFrame()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -137,7 +161,9 @@ class CatafoteWaveView @JvmOverloads constructor(
         val rPx = cornerRadiusDp * density
         clipPath.reset()
         clipPath.addRoundRect(boundsRect, rPx, rPx, Path.Direction.CW)
-        rebuildBorderPoints(w.toFloat(), h.toFloat(), rPx, max(1f, 1.0f * density))
+        if (agslRenderer == null) {
+            rebuildBorderPoints(w.toFloat(), h.toFloat(), rPx, max(1f, 1.0f * density))
+        }
     }
 
     private fun rebuildBorderPoints(w: Float, h: Float, rPx: Float, bw: Float) {
@@ -190,7 +216,8 @@ class CatafoteWaveView @JvmOverloads constructor(
         val t = sec * SPEED + phaseOffset
 
         if (isPowerButton) {
-            powerBlend += (targetPowerBlend - powerBlend) * 0.20f
+            val blendRate = if (isGpuShaderActive) 0.12f else 0.20f
+            powerBlend += (targetPowerBlend - powerBlend) * blendRate
         }
 
         val intensityMul = when (mode) {
@@ -205,6 +232,46 @@ class CatafoteWaveView @JvmOverloads constructor(
             Mode.IDLE -> 0.35f
         }
 
+        // Очищаем истекшие круги от нажатия
+        var ri = ripples.size - 1
+        while (ri >= 0) {
+            if ((nowMs - ripples[ri].t0Ms) > 2100L) {
+                ripples.removeAt(ri)
+            }
+            ri--
+        }
+
+        // 1) Аппаратный GPU-путь (Android 13+ AGSL RuntimeShader — 60 FPS, мелкая сетка 2.8dp)
+        val gpu = agslRenderer
+        if (gpu != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && canvas.isHardwareAccelerated) {
+            try {
+                gpu.draw(
+                    canvas = canvas,
+                    bounds = boundsRect,
+                    w = w,
+                    h = h,
+                    density = density,
+                    t = t,
+                    nowMs = nowMs,
+                    mode = mode,
+                    isPower = isPowerButton,
+                    powerBlend = powerBlend,
+                    intensityMul = intensityMul,
+                    cornerRadiusPx = cornerRadiusDp * density,
+                    ripples = ripples
+                )
+                if (animActive && mode != Mode.IDLE && isAttachedToWindow && visibility == VISIBLE) {
+                    postInvalidateOnAnimation()
+                }
+                return
+            } catch (_: Throwable) {
+                // Если драйвер устройства отклонил шейдер — бесшовно откатываемся на CPU LUT Canvas
+                agslRenderer = null
+                rebuildBorderPoints(w, h, cornerRadiusDp * density, max(1f, 1.0f * density))
+            }
+        }
+
+        // 2) Оптимизированный CPU-путь (Android 7-12 или программный Canvas — 30 FPS, LUT-512)
         val save = canvas.save()
         canvas.clipPath(clipPath)
 
@@ -235,8 +302,229 @@ class CatafoteWaveView @JvmOverloads constructor(
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private class AgslRenderer {
+        private val shader = RuntimeShader(AGSL_SOURCE)
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.shader = this@AgslRenderer.shader
+        }
+
+        fun draw(
+            canvas: Canvas,
+            bounds: RectF,
+            w: Float,
+            h: Float,
+            density: Float,
+            t: Float,
+            nowMs: Long,
+            mode: Mode,
+            isPower: Boolean,
+            powerBlend: Float,
+            intensityMul: Float,
+            cornerRadiusPx: Float,
+            ripples: List<Ripple>
+        ) {
+            val darkR: Float; val darkG: Float; val darkB: Float
+            val baseR: Float; val baseG: Float; val baseB: Float
+
+            if (isPower) {
+                darkR = lerp(24f, 5f, powerBlend)
+                darkG = lerp(7f, 24f, powerBlend)
+                darkB = lerp(13f, 20f, powerBlend)
+                baseR = lerp(244f, 34f, powerBlend)
+                baseG = lerp(63f, 211f, powerBlend)
+                baseB = lerp(82f, 153f, powerBlend)
+            } else {
+                when (mode) {
+                    Mode.POWER_ON, Mode.OK -> {
+                        darkR = 5f; darkG = 22f; darkB = 18f
+                        baseR = 34f; baseG = 211f; baseB = 153f
+                    }
+                    Mode.LOADING -> {
+                        darkR = 8f; darkG = 18f; darkB = 34f
+                        baseR = 56f; baseG = 189f; baseB = 248f
+                    }
+                    Mode.AMBER -> {
+                        darkR = 26f; darkG = 18f; darkB = 8f
+                        baseR = 251f; baseG = 191f; baseB = 36f
+                    }
+                    Mode.POWER_OFF, Mode.FAIL -> {
+                        darkR = 28f; darkG = 7f; darkB = 13f
+                        baseR = 248f; baseG = 84f; baseB = 96f
+                    }
+                    Mode.IDLE -> {
+                        darkR = 14f; darkG = 24f; darkB = 42f
+                        baseR = 45f; baseG = 74f; baseB = 112f
+                    }
+                }
+            }
+
+            // На GPU возвращаем ту самую мелкую премиальную сетку (2.8dp на кнопке, 2.6dp на плитках)
+            val stepPx = max(5.2f, (if (isPower) 2.8f else 2.6f) * density)
+            val borderPx = max(1.2f, 1.0f * density)
+
+            shader.setFloatUniform("uRes", w, h)
+            shader.setFloatUniform("uTime", t)
+            shader.setFloatUniform("uDark", darkR / 255f, darkG / 255f, darkB / 255f)
+            shader.setFloatUniform("uBase", baseR / 255f, baseG / 255f, baseB / 255f)
+            shader.setFloatUniform("uIntensity", intensityMul)
+            shader.setFloatUniform("uStep", stepPx)
+            shader.setFloatUniform("uCornerRadius", cornerRadiusPx)
+            shader.setFloatUniform("uBorderWidth", borderPx)
+            shader.setFloatUniform("uDensity", density)
+
+            fun bindRipple(uName: String, idx: Int) {
+                if (idx < ripples.size) {
+                    val rp = ripples[idx]
+                    val age = (nowMs - rp.t0Ms) * 0.001f
+                    shader.setFloatUniform(uName, rp.x, rp.y, age, rp.strength)
+                } else {
+                    shader.setFloatUniform(uName, 0f, 0f, -1f, 0f)
+                }
+            }
+            bindRipple("uR0", 0)
+            bindRipple("uR1", 1)
+            bindRipple("uR2", 2)
+            bindRipple("uR3", 3)
+
+            canvas.drawRoundRect(bounds, cornerRadiusPx, cornerRadiusPx, paint)
+        }
+
+        companion object {
+            private const val AGSL_SOURCE = """
+                uniform float2 uRes;
+                uniform float uTime;
+                uniform float3 uDark;
+                uniform float3 uBase;
+                uniform float uIntensity;
+                uniform float uStep;
+                uniform float uCornerRadius;
+                uniform float uBorderWidth;
+                uniform float uDensity;
+                uniform float4 uR0;
+                uniform float4 uR1;
+                uniform float4 uR2;
+                uniform float4 uR3;
+
+                float waterWave(float2 p) {
+                    float nx = p.x / max(uRes.x, 120.0);
+                    float ny = p.y / max(uRes.y, 60.0);
+                    float a = sin(nx * 3.4 - uTime * 1.25 + sin(ny * 2.6 + uTime * 0.75) * 0.85);
+                    float b = sin((nx * 2.1 + ny * 3.2) + uTime * 0.95 + cos(nx * 2.5 - uTime * 0.6) * 0.6);
+                    float c = cos((nx * 4.6 - ny * 2.4) - uTime * 1.1);
+                    float v = clamp((a * 0.46 + b * 0.34 + c * 0.20) * 0.5 + 0.5, 0.0, 1.0);
+                    return pow(v, 1.45);
+                }
+
+                float singleRipple(float2 p, float4 rp) {
+                    if (rp.z < 0.0 || rp.z > 2.0) return 0.0;
+                    float dist = length(p - rp.xy);
+                    float speedPx = 190.0 * uDensity;
+                    float sigma = 24.0 * uDensity;
+                    float band = dist - rp.z * speedPx;
+                    float env = exp(-(band * band) / (2.0 * sigma * sigma)) * exp(-rp.z * 1.35);
+                    float freq = 0.16 / max(1.0, uDensity * 0.7);
+                    return env * cos(band * freq) * rp.w * 0.85;
+                }
+
+                float totalRipple(float2 p) {
+                    return singleRipple(p, uR0) + singleRipple(p, uR1) + singleRipple(p, uR2) + singleRipple(p, uR3);
+                }
+
+                float3 crtRainbow(float phase) {
+                    return float3(
+                        sin(phase) * 0.5 + 0.5,
+                        sin(phase + 2.0944) * 0.5 + 0.5,
+                        sin(phase + 4.1888) * 0.5 + 0.5
+                    );
+                }
+
+                float3 evalColor(float2 p, float energy, float colIdx, float rowIdx, float useTriad) {
+                    float whiteMix = pow(energy, 1.8);
+                    float3 c = mix(mix(uDark, uBase, energy), float3(1.0), whiteMix);
+
+                    float distFromCrest = pow(1.0 - energy, 1.05);
+                    float visGate = min(1.0, energy * 2.8 + 0.28);
+                    float mag = distFromCrest * visGate;
+
+                    float nx = p.x / max(uRes.x, 120.0);
+                    float ny = p.y / max(uRes.y, 60.0);
+                    float magPhase = nx * 6.8 - ny * 4.9 + uTime * 0.85 + (1.0 - energy) * 4.2;
+                    c = mix(c, crtRainbow(magPhase), mag * 0.78);
+
+                    if (useTriad > 0.5) {
+                        float triad = mod(mod(colIdx + rowIdx * 2.0, 3.0) + 3.0, 3.0);
+                        float boost = mag * 0.45;
+                        if (triad < 0.5) {
+                            c.r += boost;
+                            c.b -= boost * 0.3;
+                        } else if (triad < 1.5) {
+                            c.g += boost;
+                            c.r -= boost * 0.3;
+                        } else {
+                            c.b += boost;
+                            c.g -= boost * 0.3;
+                        }
+                    }
+                    return clamp(c, 0.0, 1.0);
+                }
+
+                float sdRoundedBox(float2 p, float2 b, float r) {
+                    float2 q = abs(p) - b + float2(r);
+                    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+                }
+
+                half4 main(float2 fragCoord) {
+                    float bgAlpha = 0.93 * uIntensity;
+                    float3 outRgb = uDark;
+                    float outAlpha = bgAlpha;
+
+                    // Сотовая сетка мелких кружков (O(1) на пиксель, без циклов по всей кнопке)
+                    float rowH = uStep * 0.88;
+                    float baseRow = floor(fragCoord.y / rowH + 0.5);
+
+                    for (int dr = -1; dr <= 1; dr++) {
+                        float row = baseRow + float(dr);
+                        float yCenter = row * rowH;
+                        float xOff = mod(abs(row), 2.0) >= 0.5 ? (uStep * 0.5) : 0.0;
+                        float col = floor((fragCoord.x - xOff) / uStep + 0.5);
+                        float2 center = float2(col * uStep + xOff, yCenter);
+
+                        float energy = clamp(waterWave(center) + totalRipple(center), 0.0, 1.0) * uIntensity;
+                        float radius = uStep * (0.11 + energy * 0.37);
+                        float d = length(fragCoord - center);
+                        float aa = 0.75;
+                        float cov = 1.0 - smoothstep(radius - aa, radius + aa, d);
+                        if (cov > 0.001) {
+                            float3 dotRgb = evalColor(center, energy, col, row, 1.0);
+                            float dotA = (0.28 + energy * 0.72) * uIntensity * cov;
+                            outRgb = mix(outRgb, dotRgb, dotA);
+                            outAlpha = max(outAlpha, dotA);
+                        }
+                    }
+
+                    // Живая градиентная рамка 1.0dp, подстраивающаяся под цвет ближайших кружков
+                    float rClamped = min(uCornerRadius, min(uRes.x, uRes.y) * 0.5);
+                    float dEdge = sdRoundedBox(fragCoord - uRes * 0.5, uRes * 0.5, rClamped);
+                    float borderMask = (1.0 - smoothstep(-0.5, 0.5, dEdge)) * smoothstep(-uBorderWidth - 0.6, -uBorderWidth + 0.4, dEdge);
+                    if (borderMask > 0.001) {
+                        float2 samplePt = fragCoord + (uRes * 0.5 - fragCoord) * 0.06;
+                        float bEnergy = clamp(waterWave(samplePt) + totalRipple(samplePt), 0.0, 1.0) * uIntensity;
+                        float3 bRgb = clamp(evalColor(samplePt, bEnergy, 0.0, 0.0, 0.0) * 1.15 + 0.06, 0.0, 1.0);
+                        float bAlpha = min(1.0, (0.58 + bEnergy * 0.42) * max(0.5, uIntensity)) * borderMask;
+                        outRgb = mix(outRgb, bRgb, bAlpha);
+                        outAlpha = max(outAlpha, bAlpha);
+                    }
+
+                    // Skia ожидает premultiplied alpha
+                    return half4(half3(outRgb * outAlpha), half(outAlpha));
+                }
+            """
+        }
+    }
+
     companion object {
-        private const val FRAME_INTERVAL_MS = 33L // ~30 FPS
+        private const val FRAME_INTERVAL_MS = 33L // ~30 FPS для CPU-фолбэка
         private const val LUT_SIZE = 512
         private const val LUT_MASK = LUT_SIZE - 1
         private const val TWO_PI = (PI * 2.0).toFloat()
@@ -371,7 +659,6 @@ class CatafoteWaveView @JvmOverloads constructor(
             )
             canvas.drawRect(0f, 0f, w, h, bgPaint)
 
-            // Шаг сетки увеличен в 2 раза (6.8dp на кнопке, 6.4dp на плитках) — в 4 раза меньше точек на кадр!
             val stepPx = max(12f, (if (isPower) 6.8f else 6.4f) * density)
             val rowH = stepPx * 0.88f
             val invW = 1f / max(w, 120f)
@@ -399,7 +686,6 @@ class CatafoteWaveView @JvmOverloads constructor(
                     var g = lerp(lerp(darkG, baseG, energy), 255f, whiteMix)
                     var b = lerp(lerp(darkB, baseB, energy), 255f, whiteMix)
 
-                    // Эффект магнита кинескопа (crtMagnet=100%)
                     val distFromCrest = 1f - energy
                     val visGate = min(1f, energy * 2.8f + 0.28f)
                     val magStr = distFromCrest * visGate * CRT_MAGNET
@@ -431,7 +717,6 @@ class CatafoteWaveView @JvmOverloads constructor(
                 }
             }
 
-            // Живая градиентная рамка 1.0dp, подстраивающаяся под цвет ближайших кружков
             val nPts = borderPtsX.size
             if (nPts >= 4) {
                 borderPaint.strokeWidth = max(1.5f, 1.0f * density)
