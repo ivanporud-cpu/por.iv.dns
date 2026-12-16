@@ -1,11 +1,17 @@
 package ru.muratoptimizer.smartdns
 
 import android.content.Context
+import android.util.Base64
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import ru.muratoptimizer.smartdns.dpi.DpiCatalog
 import ru.muratoptimizer.smartdns.dpi.YoutubeVideoProber
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.URI
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 data class BotFeedSource(
@@ -63,6 +69,22 @@ object OnlineBotUpdater {
             description = "Проверенный РФ-список для приложения Gemini на Android (вкл. geller-pa, speechs3proto2)"
         ),
         BotFeedSource(
+            id = "vezlin1_antigravity",
+            title = "vezlin1: Antigravity / Cloud Code (под РФ)",
+            urls = listOf(
+                "https://raw.githubusercontent.com/vezlin1/antigravity-bypass-russia/main/configs/xray_routing_rules.json"
+            ),
+            description = "Актуальные домены Antigravity IDE, Cloud Code и новых эндпоинтов Google AI"
+        ),
+        BotFeedSource(
+            id = "geohide_google_ai",
+            title = "GeoHideDNS: Google AI / Gemini / Antigravity",
+            urls = listOf(
+                "https://raw.githubusercontent.com/Internet-Helper/GeoHideDNS/main/lists/domains-google.txt"
+            ),
+            description = "Ежедневно обновляемый список доменов Google AI / Gemini / Antigravity"
+        ),
+        BotFeedSource(
             id = "v2fly_openai",
             title = "v2fly: OpenAI / ChatGPT / LiveKit",
             urls = listOf(
@@ -71,32 +93,33 @@ object OnlineBotUpdater {
             description = "Домены ChatGPT, OpenAI API, Sora и голосового режима"
         ),
         BotFeedSource(
-            id = "itdog_openai",
-            title = "itdoginfo: OpenAI (под РФ)",
-            urls = listOf(
-                "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/openai.lst"
-            ),
-            description = "РФ-список доменов OpenAI / ChatGPT"
-        ),
-        BotFeedSource(
             id = "v2fly_anthropic",
             title = "v2fly: Anthropic / Claude",
             urls = listOf(
                 "https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/anthropic"
             ),
             description = "Актуальные домены Claude AI и Anthropic"
-        ),
-        BotFeedSource(
-            id = "itdog_anthropic",
-            title = "itdoginfo: Claude (под РФ)",
-            urls = listOf(
-                "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/anthropic.lst"
-            ),
-            description = "РФ-список доменов Anthropic / Claude"
         )
     )
 
     val SMARTDNS_BOT_SOURCES: List<BotFeedSource> = listOf(
+        BotFeedSource(
+            id = "quickdns_profiles",
+            title = "QuickDNS SmartDNS Profiles (GitHub JSON)",
+            urls = listOf(
+                "https://raw.githubusercontent.com/szanko02/QuickDNS/main/res/default_profiles.json",
+                "https://raw.githubusercontent.com/szanko02/QuickDNS/main/README.md"
+            ),
+            description = "Актуальный каталог SmartDNS (Перевал, WL DNS, WebShift, GeoHide, Comss, Malw, Xbox)"
+        ),
+        BotFeedSource(
+            id = "hb_ai_xbox",
+            title = "HB AI / Xbox SmartDNS (GitHub)",
+            urls = listOf(
+                "https://raw.githubusercontent.com/neiroseti-ai/hb-ai-xbox-dns/main/README.md"
+            ),
+            description = "Свежие SmartDNS IP и DoH для Gemini, ChatGPT, Claude, Antigravity"
+        ),
         BotFeedSource(
             id = "russia_fancy_lists",
             title = "Noktomezo/RussiaFancyLists (SmartDNS DoH)",
@@ -107,22 +130,28 @@ object OnlineBotUpdater {
             description = "Подборка рабочих SmartDNS/DoH под РФ (вкл. Cloudflare Gateway)"
         ),
         BotFeedSource(
-            id = "quickdns_ru",
-            title = "szanko02/QuickDNS (GeoHide / Comss / Malw / Xbox)",
+            id = "oneoffdallas_doh",
+            title = "oneoffdallas DoH List (GitHub)",
             urls = listOf(
-                "https://raw.githubusercontent.com/szanko02/QuickDNS/main/README.md",
-                "https://raw.githubusercontent.com/szanko02/QuickDNS/master/README.md"
+                "https://raw.githubusercontent.com/oneoffdallas/dohservers/master/list.txt"
             ),
-            description = "Регулярно обновляемый каталог DoH и SmartDNS для обхода геоблока"
+            description = "Ежедневно обновляемый список публичных DoH-резолверов"
         ),
         BotFeedSource(
-            id = "win_doh_switcher",
-            title = "hiez1337/win-doh-dns-switcher (DoH каталог)",
+            id = "crypt0rr_doh",
+            title = "crypt0rr Public DoH (GitHub)",
             urls = listOf(
-                "https://raw.githubusercontent.com/hiez1337/win-doh-dns-switcher/main/README.md",
-                "https://raw.githubusercontent.com/hiez1337/win-doh-dns-switcher/master/README.md"
+                "https://raw.githubusercontent.com/crypt0rr/public-doh-servers/main/dns.list"
             ),
-            description = "Актуальные публичные и антисанкционные DoH-серверы"
+            description = "Актуальный список публичных DoH-серверов"
+        ),
+        BotFeedSource(
+            id = "dnscrypt_v3",
+            title = "DNSCrypt Public Resolvers v3 (GitHub)",
+            urls = listOf(
+                "https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md"
+            ),
+            description = "Международный каталог DoH-резолверов (sdns://)"
         )
     )
 
@@ -189,8 +218,9 @@ object OnlineBotUpdater {
             if (line.startsWith("include:", ignoreCase = true) || line.startsWith("regexp:", ignoreCase = true) || line.startsWith("keyword:", ignoreCase = true)) {
                 continue
             }
-            // Убираем inline-комментарии и v2fly-атрибуты (@cn, @ads)
+            // Убираем inline-комментарии и v2fly-атрибуты (@cn, @ads), а также JSON-обёртки ("domain:...")
             line = line.substringBefore('#').substringBefore(" @").trim()
+            line = line.trim('[', ']', '{', '}', ',', '"', '\'', ' ')
             if (line.isEmpty()) continue
 
             // Clash / Surge формат: DOMAIN-SUFFIX,gemini.google.com
@@ -200,7 +230,7 @@ object OnlineBotUpdater {
                     line = parts[1].trim()
                 }
             }
-            // v2fly префиксы: full: / domain:
+            // v2fly / xray префиксы: full: / domain:
             if (line.startsWith("full:", ignoreCase = true)) line = line.substring(5).trim()
             if (line.startsWith("domain:", ignoreCase = true)) line = line.substring(7).trim()
             // AdGuard формат: ||example.com^
@@ -219,8 +249,13 @@ object OnlineBotUpdater {
 
             val norm = SettingsSnapshot.normalizeDomain(line)
             if (norm.length in 4..120 && domainTokenRegex.matches(norm) && norm !in skippedHosts) {
-                // Не включаем чрезмерно широкие корневые домены Google/Microsoft, чтобы не сломать обычную сеть
-                if (norm in setOf("google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "youtube.com", "youtu.be")) {
+                // Не включаем чрезмерно широкие корневые домены и auth-эндпоинты Google (чтобы не ловить лишние /sorry/ на общих релеях)
+                if (norm in setOf(
+                        "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com",
+                        "youtube.com", "youtu.be",
+                        "accounts.google.com", "accounts.gstatic.com", "signin.google.com", "oauth2.googleapis.com"
+                    )
+                ) {
                     continue
                 }
                 out.add(norm)
@@ -229,17 +264,190 @@ object OnlineBotUpdater {
         return out
     }
 
+    private val bareHostRegex = Regex("""^(?=.{4,253}$)([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}$""")
+    private val sdnsStampRegex = Regex("""sdns://[A-Za-z0-9_-]+""")
+    private val inlineIpv4Regex = Regex("""\b((?:\d{1,3}\.){3}\d{1,3})\b""")
+
+    private fun isPublicDnsIpv4(rawIp: String): Boolean {
+        val s = rawIp.trim()
+        if (!ipv4Regex.matches(s)) return false
+        return try {
+            val addr = InetAddress.getByName(s) as? Inet4Address ?: return false
+            if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
+                addr.isMulticastAddress || addr.isSiteLocalAddress
+            ) return false
+            val b = addr.address
+            val first = b[0].toInt() and 0xFF
+            if (first == 0 || first >= 224) return false
+            if (first == 100 && (b[1].toInt() and 0xC0) == 64) return false
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun decodeSdnsDoh(stamp: String): Triple<String, String, List<String>>? {
+        return try {
+            val b64 = stamp.substringAfter("sdns://").trim()
+            val raw = Base64.decode(b64, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+            if (raw.size < 12 || raw[0].toInt() != 0x02) return null
+            var pos = 9 // 1 proto + 8 props
+
+            fun readLp(): String {
+                if (pos >= raw.size) return ""
+                val ln = raw[pos].toInt() and 0xFF
+                pos++
+                val end = minOf(raw.size, pos + ln)
+                val str = String(raw, pos, end - pos, Charsets.UTF_8)
+                pos = end
+                return str
+            }
+
+            val addrStr = readLp()
+            val bsIp = addrStr.substringBefore(':').trim('[', ']', ' ')
+            val bootstrap = if (isPublicDnsIpv4(bsIp)) listOf(bsIp) else emptyList()
+
+            while (pos < raw.size) {
+                val ln = raw[pos].toInt() and 0xFF
+                val hasNext = (ln and 0x80) != 0
+                val sz = ln and 0x7F
+                pos += 1 + sz
+                if (!hasNext) break
+            }
+
+            val hostStr = readLp()
+            val pathStr = readLp()
+            val host = hostStr.substringBefore(':').trim().lowercase()
+            if (host.isEmpty() || !host.contains('.')) return null
+            val path = when {
+                pathStr.startsWith("/") -> pathStr
+                pathStr.isNotEmpty() -> "/$pathStr"
+                else -> "/dns-query"
+            }
+            if (path.contains("{dns}")) return null
+            Triple(host, "https://${hostStr.trim()}$path", bootstrap)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
-     * Извлекает рабочие DoH / UDP:53 / Relay IP стратегии из README, списков и пользовательских файлов.
+     * Извлекает рабочие DoH / UDP:53 / Relay IP стратегии из JSON-профилей (QuickDNS),
+     * DNSCrypt (sdns://), списков хостов/hosts, README и пользовательских URL.
      */
-    fun parseSmartDnsStrategiesText(raw: String, sourceTag: String = "Bot"): List<StrategyCandidate> {
+    fun parseSmartDnsStrategiesText(
+        raw: String,
+        sourceTag: String = "Bot",
+        maxGeneric: Int = 25
+    ): List<StrategyCandidate> {
         val out = LinkedHashMap<String, StrategyCandidate>()
         val existingDohUrls = DnsCatalog.ALL_PROVIDERS.mapNotNull { it.dohUrl.lowercase().ifEmpty { null } }.toHashSet()
+        val trimmed = raw.trimStart()
 
-        // 1. Построчный разбор явных записей: https://...|bootstrap_ip, udp://ip, relay://ip
+        // 0. JSON формат (например QuickDNS default_profiles.json)
+        if (trimmed.startsWith("{") && trimmed.take(2500).contains("\"profiles\"")) {
+            try {
+                val root = JSONObject(trimmed)
+                val profiles = root.optJSONArray("profiles") ?: JSONArray()
+                for (i in 0 until profiles.length()) {
+                    val p = profiles.optJSONObject(i) ?: continue
+                    if (p.optBoolean("is_dhcp", false)) continue
+                    val name = p.optString("name").ifBlank { p.optString("id", "SmartDNS") }.trim()
+                    val isSmart = p.optBoolean("is_smart_dns", true)
+                    val cat = if (isSmart) "Bot-SmartDNS" else "Bot-DNS"
+                    val note = p.optString("unblocked_summary")
+                        .ifBlank { p.optString("description") }
+                        .ifBlank { "Загружено из $sourceTag" }
+                        .take(90)
+
+                    val pool = mutableListOf<String>()
+                    val arr = p.optJSONArray("ip_pool")
+                    if (arr != null) {
+                        for (j in 0 until arr.length()) {
+                            val ip = arr.optString(j).trim()
+                            if (isPublicDnsIpv4(ip) && !pool.contains(ip)) pool.add(ip)
+                        }
+                    }
+                    for (k in listOf("primary_ipv4", "secondary_ipv4")) {
+                        val ip = p.optString(k).trim()
+                        if (isPublicDnsIpv4(ip) && !pool.contains(ip)) pool.add(ip)
+                    }
+
+                    val doh = p.optString("doh_template").trim()
+                    if (doh.startsWith("https://", ignoreCase = true)) {
+                        val host = try { URI(doh).host?.lowercase() ?: "" } catch (_: Exception) { "" }
+                        if (host.isNotEmpty() && host !in skippedHosts && !existingDohUrls.contains(doh.lowercase())) {
+                            val id = "bot:doh:$host"
+                            out.putIfAbsent(
+                                id,
+                                StrategyCandidate(
+                                    id = id,
+                                    name = "🤖 $name (DoH)",
+                                    category = cat,
+                                    transport = StrategyTransport.DOH,
+                                    endpoint = doh,
+                                    host = host,
+                                    bootstrapIps = pool.take(3),
+                                    note = note
+                                )
+                            )
+                        }
+                    }
+                    pool.take(2).forEachIndexed { idx, ip ->
+                        val suf = if (pool.size > 1) " #${idx + 1}" else ""
+                        val id = "bot:udp:$ip"
+                        out.putIfAbsent(
+                            id,
+                            StrategyCandidate(
+                                id = id,
+                                name = "🤖 $name$suf (UDP $ip)",
+                                category = cat,
+                                transport = StrategyTransport.UDP53,
+                                endpoint = ip,
+                                note = note
+                            )
+                        )
+                    }
+                }
+                if (out.isNotEmpty()) return out.values.toList()
+            } catch (_: Exception) {
+            }
+        }
+
+        // 0b. DNSCrypt v3 stamps (sdns://)
+        if (raw.take(4000).contains("sdns://")) {
+            var count = 0
+            for (m in sdnsStampRegex.findAll(raw)) {
+                val decoded = decodeSdnsDoh(m.value) ?: continue
+                val (host, url, bs) = decoded
+                if (host in skippedHosts || existingDohUrls.contains(url.lowercase())) continue
+                val id = "bot:doh:$host"
+                if (out.putIfAbsent(
+                        id,
+                        StrategyCandidate(
+                            id = id,
+                            name = "🤖 $host (DoH · DNSCrypt)",
+                            category = "Bot-DNS",
+                            transport = StrategyTransport.DOH,
+                            endpoint = url,
+                            host = host,
+                            bootstrapIps = bs,
+                            note = "Загружено из $sourceTag"
+                        )
+                    ) == null
+                ) {
+                    count++
+                    if (count >= maxGeneric) break
+                }
+            }
+            if (out.isNotEmpty()) return out.values.toList()
+        }
+
+        // 1. Построчный разбор: https://...|bootstrap, udp://ip, relay://ip, 0.0.0.0 host, bare host
+        var genericCount = 0
         for (rawLine in raw.lines()) {
             val line = rawLine.trim()
-            if (line.isEmpty() || line.startsWith("#")) continue
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("//") || line.startsWith(";")) continue
 
             if (line.startsWith("https://", ignoreCase = true) && line.contains("|")) {
                 val parsed = SmartDnsResolver.parseCustomDoh(line)
@@ -264,7 +472,7 @@ object OnlineBotUpdater {
 
             if (line.startsWith("udp://", ignoreCase = true)) {
                 val ip = line.substring(6).substringBefore(':').substringBefore('/').trim()
-                if (ipv4Regex.matches(ip) && !ip.startsWith("127.") && !ip.startsWith("0.") && !ip.startsWith("192.168.")) {
+                if (isPublicDnsIpv4(ip)) {
                     val id = "bot:udp:$ip"
                     out.putIfAbsent(
                         id,
@@ -283,7 +491,7 @@ object OnlineBotUpdater {
 
             if (line.startsWith("relay://", ignoreCase = true)) {
                 val ip = line.substring(8).substringBefore(':').substringBefore('/').trim()
-                if (ipv4Regex.matches(ip) && !ip.startsWith("127.") && !ip.startsWith("0.") && !ip.startsWith("192.168.")) {
+                if (isPublicDnsIpv4(ip)) {
                     val id = "bot:relay:$ip"
                     out.putIfAbsent(
                         id,
@@ -299,9 +507,38 @@ object OnlineBotUpdater {
                 }
                 continue
             }
+
+            // Hosts-формат (oneoffdallas: "0.0.0.0 dns.host") или голый домен DoH (crypt0rr: "dns.host")
+            val toks = line.split(Regex("\\s+")).filter { it.isNotBlank() }
+            var candToken = toks.firstOrNull().orEmpty()
+            if ((candToken == "0.0.0.0" || candToken == "127.0.0.1") && toks.size >= 2) {
+                candToken = toks[1]
+            }
+            if (toks.size <= 2 && bareHostRegex.matches(candToken) && genericCount < maxGeneric) {
+                val host = candToken.lowercase()
+                val url = "https://$host/dns-query"
+                if (host !in skippedHosts && !existingDohUrls.contains(url)) {
+                    val id = "bot:doh:$host"
+                    if (out.putIfAbsent(
+                            id,
+                            StrategyCandidate(
+                                id = id,
+                                name = "🤖 $host (DoH)",
+                                category = "Bot-DNS",
+                                transport = StrategyTransport.DOH,
+                                endpoint = url,
+                                host = host,
+                                note = "Загружено из $sourceTag"
+                            )
+                        ) == null
+                    ) {
+                        genericCount++
+                    }
+                }
+            }
         }
 
-        // 2. Автоизвлечение всех DoH URL из markdown / txt
+        // 2. Автоизвлечение DoH URL и публичных SmartDNS IPv4 из markdown / README (например hb-ai-xbox-dns)
         for (m in dohUrlRegex.findAll(raw)) {
             val cleanUrl = m.value.trim().trimEnd('.', ',', ';', ')', ']', '`', '"', '\'')
             val host = try { URI(cleanUrl).host?.lowercase() ?: "" } catch (_: Exception) { "" }
@@ -320,6 +557,24 @@ object OnlineBotUpdater {
                     note = "Загружено из $sourceTag"
                 )
             )
+        }
+        if (sourceTag.contains("xbox", ignoreCase = true) || sourceTag.contains("smartdns", ignoreCase = true)) {
+            for (m in inlineIpv4Regex.findAll(raw)) {
+                val ip = m.groupValues[1]
+                if (!isPublicDnsIpv4(ip)) continue
+                val id = "bot:udp:$ip"
+                out.putIfAbsent(
+                    id,
+                    StrategyCandidate(
+                        id = id,
+                        name = "🤖 SmartDNS $ip (UDP)",
+                        category = "Bot-SmartDNS",
+                        transport = StrategyTransport.UDP53,
+                        endpoint = ip,
+                        note = "Загружено из $sourceTag"
+                    )
+                )
+            }
         }
         return out.values.toList()
     }
@@ -395,6 +650,44 @@ object OnlineBotUpdater {
             DnsBotSyncResult(true, merged.values.toList(), "Боты DNS ($okCount ист. · +${merged.size} DoH)", okCount)
         } else {
             DnsBotSyncResult(false, emptyList(), "", 0, "Новых SmartDNS-стратегий не найдено или GitHub недоступен")
+        }
+    }
+
+    fun discoverNewDnsBotSources(): DnsBotSyncResult {
+        val merged = LinkedHashMap<String, StrategyCandidate>()
+        var reposChecked = 0
+        val queries = listOf("smartdns doh list", "public-doh-servers", "xbox-dns smartdns")
+        val candidateFiles = listOf("res/default_profiles.json", "default_profiles.json", "dns.list", "list.txt", "doh.txt")
+
+        for (q in queries) {
+            try {
+                val enc = URLEncoder.encode(q, "UTF-8")
+                val apiUrl = "https://api.github.com/search/repositories?q=$enc&sort=updated&per_page=4"
+                val jsonTxt = fetchUrlText(apiUrl) ?: continue
+                val items = JSONObject(jsonTxt).optJSONArray("items") ?: continue
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    val fullName = item.optString("full_name").trim()
+                    val branch = item.optString("default_branch").ifBlank { "main" }
+                    if (fullName.isEmpty()) continue
+                    for (fn in candidateFiles) {
+                        val rawUrl = "https://raw.githubusercontent.com/$fullName/$branch/$fn"
+                        val txt = fetchUrlText(rawUrl) ?: continue
+                        val parsed = parseSmartDnsStrategiesText(txt, fullName.substringAfter('/'), maxGeneric = 15)
+                        if (parsed.isNotEmpty()) {
+                            reposChecked++
+                            for (cand in parsed) merged.putIfAbsent(cand.id, cand)
+                            break
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return if (merged.isNotEmpty()) {
+            DnsBotSyncResult(true, merged.values.toList(), "GitHub поиск ($reposChecked реп. · +${merged.size} DNS)", reposChecked)
+        } else {
+            DnsBotSyncResult(false, emptyList(), "", 0, "Новых DNS-репозиториев на GitHub не найдено")
         }
     }
 

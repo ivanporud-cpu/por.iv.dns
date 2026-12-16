@@ -177,6 +177,9 @@ data class SettingsSnapshot(
             h.endsWith(".comss.one") ||
             h.endsWith(".malw.link") ||
             h.endsWith(".dagami.ru") ||
+            h.endsWith(".pereval.top") ||
+            h.endsWith(".wlrus.cfd") ||
+            h.endsWith(".webshiftvpn.ru") ||
             DnsCatalog.ALL_DOH_BYPASS_HOSTS.contains(h) ||
             AppSettings.importedDohHostsCached.contains(h)
         ) {
@@ -517,8 +520,16 @@ object AppSettings {
         "labs.google.com",
         "labstailwind.pa.googleapis.com",
         "flow.google",
+        "flow.google.com",
         "opal.google",
+        "opal.google.com",
         "opal.withgoogle.com",
+        "notebook-pa.googleapis.com",
+        "notebook.google",
+        "notebook.google.com",
+        "stitch.withgoogle.com",
+        "aitestkitchen.withgoogle.com",
+        "playground.google",
         "aisandbox-pa.googleapis.com",
         "deepmind.com",
         "deepmind.google",
@@ -531,6 +542,16 @@ object AppSettings {
         "antigravity.googleapis.com",
         "antigravity-unleash.goog",
         "cloudaicompanion.googleapis.com",
+        "cloudaicompanion.sandbox.googleapis.com",
+        "developerprofiles-pa.googleapis.com",
+        "cloudresourcemanager.googleapis.com",
+        "serviceusage.googleapis.com",
+        "identitytoolkit.googleapis.com",
+        "securetoken.googleapis.com",
+        "iamcredentials.googleapis.com",
+        "sts.googleapis.com",
+        "appcatalyst.pa.googleapis.com",
+        "people-pa.clients6.google.com",
         "daily-cloudcode-pa.googleapis.com",
         "daily-cloudcode-pa.sandbox.googleapis.com",
         "autopush-cloudcode-pa.googleapis.com",

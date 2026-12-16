@@ -5,6 +5,7 @@ import java.io.DataOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ExecutorService
@@ -31,8 +32,14 @@ class SmartDnsLocalDnsServer(
         if (running.getAndSet(true)) return true
         return try {
             val loopback = InetAddress.getByName("127.0.0.1")
-            val udp = DatagramSocket(port, loopback)
-            val tcp = ServerSocket(port, 32, loopback)
+            val udp = DatagramSocket(null).apply {
+                reuseAddress = true
+                bind(InetSocketAddress(loopback, port))
+            }
+            val tcp = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(loopback, port), 32)
+            }
             val workers = Executors.newFixedThreadPool(16)
             udpSocket = udp
             tcpServer = tcp

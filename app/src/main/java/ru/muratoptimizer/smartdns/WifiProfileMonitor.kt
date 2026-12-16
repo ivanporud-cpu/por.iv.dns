@@ -59,9 +59,13 @@ class WifiProfileMonitor(private val context: Context) {
     @Volatile
     private var latestWifiHintCaps: NetworkCapabilities? = null
 
+    @Volatile
+    private var lastObservedCapsSig: String = ""
+
     fun start(debounceMs: Long = DEFAULT_SWITCH_DEBOUNCE_MS, onChanged: (ActiveNetworkIdentity) -> Unit) {
         stop()
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+        lastObservedCapsSig = ""
 
         fun scheduleSettledCheck() {
             mainHandler.post {
@@ -87,17 +91,22 @@ class WifiProfileMonitor(private val context: Context) {
             object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
                 override fun onAvailable(network: Network) {
                     val caps = try { cm.getNetworkCapabilities(network) } catch (_: Exception) { null }
-                    if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                    ) {
-                        latestWifiHintCaps = caps
-                        rememberWifiSsidFromCaps(caps)
+                    if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        val sig = capsSignature(caps)
+                        lastObservedCapsSig = sig
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                            latestWifiHintCaps = caps
+                            rememberWifiSsidFromCaps(caps)
+                        }
                     }
                     scheduleSettledCheck()
                 }
 
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                    val sig = capsSignature(caps)
+                    if (sig.isNotEmpty() && sig == lastObservedCapsSig) return
+                    lastObservedCapsSig = sig
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                         latestWifiHintCaps = caps
                         rememberWifiSsidFromCaps(caps)
@@ -106,6 +115,7 @@ class WifiProfileMonitor(private val context: Context) {
                 }
 
                 override fun onLost(network: Network) {
+                    lastObservedCapsSig = ""
                     scheduleSettledCheck()
                 }
             }
@@ -113,16 +123,21 @@ class WifiProfileMonitor(private val context: Context) {
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     val caps = try { cm.getNetworkCapabilities(network) } catch (_: Exception) { null }
-                    if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                    ) {
-                        latestWifiHintCaps = caps
+                    if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        val sig = capsSignature(caps)
+                        lastObservedCapsSig = sig
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                            latestWifiHintCaps = caps
+                        }
                     }
                     scheduleSettledCheck()
                 }
 
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                    val sig = capsSignature(caps)
+                    if (sig.isNotEmpty() && sig == lastObservedCapsSig) return
+                    lastObservedCapsSig = sig
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                         latestWifiHintCaps = caps
                     }
@@ -130,6 +145,7 @@ class WifiProfileMonitor(private val context: Context) {
                 }
 
                 override fun onLost(network: Network) {
+                    lastObservedCapsSig = ""
                     scheduleSettledCheck()
                 }
             }
@@ -179,6 +195,24 @@ class WifiProfileMonitor(private val context: Context) {
             val s = (raw ?: "").trim().trim('"').trim()
             if (s.isEmpty() || s.equals("<unknown ssid>", ignoreCase = true) || s == "0x") return ""
             return s
+        }
+
+        @Suppress("DEPRECATION")
+        fun capsSignature(caps: NetworkCapabilities?): String {
+            if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return ""
+            return when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> {
+                    var ssid = ""
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        ssid = cleanSsid((caps.transportInfo as? WifiInfo)?.ssid)
+                    }
+                    if (ssid.isEmpty()) ssid = cachedWifiSsid
+                    "WIFI:$ssid"
+                }
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETH"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELL"
+                else -> ""
+            }
         }
 
         fun rememberWifiSsidFromCaps(caps: NetworkCapabilities?) {

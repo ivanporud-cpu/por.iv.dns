@@ -122,8 +122,8 @@ object DnsCatalog {
             category = "SmartDNS-AI",
             dohUrl = "https://dns.geohide.ru/dns-query",
             dohHost = "dns.geohide.ru",
-            udpIps = listOf("193.233.112.67", "193.233.112.68", "193.233.112.88", "159.194.200.33"),
-            bootstrapIps = listOf("193.233.112.67", "193.233.112.68"),
+            udpIps = listOf("143.20.64.192", "37.221.93.128", "193.233.112.67", "193.233.112.68", "193.233.112.88", "159.194.200.33"),
+            bootstrapIps = listOf("143.20.64.192", "37.221.93.128", "193.233.112.67"),
             note = "Основной мост GeoHide"
         ),
         ProviderSeed(
@@ -281,9 +281,31 @@ object DnsCatalog {
             key = "d.webshiftvpn.ru",
             displayName = "WebShift DNS",
             category = "SmartDNS-AI",
-            dohUrl = "https://d.webshiftvpn.ru/dns-query",
-            dohHost = "d.webshiftvpn.ru",
-            note = "WebShift DoH"
+            dohUrl = "https://dns.webshiftvpn.ru/dns-query",
+            dohHost = "dns.webshiftvpn.ru",
+            udpIps = listOf("31.31.207.68"),
+            bootstrapIps = listOf("31.31.207.68"),
+            note = "WebShift SmartDNS (NL)"
+        ),
+        ProviderSeed(
+            key = "free.pereval.top",
+            displayName = "Перевал DNS",
+            category = "SmartDNS-AI",
+            dohUrl = "https://free.pereval.top/dns-query",
+            dohHost = "free.pereval.top",
+            udpIps = listOf("153.80.200.170"),
+            bootstrapIps = listOf("153.80.200.170"),
+            note = "Перевал SmartDNS (DE)"
+        ),
+        ProviderSeed(
+            key = "dns.wlrus.cfd",
+            displayName = "WL DNS (WLRus)",
+            category = "SmartDNS-AI",
+            dohUrl = "https://dns.wlrus.cfd/dns-query",
+            dohHost = "dns.wlrus.cfd",
+            udpIps = listOf("95.85.240.254", "138.124.254.134"),
+            bootstrapIps = listOf("95.85.240.254", "138.124.254.134"),
+            note = "WLRus SmartDNS (NL)"
         ),
         ProviderSeed(
             key = "dns.akile.ai",
@@ -462,7 +484,10 @@ object DnsCatalog {
         ProbeTarget("geller-pa.googleapis.com", "Gemini Android Profile", "Google AI", browserPath = null, requireSubstituted = true),
         ProbeTarget("speechs3proto2-pa.googleapis.com", "Gemini Android Live/Voice", "Google AI", browserPath = null, requireSubstituted = true),
         ProbeTarget("signaler-pa.googleapis.com", "Gemini Stream", "Google AI", browserPath = null, requireSubstituted = true),
-        ProbeTarget("daily-cloudcode-pa.googleapis.com", "Antigravity / Code", "Google AI", browserPath = null, requireSubstituted = true),
+        ProbeTarget("antigravity.google", "Antigravity Web", "Google AI", browserPath = "/", requireSubstituted = true),
+        ProbeTarget("cloudcode-pa.googleapis.com", "Antigravity API", "Google AI", browserPath = null, requireSubstituted = true),
+        ProbeTarget("antigravity-pa.googleapis.com", "Antigravity PA", "Google AI", browserPath = null, requireSubstituted = true),
+        ProbeTarget("daily-cloudcode-pa.googleapis.com", "Antigravity Daily", "Google AI", browserPath = null, requireSubstituted = true),
         ProbeTarget("chatgpt.com", "ChatGPT", "OpenAI", browserPath = "/", requireSubstituted = true),
         ProbeTarget("api.openai.com", "OpenAI API", "OpenAI", browserPath = null, requireSubstituted = true),
         ProbeTarget("claude.ai", "Claude AI", "Anthropic", browserPath = "/", requireSubstituted = true),
@@ -521,43 +546,52 @@ object DnsCatalog {
     fun buildAllStrategies(settings: SettingsSnapshot): List<StrategyCandidate> {
         val list = mutableListOf<StrategyCandidate>()
         val seenIds = HashSet<String>()
+        val seenEndpoints = HashSet<String>()
+
+        fun addCandidate(c: StrategyCandidate) {
+            val epKey = "${c.transport.code}|${c.endpoint.trim().lowercase()}"
+            if (seenIds.contains(c.id) || seenEndpoints.contains(epKey)) return
+            seenIds.add(c.id)
+            seenEndpoints.add(epKey)
+            list.add(c)
+        }
 
         val custom = SmartDnsResolver.parseCustomDoh(settings.customDohUrl)
         if (custom != null) {
-            val cid = "doh:custom:${custom.host}"
-            if (seenIds.add(cid)) {
-                list.add(
+            addCandidate(
+                StrategyCandidate(
+                    id = "doh:custom:${custom.host}",
+                    name = "Свой DoH (${custom.host})",
+                    category = "Custom",
+                    transport = StrategyTransport.DOH,
+                    endpoint = custom.url,
+                    host = custom.host,
+                    bootstrapIps = custom.bootstrapIps,
+                    note = "Пользовательский DoH"
+                )
+            )
+        }
+
+        for (p in ALL_PROVIDERS) {
+            if (p.dohUrl.isNotEmpty()) {
+                addCandidate(
                     StrategyCandidate(
-                        id = cid,
-                        name = "Свой DoH (${custom.host})",
-                        category = "Custom",
+                        id = "doh:${p.key}",
+                        name = "${p.displayName} (DoH)",
+                        category = p.category,
                         transport = StrategyTransport.DOH,
-                        endpoint = custom.url,
-                        host = custom.host,
-                        bootstrapIps = custom.bootstrapIps,
-                        note = "Пользовательский DoH"
+                        endpoint = p.dohUrl,
+                        host = p.dohHost,
+                        bootstrapIps = p.bootstrapIps,
+                        note = p.note
                     )
                 )
             }
         }
 
-        for (p in ALL_PROVIDERS) {
-            if (p.dohUrl.isNotEmpty()) {
-                val id = "doh:${p.key}"
-                if (seenIds.add(id)) {
-                    list.add(
-                        StrategyCandidate(
-                            id = id,
-                            name = "${p.displayName} (DoH)",
-                            category = p.category,
-                            transport = StrategyTransport.DOH,
-                            endpoint = p.dohUrl,
-                            host = p.dohHost,
-                            bootstrapIps = p.bootstrapIps,
-                            note = p.note
-                        )
-                    )
-                }
+        for (botStrat in AppSettings.importedDnsStrategiesCached) {
+            if (botStrat.id.isNotBlank() && botStrat.endpoint.isNotBlank() && botStrat.category == "Bot-SmartDNS") {
+                addCandidate(botStrat)
             }
         }
 
@@ -567,42 +601,36 @@ object DnsCatalog {
             for ((idx, ip) in ips.withIndex()) {
                 if (!seenUdp.add(ip)) continue
                 val suffix = if (ips.size > 1) " #${idx + 1}" else ""
-                val id = "udp:$ip"
-                if (seenIds.add(id)) {
-                    list.add(
-                        StrategyCandidate(
-                            id = id,
-                            name = "${p.displayName}$suffix (UDP $ip)",
-                            category = p.category,
-                            transport = StrategyTransport.UDP53,
-                            endpoint = ip,
-                            note = p.note
-                        )
+                addCandidate(
+                    StrategyCandidate(
+                        id = "udp:$ip",
+                        name = "${p.displayName}$suffix (UDP $ip)",
+                        category = p.category,
+                        transport = StrategyTransport.UDP53,
+                        endpoint = ip,
+                        note = p.note
                     )
-                }
+                )
             }
         }
 
         for (botStrat in AppSettings.importedDnsStrategiesCached) {
-            if (botStrat.id.isNotBlank() && botStrat.endpoint.isNotBlank() && seenIds.add(botStrat.id)) {
-                list.add(botStrat)
+            if (botStrat.id.isNotBlank() && botStrat.endpoint.isNotBlank()) {
+                addCandidate(botStrat)
             }
         }
 
         for ((ip, label) in DIRECT_RELAY_SEEDS) {
-            val id = "relay:$ip"
-            if (seenIds.add(id)) {
-                list.add(
-                    StrategyCandidate(
-                        id = id,
-                        name = label,
-                        category = "DirectRelay",
-                        transport = StrategyTransport.DIRECT_RELAY,
-                        endpoint = ip,
-                        note = "Прямой TLS/SNI релей"
-                    )
+            addCandidate(
+                StrategyCandidate(
+                    id = "relay:$ip",
+                    name = label,
+                    category = "DirectRelay",
+                    transport = StrategyTransport.DIRECT_RELAY,
+                    endpoint = ip,
+                    note = "Прямой TLS/SNI релей"
                 )
-            }
+            )
         }
         return list
     }

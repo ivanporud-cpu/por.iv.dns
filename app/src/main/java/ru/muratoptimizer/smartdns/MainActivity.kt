@@ -3884,11 +3884,14 @@ class MainActivity : AppCompatActivity() {
             "⚡ Загрузить ВСЁ сразу (Домены Gemini/ИИ + SmartDNS + DPIOff)" to {
                 downloadAllFromOnlineBots()
             },
-            "🌐 Только домены Gemini Android / ИИ (v2fly + itdoginfo)" to {
+            "🌐 Только домены Gemini / Antigravity / ИИ (v2fly + itdoginfo + GeoHide)" to {
                 downloadAiDomainsFromBots(customUrl = null)
             },
             "🛰 Только новые SmartDNS / DoH стратегии (GitHub боты)" to {
                 downloadSmartDnsFromBots(customUrl = null)
+            },
+            "🔎 Найти новые DNS-списки на GitHub (автопоиск)" to {
+                discoverSmartDnsFromGithub()
             },
             "🛡 Только новые стратегии DPIOff (GitHub боты)" to {
                 showImportDpiStrategiesMenu()
@@ -4046,6 +4049,44 @@ class MainActivity : AppCompatActivity() {
             AlertDialog.Builder(this@MainActivity, R.style.TvDarkDialog)
                 .setTitle("Новые SmartDNS загружены")
                 .setMessage(msg)
+                .setPositiveButton("▶ Запустить подбор AI DNS") { _, _ ->
+                    toggleDnsScan(StrategyScope.AI)
+                }
+                .setNegativeButton("Позже", null)
+                .showTv()
+        }
+    }
+
+    private fun discoverSmartDnsFromGithub() {
+        btnAiImportBots.isEnabled = false
+        pbAiScan.progress = 30
+        tvAiScanStatus.text = "🔎 Автопоиск новых репозиториев SmartDNS / DoH на GitHub…"
+
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                OnlineBotUpdater.discoverNewDnsBotSources()
+            }
+            btnAiImportBots.isEnabled = true
+            pbAiScan.progress = 100
+
+            if (!res.ok || res.strategies.isEmpty()) {
+                val err = res.error.ifBlank { "Новых DNS-списков на GitHub не найдено" }
+                tvAiScanStatus.text = "✖ $err"
+                Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+
+            AppSettings.saveImportedDnsStrategies(this@MainActivity, res.strategies, res.sourceLabel, mergeWithExisting = true)
+            if (VpnStateBus.isRunning()) {
+                SmartDnsVpnService.reloadConfig(this@MainActivity)
+            }
+            renderDnsScanTab(StrategyScope.AI, selectActive = true)
+            val totalStrats = DnsCatalog.buildAllStrategies(settings).size
+            tvAiScanStatus.text = "✓ ${res.sourceLabel} (всего в каталоге: $totalStrats)"
+
+            AlertDialog.Builder(this@MainActivity, R.style.TvDarkDialog)
+                .setTitle("Новые DNS-списки найдены")
+                .setMessage("Найдено и добавлено +${res.strategies.size} серверов (${res.sourceLabel}).\nВсего в каталоге: $totalStrats.\n\nЗапустить подбор AI DNS?")
                 .setPositiveButton("▶ Запустить подбор AI DNS") { _, _ ->
                     toggleDnsScan(StrategyScope.AI)
                 }

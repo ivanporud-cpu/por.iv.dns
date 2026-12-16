@@ -6,6 +6,7 @@ import ru.muratoptimizer.smartdns.dpi.DpiProtocol
 import ru.muratoptimizer.smartdns.telegram.TelegramProxyTester
 import ru.muratoptimizer.smartdns.telegram.TelegramSocksProxy
 import ru.muratoptimizer.smartdns.vless.VlessCatalog
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -56,13 +57,27 @@ object ServiceTileProber {
     )
 
     private val AI_PRIMARY_HOSTS: Map<String, List<String>> = mapOf(
-        "gemini" to listOf("gemini.google.com", "generativelanguage.googleapis.com", "aistudio.google.com"),
+        "gemini" to listOf("gemini.google.com", "generativelanguage.googleapis.com"),
         "chatgpt" to listOf("chatgpt.com", "api.openai.com"),
         "claude" to listOf("claude.ai"),
         "grok" to listOf("grok.com"),
         "cursor" to listOf("cursor.com"),
         "copilot" to listOf("copilot.github.com"),
         "elevenlabs" to listOf("elevenlabs.io")
+    )
+
+    private val HOST_PROBE_PATHS: Map<String, String?> = mapOf(
+        "gemini.google.com" to "/app",
+        "generativelanguage.googleapis.com" to "/v1beta/models",
+        "aistudio.google.com" to "/welcome",
+        "antigravity.google" to "/",
+        "chatgpt.com" to "/",
+        "claude.ai" to "/",
+        "grok.com" to "/",
+        "cursor.com" to "/",
+        "elevenlabs.io" to "/",
+        "daily-cloudcode-pa.googleapis.com" to null,
+        "cloudcode-pa.googleapis.com" to null
     )
 
     private val YOUTUBE_HOSTS: List<String> = listOf(
@@ -266,14 +281,26 @@ object ServiceTileProber {
             val low = head.lowercase()
 
             if (checkGeoblock) {
-                if (code == 451 || code == 429 ||
+                if (code == 429 ||
                     low.contains("/sorry") ||
+                    low.contains("sorry.google") ||
+                    low.contains("unusual traffic") ||
+                    low.contains("подозрительный трафик") ||
+                    low.contains("необычный трафик") ||
+                    low.contains("g-recaptcha") ||
+                    low.contains("captcha-form")
+                ) {
+                    return Triple(false, 0, "антибот /sorry/")
+                }
+                if (code == 451 ||
                     low.contains("available-regions") ||
                     low.contains("unsupported_country") ||
                     low.contains("country_not_supported") ||
-                    low.contains("unusual traffic") ||
+                    low.contains("location is not supported") ||
+                    low.contains("user is ineligible") ||
                     low.contains("not available in your") ||
-                    low.contains("unavailable in your")
+                    low.contains("unavailable in your") ||
+                    low.contains("недоступен в вашем регионе")
                 ) {
                     return Triple(false, 0, "геоблок РФ")
                 }
@@ -416,15 +443,21 @@ object ServiceTileProber {
                 continue
             }
 
-            val (okDirect, msDirect, errDirect) = tlsHandshakeDirect(ip, host, PROBE_TIMEOUT_MS)
+            val (okDirect, msDirect, errDirect) = tlsHandshakeDirect(ip, host, PROBE_TIMEOUT_MS, checkHttp = true)
             if (okDirect) {
                 return TileProbeOutcome(key, true, msDirect, "${msDirect} мс")
             }
+            if (errDirect.contains("/sorry/") || errDirect.contains("геоблок") || errDirect.contains("429")) {
+                return TileProbeOutcome(key, false, 0, errDirect)
+            }
 
             if (vpnRunning && settings.dpiEnabled) {
-                val (okDpi, msDpi, errDpi) = tlsHandshakeViaLocalSocks5(ip, host, PROBE_TIMEOUT_MS)
+                val (okDpi, msDpi, errDpi) = tlsHandshakeViaLocalSocks5(ip, host, PROBE_TIMEOUT_MS, checkHttp = true)
                 if (okDpi) {
                     return TileProbeOutcome(key, true, msDpi, "${msDpi} мс")
+                }
+                if (errDpi.contains("/sorry/") || errDpi.contains("геоблок") || errDpi.contains("429")) {
+                    return TileProbeOutcome(key, false, 0, errDpi)
                 }
                 lastErr = errDpi
             } else {
@@ -478,7 +511,7 @@ object ServiceTileProber {
             ?.firstOrNull { it.isNotBlank() && !SmartDnsResolver.isKnownDirectGeoBlockedIp(host, it) }
         if (!pinned.isNullOrEmpty()) return pinned
 
-        if (vpnRunning && settings.dpiEnabled) {
+        if (vpnRunning) {
             val localIp = queryUdpSingleA("127.0.0.1", DpiProtocol.LOCAL_SMARTDNS_PORT, host, 1100)
             if (localIp.isNotEmpty() && !SmartDnsResolver.isKnownDirectGeoBlockedIp(host, localIp)) {
                 return localIp
@@ -539,7 +572,60 @@ object ServiceTileProber {
         }
     }
 
-    private fun tlsHandshakeDirect(ip: String, sniHost: String, timeoutMs: Int): Triple<Boolean, Int, String> {
+    private fun verifyHttpOnSslSocket(sslSock: SSLSocket, host: String): Pair<Boolean, String> {
+        val probePath = if (HOST_PROBE_PATHS.containsKey(host)) {
+            HOST_PROBE_PATHS[host] ?: return true to "TLS OK"
+        } else {
+            "/"
+        }
+        val reqBytes = (
+            "GET $probePath HTTP/1.1\r\n" +
+                "Host: $host\r\n" +
+                "User-Agent: Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36\r\n" +
+                "Accept: text/html,application/json,*/*;q=0.8\r\n" +
+                "Accept-Encoding: identity\r\n" +
+                "Accept-Language: ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7\r\n" +
+                "Connection: close\r\n\r\n"
+            ).toByteArray(Charsets.US_ASCII)
+        sslSock.outputStream.write(reqBytes)
+        sslSock.outputStream.flush()
+
+        val inp = sslSock.inputStream
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(2048)
+        while (out.size() < 8192) {
+            val n = try { inp.read(buf) } catch (_: Exception) { break }
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            val s = String(out.toByteArray(), Charsets.UTF_8)
+            if (s.contains("\r\n\r\n") && out.size() >= 1536) break
+        }
+        val raw = String(out.toByteArray(), Charsets.UTF_8)
+        val headEnd = raw.indexOf("\r\n\r\n")
+        val headerPart = if (headEnd > 0) raw.substring(0, headEnd) else raw
+        val bodyPart = if (headEnd > 0) raw.substring(headEnd + 4) else ""
+        val firstLine = headerPart.lineSequence().firstOrNull()?.trim() ?: ""
+        val code = if (firstLine.startsWith("HTTP/")) {
+            firstLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+        } else 0
+        if (code == 0) return false to "нет HTTP-ответа"
+        val loc = headerPart.lineSequence()
+            .firstOrNull { it.startsWith("location:", ignoreCase = true) }
+            ?.substringAfter(':')
+            ?.trim()
+            ?: ""
+        val (okCls, _, detCls) = RouteRanker.classifyHttpResponse(
+            statusCode = code,
+            location = loc,
+            headerPart = headerPart,
+            bodyPart = bodyPart,
+            targetHost = host,
+            hasBrowserPath = true
+        )
+        return okCls to detCls
+    }
+
+    private fun tlsHandshakeDirect(ip: String, sniHost: String, timeoutMs: Int, checkHttp: Boolean = false): Triple<Boolean, Int, String> {
         val t0 = System.nanoTime()
         var rawSock: Socket? = null
         var sslSock: SSLSocket? = null
@@ -563,6 +649,10 @@ object ServiceTileProber {
                 return Triple(false, 0, "чужой серт.")
             }
             val ms = maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
+            if (checkHttp) {
+                val (okHttp, errHttp) = verifyHttpOnSslSocket(sslSock, sniHost)
+                if (!okHttp) return Triple(false, 0, errHttp)
+            }
             Triple(true, ms, "OK")
         } catch (_: SocketTimeoutException) {
             Triple(false, 0, "таймаут")
@@ -578,7 +668,7 @@ object ServiceTileProber {
         }
     }
 
-    private fun tlsHandshakeViaLocalSocks5(ip: String, sniHost: String, timeoutMs: Int): Triple<Boolean, Int, String> {
+    private fun tlsHandshakeViaLocalSocks5(ip: String, sniHost: String, timeoutMs: Int, checkHttp: Boolean = false): Triple<Boolean, Int, String> {
         val ipBytes = try {
             InetAddress.getByName(ip).address
         } catch (_: Exception) {
@@ -642,6 +732,10 @@ object ServiceTileProber {
                 return Triple(false, 0, "чужой серт.")
             }
             val ms = maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
+            if (checkHttp) {
+                val (okHttp, errHttp) = verifyHttpOnSslSocket(sslSock, sniHost)
+                if (!okHttp) return Triple(false, 0, errHttp)
+            }
             Triple(true, ms, "OK")
         } catch (_: SocketTimeoutException) {
             Triple(false, 0, "таймаут")

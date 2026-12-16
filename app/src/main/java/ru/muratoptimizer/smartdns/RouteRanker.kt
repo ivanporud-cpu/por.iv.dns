@@ -380,7 +380,7 @@ object RouteRanker {
 
     private fun isSmartDnsCategory(category: String): Boolean {
         val c = category.lowercase()
-        return c.startsWith("smartdns") || c == "directrelay" || c == "custom"
+        return c.startsWith("smartdns") || c == "bot-smartdns" || c == "online-smartdns" || c == "directrelay" || c == "custom"
     }
 
     private fun isGeoBlockedAiOrMedia(host: String): Boolean {
@@ -437,6 +437,75 @@ object RouteRanker {
         )
     }
 
+    fun classifyHttpResponse(
+        statusCode: Int,
+        location: String,
+        headerPart: String,
+        bodyPart: String,
+        targetHost: String,
+        hasBrowserPath: Boolean
+    ): Triple<Boolean, FailureStage?, String> {
+        val locLow = location.trim().lowercase()
+        val low = bodyPart.lowercase()
+        val isCfChallenge = headerPart.contains("cf-mitigated", ignoreCase = true) ||
+            (headerPart.contains("cloudflare", ignoreCase = true) && statusCode == 403)
+
+        if (statusCode == 429) {
+            return Triple(false, FailureStage.REGION_BLOCK, "антибот /sorry/ (HTTP 429)")
+        }
+        if (statusCode == 451) {
+            return Triple(false, FailureStage.REGION_BLOCK, "HTTP 451 (геоблок)")
+        }
+        if (locLow.contains("/sorry") || locLow.contains("sorry.google") || locLow.contains("captcha")) {
+            return Triple(false, FailureStage.REGION_BLOCK, "антибот Google /sorry/")
+        }
+        if (locLow.contains("/available-regions") || locLow.contains("/unavailable") ||
+            locLow.contains("/unsupported") || locLow.contains("/not-available") ||
+            locLow.contains("/blocked") || locLow.contains("blockpage") ||
+            locLow.contains("rkn") || locLow.contains("forbidden")
+        ) {
+            return Triple(false, FailureStage.REGION_BLOCK, "редирект ${locLow.substringBefore('?').take(40)}")
+        }
+        if (low.contains("подозрительный трафик") ||
+            low.contains("необычный трафик") ||
+            low.contains("unusual traffic from your computer network") ||
+            low.contains("our systems have detected unusual traffic") ||
+            low.contains("/sorry/index") ||
+            low.contains("sorry.google.com") ||
+            low.contains("g-recaptcha") ||
+            low.contains("captcha-form")
+        ) {
+            return Triple(false, FailureStage.REGION_BLOCK, "антибот Google /sorry/")
+        }
+        if (low.contains("user location is not supported") ||
+            low.contains("location is not supported") ||
+            low.contains("user is ineligible") ||
+            low.contains("unsupported_country") ||
+            low.contains("not available in your country") ||
+            low.contains("not available in your region") ||
+            low.contains("region is not supported") ||
+            low.contains("access from your country is restricted") ||
+            low.contains("недоступен в вашем регионе")
+        ) {
+            return Triple(false, FailureStage.REGION_BLOCK, "HTTP $statusCode (геоблок)")
+        }
+        if (statusCode >= 500) {
+            return Triple(false, FailureStage.HTTP, "HTTP $statusCode")
+        }
+
+        val isGoogleApiAuth = targetHost.contains("googleapis.com") && statusCode in listOf(400, 401, 403, 404)
+        if (statusCode == 403 && !isCfChallenge && !isGoogleApiAuth && hasBrowserPath) {
+            return Triple(false, FailureStage.REGION_BLOCK, "HTTP 403 (отказ)")
+        }
+
+        val detail = when {
+            isCfChallenge -> "TLS OK (CF $statusCode)"
+            isGoogleApiAuth -> "Google API ($statusCode)"
+            else -> "HTTP $statusCode"
+        }
+        return Triple(true, null, detail)
+    }
+
     private fun probeSingleHostIp(ip: String, target: ProbeTarget): IpHostProbeOutcome {
         val t0 = System.nanoTime()
         var rawSock: Socket? = null
@@ -472,6 +541,7 @@ object RouteRanker {
                 "Host: ${target.host}\r\n" +
                 "User-Agent: Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36\r\n" +
                 "Accept: text/html,application/json,*/*;q=0.8\r\n" +
+                "Accept-Language: ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7\r\n" +
                 "Accept-Encoding: identity\r\n" +
                 "Connection: close\r\n\r\n"
             ).toByteArray(Charsets.US_ASCII)
@@ -480,10 +550,10 @@ object RouteRanker {
             sslSock.outputStream.flush()
 
             val respBytes = readHttpPreview(sslSock, maxBytes = 8192)
-            val respStr = String(respBytes, Charsets.ISO_8859_1)
+            val respStr = String(respBytes, Charsets.UTF_8)
             val headEnd = respStr.indexOf("\r\n\r\n")
             val headerPart = if (headEnd > 0) respStr.substring(0, headEnd) else respStr
-            val bodyPart = if (headEnd > 0) respStr.substring(headEnd + 4).lowercase() else ""
+            val bodyPart = if (headEnd > 0) respStr.substring(headEnd + 4) else ""
             val firstLine = headerPart.lineSequence().firstOrNull()?.trim() ?: ""
             val statusCode = parseHttpStatus(firstLine)
                 ?: return IpHostProbeOutcome(false, stage = FailureStage.HTTP, detail = "пустой HTTP-ответ")
@@ -492,53 +562,22 @@ object RouteRanker {
                 .firstOrNull { it.startsWith("location:", ignoreCase = true) }
                 ?.substringAfter(':')
                 ?.trim()
-                ?.lowercase()
                 ?: ""
-            val isCfChallenge = headerPart.contains("cf-mitigated", ignoreCase = true) ||
-                (headerPart.contains("cloudflare", ignoreCase = true) && statusCode == 403)
 
-            if (statusCode == 429) {
-                return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.REGION_BLOCK, detail = "HTTP 429 (бан/лимит релея)")
-            }
-            if (statusCode == 451) {
-                return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.REGION_BLOCK, detail = "HTTP 451 (геоблок)")
-            }
-            if (location.contains("/available-regions") || location.contains("/sorry") ||
-                location.contains("/unavailable") || location.contains("/unsupported") ||
-                location.contains("/not-available") || location.contains("/blocked") ||
-                location.contains("blockpage") || location.contains("rkn") || location.contains("forbidden")
-            ) {
-                return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.REGION_BLOCK, detail = "редирект ${location.substringBefore('?').take(40)}")
-            }
-            if (bodyPart.contains("user location is not supported") ||
-                bodyPart.contains("unsupported_country") ||
-                bodyPart.contains("not available in your country") ||
-                bodyPart.contains("not available in your region") ||
-                bodyPart.contains("region is not supported") ||
-                bodyPart.contains("access from your country is restricted") ||
-                bodyPart.contains("unusual traffic from your computer network") ||
-                bodyPart.contains("подозрительный трафик") ||
-                bodyPart.contains("недоступен в вашем регионе") ||
-                bodyPart.contains("/sorry/index")
-            ) {
-                return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.REGION_BLOCK, detail = "HTTP $statusCode (геоблок)")
-            }
-            if (statusCode >= 500) {
-                return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.HTTP, detail = "HTTP $statusCode")
-            }
-
-            val isGoogleApiAuth = target.host.contains("googleapis.com") && statusCode in listOf(400, 401, 403, 404)
-            if (statusCode == 403 && !isCfChallenge && !isGoogleApiAuth && target.browserPath != null) {
-                return IpHostProbeOutcome(false, httpCode = statusCode, stage = FailureStage.REGION_BLOCK, detail = "HTTP 403 (отказ)")
+            val (okCls, stageCls, detailCls) = classifyHttpResponse(
+                statusCode = statusCode,
+                location = location,
+                headerPart = headerPart,
+                bodyPart = bodyPart,
+                targetHost = target.host,
+                hasBrowserPath = target.browserPath != null
+            )
+            if (!okCls) {
+                return IpHostProbeOutcome(false, httpCode = statusCode, stage = stageCls, detail = detailCls)
             }
 
             val rttMs = maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
-            val detail = when {
-                isCfChallenge -> "TLS OK (CF $statusCode)"
-                isGoogleApiAuth -> "Google API ($statusCode)"
-                else -> "HTTP $statusCode"
-            }
-            return IpHostProbeOutcome(true, rttMs = rttMs, httpCode = statusCode, stage = null, detail = detail)
+            return IpHostProbeOutcome(true, rttMs = rttMs, httpCode = statusCode, stage = null, detail = detailCls)
         } catch (exc: Exception) {
             return IpHostProbeOutcome(false, stage = FailureStage.TCP, detail = (exc.message ?: exc.javaClass.simpleName).take(60))
         } finally {

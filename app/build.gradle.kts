@@ -15,9 +15,9 @@ val signingKeyAlias = System.getenv("SIGNING_KEY_ALIAS").takeIf { !it.isNullOrBl
 val signingKeyPass = System.getenv("SIGNING_KEY_PASSWORD").takeIf { !it.isNullOrBlank() } ?: "smartdns2026"
 
 // --- Автоматический инкремент версии при каждой автосборке (CI и локально) ---
-val baseCode = 260
+val baseCode = 270
 val baseMajor = 2
-val baseMinor = 9
+val baseMinor = 10
 val basePatch = 0
 
 val isCiBuild = (System.getenv("CI") ?: "").equals("true", ignoreCase = true) ||
