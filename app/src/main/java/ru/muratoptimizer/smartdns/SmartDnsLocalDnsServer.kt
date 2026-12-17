@@ -30,25 +30,36 @@ class SmartDnsLocalDnsServer(
     private var pool: ExecutorService? = null
     private val activeTcpClients = ConcurrentHashMap.newKeySet<Socket>()
 
+    @Volatile
+    var boundPort: Int = port
+        private set
+
     fun isAlive(): Boolean = running.get() && udpSocket != null && tcpServer != null
 
     fun start(): Boolean {
         if (running.getAndSet(true)) return true
         var lastErr: Exception? = null
-        for (attempt in 0 until 3) {
+        val candidates = if (port > 0) {
+            listOf(port, port, 1054, 1055, 5354, 0)
+        } else {
+            listOf(0, 1053, 1054)
+        }
+        for ((idx, candPort) in candidates.withIndex()) {
             var udp: DatagramSocket? = null
             var tcp: ServerSocket? = null
             try {
                 val loopback = InetAddress.getByName("127.0.0.1")
                 udp = DatagramSocket(null).apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(loopback, port))
+                    bind(InetSocketAddress(loopback, candPort))
                 }
+                val actualPort = udp.localPort
                 tcp = ServerSocket().apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(loopback, port), 32)
+                    bind(InetSocketAddress(loopback, actualPort), 32)
                 }
                 val workers = Executors.newFixedThreadPool(16)
+                boundPort = actualPort
                 udpSocket = udp
                 tcpServer = tcp
                 pool = workers
@@ -61,14 +72,14 @@ class SmartDnsLocalDnsServer(
                     isDaemon = true
                     start()
                 }
-                DiagLogger.i("LOCAL_DNS", "Локальный SmartDNS-сервер (UDP+TCP) запущен на 127.0.0.1:$port")
+                DiagLogger.i("LOCAL_DNS", "Локальный SmartDNS-сервер (UDP+TCP) запущен на 127.0.0.1:$actualPort")
                 return true
             } catch (exc: Exception) {
                 lastErr = exc
                 try { udp?.close() } catch (_: Exception) {}
                 try { tcp?.close() } catch (_: Exception) {}
-                if (attempt < 2) {
-                    try { Thread.sleep(200L) } catch (_: InterruptedException) { break }
+                if (idx == 0 && port > 0) {
+                    try { Thread.sleep(150L) } catch (_: InterruptedException) { break }
                 }
             }
         }

@@ -32,6 +32,7 @@ open class DpiNativeService : Service() {
     private var tunnelThread: Thread? = null
     private var tunPfd: ParcelFileDescriptor? = null
     private val stopping = AtomicBoolean(false)
+    private val failed = AtomicBoolean(false)
 
     override fun onCreate() {
         super.onCreate()
@@ -119,6 +120,7 @@ open class DpiNativeService : Service() {
                             -1
                         }
                         if (!stopping.get()) {
+                            failed.set(true)
                             handler.post { sendFailure("DPIOff завершился с кодом $rc") }
                         }
                     }
@@ -131,6 +133,10 @@ open class DpiNativeService : Service() {
                 }
 
                 if (pfd != null) {
+                    try {
+                        applicationInfo?.nativeLibraryDir?.let { TProxyService.setNativeLibDir(it) }
+                    } catch (_: Throwable) {
+                    }
                     val tunnelConfig = buildString {
                         appendLine("tunnel:")
                         appendLine("  mtu: $tunMtu")
@@ -151,18 +157,28 @@ open class DpiNativeService : Service() {
                             -1
                         }
                         if (!stopping.get()) {
+                            failed.set(true)
+                            val nativeErr = try {
+                                TProxyService.getLastError().trim()
+                            } catch (_: Throwable) {
+                                ""
+                            }
+                            val suffix = if (nativeErr.isNotEmpty()) " ($nativeErr)" else ""
                             val errMsg = if (rc == -2) {
-                                "HEV-туннель: отсутствует libhev-socks5-tunnel.so (код -2)"
+                                "HEV-туннель: отсутствует libhev-socks5-tunnel.so (код -2)$suffix"
                             } else {
-                                "HEV-туннель завершился с кодом $rc"
+                                "HEV-туннель завершился с кодом $rc$suffix"
                             }
                             handler.post { sendFailure(errMsg) }
                         }
                     }
-                    try { Thread.sleep(100) } catch (_: InterruptedException) {}
+                    repeat(16) {
+                        if (stopping.get() || failed.get()) return@thread
+                        try { Thread.sleep(25) } catch (_: InterruptedException) { return@thread }
+                    }
                 }
 
-                if (!stopping.get()) {
+                if (!stopping.get() && !failed.get()) {
                     handler.post { sendReply(DpiProtocol.MSG_STARTED) }
                 }
             } catch (t: Throwable) {

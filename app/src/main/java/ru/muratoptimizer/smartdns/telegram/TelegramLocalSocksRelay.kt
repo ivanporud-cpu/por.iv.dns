@@ -105,8 +105,14 @@ class TelegramLocalSocksRelay(
 
         return try {
             val loopback = InetAddress.getByName("127.0.0.1")
-            val bSrv = ServerSocket(TelegramProxyCatalog.LOCAL_SOCKS5_BRIDGE_PORT, 64, loopback)
-            val tSrv = ServerSocket(TelegramProxyCatalog.LOCAL_TRANSPARENT_ROUTER_PORT, 64, loopback)
+            val bSrv = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(loopback, TelegramProxyCatalog.LOCAL_SOCKS5_BRIDGE_PORT), 64)
+            }
+            val tSrv = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(loopback, TelegramProxyCatalog.LOCAL_TRANSPARENT_ROUTER_PORT), 64)
+            }
             val pool = Executors.newCachedThreadPool()
             val sched = Executors.newSingleThreadScheduledExecutor()
 

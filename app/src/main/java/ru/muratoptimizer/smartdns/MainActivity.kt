@@ -420,6 +420,8 @@ class MainActivity : AppCompatActivity() {
     private var sessionBaseTx: Long = -1L
     private var wasVpnRunningForTraffic: Boolean = false
     private var wasVpnRunningForUpdate: Boolean = false
+    private var lastPowerTapMs: Long = 0L
+    private var lastShownVpnError: String = ""
 
     // --- Updates ---
     private var pendingInstallApk: File? = null
@@ -493,12 +495,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun launchVpnServiceSafely() {
+        try {
+            SmartDnsVpnService.startService(this)
+        } catch (t: Throwable) {
+            val msg = "Не удалось запустить службу VPN: ${t.message ?: t.javaClass.simpleName}"
+            AppSettings.logE("VPN", msg)
+            tvHeaderStatus.text = "✖ $msg"
+            tvHeaderStatus.setTextColor(Color.parseColor("#F87171"))
+            showNotice("✖ $msg", "#F87171")
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
         if (res.resultCode == Activity.RESULT_OK) {
-            SmartDnsVpnService.startService(this)
+            launchVpnServiceSafely()
         } else {
+            renderRuntime(VpnStateBus.snapshot())
             Toast.makeText(this, "Нужно разрешить локальный VPN для работы PorivNet", Toast.LENGTH_LONG).show()
         }
     }
@@ -518,7 +534,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
         if (res.resultCode == Activity.RESULT_OK && !VpnStateBus.isRunning()) {
-            SmartDnsVpnService.startService(this)
+            launchVpnServiceSafely()
         }
         renderSettings()
         if (autoStartWizardActive) {
@@ -1495,9 +1511,17 @@ class MainActivity : AppCompatActivity() {
         btnTgManageBots.setOnClickListener { showManageTgBotsDialog() }
 
         btnPower.setOnClickListener {
+            val now = System.currentTimeMillis()
+            if (now - lastPowerTapMs < 600L) return@setOnClickListener
+            lastPowerTapMs = now
             if (VpnStateBus.isRunning()) {
+                tvHeaderStatus.text = "Отключение…"
+                tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
                 SmartDnsVpnService.stopService(this)
             } else {
+                lastShownVpnError = ""
+                tvHeaderStatus.text = "Подключение…"
+                tvHeaderStatus.setTextColor(Color.parseColor("#38BDF8"))
                 val netNow = WifiProfileMonitor.queryCurrentNetwork(this)
                 val effVless = AppSettings.resolveEffectiveVlessForNetwork(this, settings, netNow.kind)
                 if (effVless != settings.vlessEnabled) {
@@ -1980,13 +2004,17 @@ class MainActivity : AppCompatActivity() {
         val prepareIntent = try {
             VpnService.prepare(this)
         } catch (exc: Exception) {
-            showNotice("✖ Прошивка не поддерживает стандартный VpnService: ${exc.message}", "#F87171")
+            val msg = "Прошивка не поддерживает стандартный VpnService: ${exc.message}"
+            tvHeaderStatus.text = "✖ $msg"
+            tvHeaderStatus.setTextColor(Color.parseColor("#F87171"))
+            showNotice("✖ $msg", "#F87171")
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             return
         }
         if (prepareIntent != null) {
             awaitingExternalResult = true; vpnPermissionLauncher.launch(prepareIntent)
         } else {
-            SmartDnsVpnService.startService(this)
+            launchVpnServiceSafely()
         }
     }
 
@@ -3292,13 +3320,30 @@ class MainActivity : AppCompatActivity() {
             btnPower.setBackgroundResource(R.drawable.bg_power_off)
             applyPowerShimmer(isRunning = false)
             tvPowerTitle.text = if (settings.vlessEnabled) "PORIVNET · БС" else "PORIVNET"
-            tvHeaderStatus.text = "Выключен · $engines"
-            tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
+            if (snap.lastError.isNotBlank()) {
+                tvHeaderStatus.text = "✖ ${snap.lastError}"
+                tvHeaderStatus.setTextColor(Color.parseColor("#F87171"))
+            } else {
+                tvHeaderStatus.text = "Выключен · $engines"
+                tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
+            }
         }
         renderHomeVlessWidget(VlessStateBus.snapshot)
 
         if (snap.lastError.isNotBlank() && !snap.running) {
             showNotice("✖ ${snap.lastError}", "#F87171")
+            if (snap.lastError != lastShownVpnError) {
+                lastShownVpnError = snap.lastError
+                Toast.makeText(this, "PorivNet: ${snap.lastError}", Toast.LENGTH_LONG).show()
+            }
+        } else if (snap.lastError.isNotBlank() && snap.running) {
+            showNotice("⚠ ${snap.lastError}", "#FBBF24")
+            if (snap.lastError != lastShownVpnError) {
+                lastShownVpnError = snap.lastError
+                Toast.makeText(this, "PorivNet: ${snap.lastError}", Toast.LENGTH_LONG).show()
+            }
+        } else if (snap.running) {
+            lastShownVpnError = ""
         }
         updateTgYtAccessBadge()
 

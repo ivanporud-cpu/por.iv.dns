@@ -173,7 +173,7 @@ class DpiNativeClient(
 
         val intent = Intent(appCtx, serviceClass)
         val okBind = try {
-            appCtx.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+            appCtx.bindService(intent, conn, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT)
         } catch (e: Exception) {
             return false to "bindService error: ${e.message}"
         }
