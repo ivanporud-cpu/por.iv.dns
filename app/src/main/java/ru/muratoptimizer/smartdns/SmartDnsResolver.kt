@@ -54,6 +54,8 @@ class SmartDnsResolver(
     private var pinnedRoutes: Map<String, RankedHost> = emptyMap()
     @Volatile
     private var systemDirectDnsIps: List<String> = emptyList()
+    @Volatile
+    private var extraFallbackProviders: List<DohProviderSpec> = emptyList()
 
     @Volatile
     private var underlyingNetworkProvider: (() -> Network?)? = null
@@ -188,6 +190,35 @@ class SmartDnsResolver(
         providerCooldownUntil.clear()
     }
 
+    fun resetConnections() {
+        clearCache()
+        inflightLocks.clear()
+        try { httpClient.connectionPool.evictAll() } catch (_: Exception) {}
+        try { scanHttpClient.connectionPool.evictAll() } catch (_: Exception) {}
+    }
+
+    fun setExtraFallbackProviders(strategies: List<StrategyCandidate>) {
+        val extras = mutableListOf<DohProviderSpec>()
+        val seenHosts = HashSet<String>()
+        for (st in strategies) {
+            if (st.transport == StrategyTransport.DOH &&
+                (st.category == "Online-SmartDNS" || st.category == "Bot-SmartDNS" || st.category == "SmartDNS-AI") &&
+                st.endpoint.startsWith("https://", ignoreCase = true)
+            ) {
+                val h = (st.host.ifBlank {
+                    try { URI(st.endpoint).host.orEmpty() } catch (_: Exception) { "" }
+                }).trim().lowercase()
+                if (h.isEmpty() || !seenHosts.add(h)) continue
+                if (st.bootstrapIps.isNotEmpty()) {
+                    registerBootstrap(h, st.bootstrapIps)
+                }
+                extras.add(DohProviderSpec(st.name, st.endpoint, h, st.bootstrapIps))
+                if (extras.size >= 6) break
+            }
+        }
+        extraFallbackProviders = extras
+    }
+
     fun buildProviderList(settings: SettingsSnapshot): List<DohProviderSpec> {
         val out = mutableListOf<DohProviderSpec>()
         val custom = parseCustomDoh(settings.customDohUrl)
@@ -226,6 +257,12 @@ class SmartDnsResolver(
                     bootstrapIps = listOf("45.151.102.219", "194.87.196.13")
                 )
             )
+        }
+        val seenHosts = out.map { it.host.lowercase() }.toHashSet()
+        for (ex in extraFallbackProviders) {
+            if (seenHosts.add(ex.host.lowercase())) {
+                out.add(ex)
+            }
         }
         if (out.isEmpty()) {
             out.add(

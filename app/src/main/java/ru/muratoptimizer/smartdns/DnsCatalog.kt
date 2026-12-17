@@ -112,8 +112,8 @@ object DnsCatalog {
             category = "SmartDNS-AI",
             dohUrl = "https://eu.geohide.ru/dns-query",
             dohHost = "eu.geohide.ru",
-            udpIps = listOf("217.60.245.219", "217.60.245.233", "45.13.237.213", "5.175.161.3"),
-            bootstrapIps = listOf("217.60.245.219", "217.60.245.233"),
+            udpIps = listOf("37.221.93.128", "45.131.64.204", "217.60.245.219", "217.60.245.233", "45.13.237.213", "5.175.161.3"),
+            bootstrapIps = listOf("37.221.93.128", "45.131.64.204", "217.60.245.219"),
             note = "Европейский SmartDNS GeoHide"
         ),
         ProviderSeed(
@@ -122,8 +122,8 @@ object DnsCatalog {
             category = "SmartDNS-AI",
             dohUrl = "https://dns.geohide.ru/dns-query",
             dohHost = "dns.geohide.ru",
-            udpIps = listOf("143.20.64.192", "37.221.93.128", "193.233.112.67", "193.233.112.68", "193.233.112.88", "159.194.200.33"),
-            bootstrapIps = listOf("143.20.64.192", "37.221.93.128", "193.233.112.67"),
+            udpIps = listOf("143.20.64.192", "37.221.93.128", "193.233.112.88", "37.230.192.51", "37.221.93.141", "45.131.64.204"),
+            bootstrapIps = listOf("143.20.64.192", "37.221.93.128", "193.233.112.88"),
             note = "Основной мост GeoHide"
         ),
         ProviderSeed(
@@ -140,8 +140,8 @@ object DnsCatalog {
             category = "SmartDNS-AI",
             dohUrl = "https://us.geohide.ru/dns-query",
             dohHost = "us.geohide.ru",
-            udpIps = listOf("192.255.159.241", "192.3.233.253"),
-            bootstrapIps = listOf("192.255.159.241", "192.3.233.253"),
+            udpIps = listOf("192.255.159.240", "107.175.76.134", "192.255.159.241", "192.3.233.253"),
+            bootstrapIps = listOf("192.255.159.240", "107.175.76.134"),
             note = "Американский узел GeoHide"
         ),
         ProviderSeed(
@@ -150,8 +150,8 @@ object DnsCatalog {
             category = "SmartDNS-AI",
             dohUrl = "https://sync.bezmezhau.com/dns-query",
             dohHost = "sync.bezmezhau.com",
-            udpIps = listOf("185.236.10.189", "31.58.216.201"),
-            bootstrapIps = listOf("185.236.10.189", "31.58.216.201"),
+            udpIps = listOf("178.18.158.197", "185.236.10.189", "31.58.216.201"),
+            bootstrapIps = listOf("178.18.158.197", "185.236.10.189"),
             note = "Без межаў (РФ-узел)"
         ),
         ProviderSeed(
@@ -160,8 +160,8 @@ object DnsCatalog {
             category = "SmartDNS-AI",
             dohUrl = "https://dns.bezmezhau.com/dns-query",
             dohHost = "dns.bezmezhau.com",
-            udpIps = listOf("181.215.40.49", "143.20.64.55"),
-            bootstrapIps = listOf("181.215.40.49", "143.20.64.55"),
+            udpIps = listOf("143.20.64.55", "31.58.216.201", "181.215.40.49"),
+            bootstrapIps = listOf("143.20.64.55", "31.58.216.201"),
             note = "Без межаў (основной)"
         ),
         ProviderSeed(
@@ -197,7 +197,95 @@ object DnsCatalog {
             category = "SmartDNS-AI",
             dohUrl = "https://luma.dagami.ru/dns-query",
             dohHost = "luma.dagami.ru",
+            udpIps = listOf("91.218.247.249"),
+            bootstrapIps = listOf("91.218.247.249"),
             note = "Dagami резервный DoH"
+        ),
+        ProviderSeed(
+            key = "doh.dagami.ru",
+            displayName = "Dagami DoH",
+            category = "SmartDNS-AI",
+            dohUrl = "https://doh.dagami.ru/dns-query",
+            dohHost = "doh.dagami.ru",
+            udpIps = listOf("31.76.52.235"),
+            bootstrapIps = listOf("31.76.52.235"),
+            note = "Dagami DoH (31.76.52.235)"
+        ),
+        ProviderSeed(
+            key = "pereval.portbuddy.tech",
+            displayName = "Перевал PortBuddy",
+            category = "SmartDNS-AI",
+            dohUrl = "https://pereval.portbuddy.tech/dns-query",
+            dohHost = "pereval.portbuddy.tech",
+            udpIps = listOf("153.80.200.170"),
+            bootstrapIps = listOf("153.80.200.170"),
+            note = "Перевал альтернативный DoH"
+        ),
+        ProviderSeed(
+            key = "api.magicinfo.art",
+            displayName = "MagicDNS Alt",
+            category = "SmartDNS-AI",
+            dohUrl = "https://api.magicinfo.art/dns-query",
+            dohHost = "api.magicinfo.art",
+            udpIps = listOf("109.120.187.249", "217.144.190.216"),
+            bootstrapIps = listOf("109.120.187.249", "217.144.190.216"),
+            note = "MagicDNS резервный DoH"
+        ),
+        ProviderSeed(
+            key = "dns.magicdns.ru",
+            displayName = "MagicDNS",
+            category = "SmartDNS-AI",
+            dohUrl = "https://dns.magicdns.ru/dns-query",
+            dohHost = "dns.magicdns.ru",
+            udpIps = listOf("109.120.187.249", "217.144.190.216"),
+            bootstrapIps = listOf("109.120.187.249", "217.144.190.216"),
+            note = "MagicDNS (DoH)"
+        ),
+        ProviderSeed(
+            key = "dns.commonnet.work",
+            displayName = "Astracat CommonNet",
+            category = "SmartDNS-AI",
+            dohUrl = "https://dns.commonnet.work/dns-query",
+            dohHost = "dns.commonnet.work",
+            note = "Astracat DoH (CommonNet)"
+        ),
+        ProviderSeed(
+            key = "dns.yo1nk.app",
+            displayName = "XyZ SmartDNS",
+            category = "SmartDNS-AI",
+            dohUrl = "https://dns.yo1nk.app/dns-query",
+            dohHost = "dns.yo1nk.app",
+            udpIps = listOf("109.120.137.190"),
+            bootstrapIps = listOf("109.120.137.190"),
+            note = "XyZ SmartDNS"
+        ),
+        ProviderSeed(
+            key = "lunemi.ru",
+            displayName = "Lunemi DNS",
+            category = "SmartDNS-AI",
+            dohUrl = "https://lunemi.ru/dns-query",
+            dohHost = "lunemi.ru",
+            udpIps = listOf("2.26.229.27"),
+            bootstrapIps = listOf("2.26.229.27"),
+            note = "Lunemi SmartDNS (DoH)"
+        ),
+        ProviderSeed(
+            key = "dns.keyoneday.ru",
+            displayName = "KeyOneDay DNS",
+            category = "SmartDNS-AI",
+            dohUrl = "https://dns.keyoneday.ru/dns-query",
+            dohHost = "dns.keyoneday.ru",
+            udpIps = listOf("212.67.13.51"),
+            bootstrapIps = listOf("212.67.13.51"),
+            note = "KeyOneDay SmartDNS"
+        ),
+        ProviderSeed(
+            key = "dns.gonestore.ru",
+            displayName = "GoneStore DNS",
+            category = "SmartDNS-AI",
+            dohUrl = "https://dns.gonestore.ru/dns-query",
+            dohHost = "dns.gonestore.ru",
+            note = "GoneStore SmartDNS (DoH)"
         ),
         ProviderSeed(
             key = "xbox-dns.ru",
@@ -340,7 +428,37 @@ object DnsCatalog {
             dohUrl = "https://free.shecan.ir/dns-query",
             dohHost = "free.shecan.ir",
             udpIps = listOf("178.22.122.100", "185.51.200.2"),
+            bootstrapIps = listOf("178.22.122.100", "185.51.200.2"),
             note = "Антисанкционный SmartDNS Shecan"
+        ),
+        ProviderSeed(
+            key = "dns.403.online",
+            displayName = "403.online DNS",
+            category = "AntiSanction",
+            dohUrl = "https://dns.403.online/dns-query",
+            dohHost = "dns.403.online",
+            note = "Антисанкционный DoH 403.online"
+        ),
+        ProviderSeed(
+            key = "zeus",
+            displayName = "Zeus AI DNS",
+            category = "AntiSanction",
+            udpIps = listOf("37.32.5.60", "37.32.5.61"),
+            note = "Антисанкционный AI DNS Zeus"
+        ),
+        ProviderSeed(
+            key = "shelter",
+            displayName = "Shelter DNS",
+            category = "AntiSanction",
+            udpIps = listOf("94.103.125.157", "94.103.125.158"),
+            note = "Антисанкционный DNS Shelter"
+        ),
+        ProviderSeed(
+            key = "beshkan",
+            displayName = "Beshkan DNS",
+            category = "AntiSanction",
+            udpIps = listOf("181.41.194.177", "181.41.194.186"),
+            note = "Антисанкционный DNS Beshkan"
         ),
         ProviderSeed(
             key = "electro",
@@ -467,7 +585,10 @@ object DnsCatalog {
         "37.221.93.128" to "Relay 37.221.93.128 (GeoHide)",
         "192.255.159.241" to "Relay 192.255.159.241 (GeoHide US)",
         "192.3.233.253" to "Relay 192.3.233.253 (GeoHide US)",
-        "48.102.233.174" to "Relay 48.102.233.174 (Malw.link)"
+        "48.102.233.174" to "Relay 48.102.233.174 (Malw.link)",
+        "45.91.138.24" to "Relay 45.91.138.24 (Pereval US AI)",
+        "91.218.247.249" to "Relay 91.218.247.249 (Dagami Luma)",
+        "147.45.157.50" to "Relay 147.45.157.50 (GeoHide Live)"
     )
 
     val ALL_DOH_BYPASS_HOSTS: Set<String> = ALL_PROVIDERS

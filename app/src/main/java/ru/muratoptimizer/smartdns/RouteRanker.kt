@@ -24,7 +24,7 @@ enum class FailureStage(val label: String, val advice: String) {
     HTTP("ошибка HTTP 5xx", "Сервер ответил ошибкой 5xx.")
 }
 
-private data class IpHostProbeOutcome(
+data class IpHostProbeOutcome(
     val ok: Boolean,
     val rttMs: Int = 0,
     val httpCode: Int = 0,
@@ -446,15 +446,18 @@ object RouteRanker {
         hasBrowserPath: Boolean
     ): Triple<Boolean, FailureStage?, String> {
         val locLow = location.trim().lowercase()
+        val hdrLow = headerPart.lowercase()
         val low = bodyPart.lowercase()
-        val isCfChallenge = headerPart.contains("cf-mitigated", ignoreCase = true) ||
-            (headerPart.contains("cloudflare", ignoreCase = true) && statusCode == 403)
+        val combined = "$hdrLow\n$low"
+        val isCfChallenge = hdrLow.contains("cf-mitigated: challenge") ||
+            hdrLow.contains("cf-chl-bypass") ||
+            (hdrLow.contains("cloudflare") && statusCode == 403)
 
         if (statusCode == 429) {
-            return Triple(false, FailureStage.REGION_BLOCK, "антибот /sorry/ (HTTP 429)")
+            return Triple(false, FailureStage.REGION_BLOCK, "IP заблок. (429 лимит)")
         }
         if (statusCode == 451) {
-            return Triple(false, FailureStage.REGION_BLOCK, "HTTP 451 (геоблок)")
+            return Triple(false, FailureStage.REGION_BLOCK, "геоблок (HTTP 451)")
         }
         if (locLow.contains("/sorry") || locLow.contains("sorry.google") || locLow.contains("captcha")) {
             return Triple(false, FailureStage.REGION_BLOCK, "антибот Google /sorry/")
@@ -462,20 +465,51 @@ object RouteRanker {
         if (locLow.contains("/available-regions") || locLow.contains("/unavailable") ||
             locLow.contains("/unsupported") || locLow.contains("/not-available") ||
             locLow.contains("/blocked") || locLow.contains("blockpage") ||
+            locLow.contains("support.google.com/gemini/answer") || locLow.contains("error?code=") ||
             locLow.contains("rkn") || locLow.contains("forbidden")
         ) {
             return Triple(false, FailureStage.REGION_BLOCK, "редирект ${locLow.substringBefore('?').take(40)}")
         }
-        if (low.contains("подозрительный трафик") ||
-            low.contains("необычный трафик") ||
-            low.contains("unusual traffic from your computer network") ||
-            low.contains("our systems have detected unusual traffic") ||
-            low.contains("/sorry/index") ||
-            low.contains("sorry.google.com") ||
-            low.contains("g-recaptcha") ||
-            low.contains("captcha-form")
+        if (isCfChallenge) {
+            return Triple(false, FailureStage.REGION_BLOCK, "IP заблок. (Cloudflare)")
+        }
+        if (combined.contains("подозрительный трафик") ||
+            combined.contains("необычный трафик") ||
+            combined.contains("подозрительные действия") ||
+            combined.contains("подозрительная активность") ||
+            combined.contains("подтвердите, что вы не робот") ||
+            combined.contains("проверка браузера") ||
+            combined.contains("доступ ограничен") ||
+            combined.contains("unusual traffic from your computer network") ||
+            combined.contains("our systems have detected unusual traffic") ||
+            combined.contains("suspicious activity") ||
+            combined.contains("unusual activity") ||
+            combined.contains("automated requests") ||
+            combined.contains("bot detected") ||
+            combined.contains("your ip address has been blocked") ||
+            combined.contains("access to this page has been denied") ||
+            combined.contains("too many requests") ||
+            combined.contains("rate limit exceeded") ||
+            combined.contains("request blocked") ||
+            combined.contains("verify you are human") ||
+            combined.contains("checking your browser") ||
+            combined.contains("enable javascript and cookies") ||
+            combined.contains("why have i been blocked") ||
+            combined.contains("just a moment...") ||
+            combined.contains("attention required") ||
+            combined.contains("challenges.cloudflare.com") ||
+            combined.contains("cf-challenge") ||
+            combined.contains("turnstile") ||
+            combined.contains("hcaptcha") ||
+            combined.contains("arkoselabs") ||
+            combined.contains("error 1020") ||
+            combined.contains("error 1015") ||
+            combined.contains("/sorry/index") ||
+            combined.contains("sorry.google.com") ||
+            combined.contains("g-recaptcha") ||
+            combined.contains("captcha-form")
         ) {
-            return Triple(false, FailureStage.REGION_BLOCK, "антибот Google /sorry/")
+            return Triple(false, FailureStage.REGION_BLOCK, "IP заблок. (антибот/капча)")
         }
         if (low.contains("user location is not supported") ||
             low.contains("location is not supported") ||
@@ -483,6 +517,8 @@ object RouteRanker {
             low.contains("unsupported_country") ||
             low.contains("not available in your country") ||
             low.contains("not available in your region") ||
+            low.contains("service is not available in your region") ||
+            low.contains("gemini isn't currently supported") ||
             low.contains("region is not supported") ||
             low.contains("access from your country is restricted") ||
             low.contains("недоступен в вашем регионе")
@@ -493,18 +529,28 @@ object RouteRanker {
             return Triple(false, FailureStage.HTTP, "HTTP $statusCode")
         }
 
-        val isGoogleApiAuth = targetHost.contains("googleapis.com") && statusCode in listOf(400, 401, 403, 404)
-        if (statusCode == 403 && !isCfChallenge && !isGoogleApiAuth && hasBrowserPath) {
-            return Triple(false, FailureStage.REGION_BLOCK, "HTTP 403 (отказ)")
+        val hLow = targetHost.trim().lowercase()
+        val isApiEndpoint = hLow.startsWith("api.") ||
+            hLow.contains("googleapis.com") ||
+            hLow == "copilot.github.com"
+        if (statusCode == 403) {
+            if (isApiEndpoint) {
+                if (combined.contains("country") || combined.contains("region") ||
+                    combined.contains("unsupported") || combined.contains("access denied") ||
+                    combined.contains("blocked") || combined.contains("cloudflare") || combined.contains("captcha")
+                ) {
+                    return Triple(false, FailureStage.REGION_BLOCK, "HTTP 403 (геоблок/бан)")
+                }
+                return Triple(true, null, "API ($statusCode)")
+            }
+            return Triple(false, FailureStage.REGION_BLOCK, "доступ закрыт (HTTP 403)")
         }
 
-        val detail = when {
-            isCfChallenge -> "TLS OK (CF $statusCode)"
-            isGoogleApiAuth -> "Google API ($statusCode)"
-            else -> "HTTP $statusCode"
-        }
+        val detail = if (isApiEndpoint && statusCode in 400..404) "API ($statusCode)" else "HTTP $statusCode"
         return Triple(true, null, detail)
     }
+
+    fun probeHostIp(ip: String, target: ProbeTarget): IpHostProbeOutcome = probeSingleHostIp(ip, target)
 
     private fun probeSingleHostIp(ip: String, target: ProbeTarget): IpHostProbeOutcome {
         val t0 = System.nanoTime()

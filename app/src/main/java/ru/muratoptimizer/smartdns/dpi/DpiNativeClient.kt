@@ -25,8 +25,8 @@ class DpiNativeClient(
     private val processSuffix: String
 ) {
     private val appCtx = context.applicationContext
-    private val helloLatch = CountDownLatch(1)
-    private val startLatch = CountDownLatch(1)
+    private var helloLatch = CountDownLatch(1)
+    private var startLatch = CountDownLatch(1)
     private val closed = AtomicBoolean(false)
     private val errorRef = AtomicReference<String?>(null)
 
@@ -103,7 +103,65 @@ class DpiNativeClient(
         tunMtu: Int = 8500,
         timeoutMs: Long = 10_000L
     ): Pair<Boolean, String> {
+        val firstRes = startAttempt(
+            args = args,
+            host = host,
+            port = port,
+            dnsRedirectPort = dnsRedirectPort,
+            blockQuic = blockQuic,
+            tgRelayPort = tgRelayPort,
+            tunFd = tunFd,
+            skipByeDpi = skipByeDpi,
+            tunMtu = tunMtu,
+            timeoutMs = timeoutMs
+        )
+        if (firstRes.first) return firstRes
+
+        val err = firstRes.second
+        val isStaleProcessErr = err.contains("уже был использован", ignoreCase = true) ||
+            err.contains("аварийно завершился", ignoreCase = true) ||
+            err.contains("процесс остановлен", ignoreCase = true) ||
+            err.contains("Таймаут запуска", ignoreCase = true)
+        if (!isStaleProcessErr) return firstRes
+
+        DiagLogger.w("DPI", "Повторный запуск $processSuffix после сбоя: $err")
+        try { Thread.sleep(350L) } catch (_: InterruptedException) {}
+        return startAttempt(
+            args = args,
+            host = host,
+            port = port,
+            dnsRedirectPort = dnsRedirectPort,
+            blockQuic = blockQuic,
+            tgRelayPort = tgRelayPort,
+            tunFd = tunFd,
+            skipByeDpi = skipByeDpi,
+            tunMtu = tunMtu,
+            timeoutMs = timeoutMs
+        )
+    }
+
+    private fun startAttempt(
+        args: Array<String>,
+        host: String,
+        port: Int,
+        dnsRedirectPort: Int,
+        blockQuic: Boolean,
+        tgRelayPort: Int,
+        tunFd: ParcelFileDescriptor?,
+        skipByeDpi: Boolean,
+        tunMtu: Int,
+        timeoutMs: Long
+    ): Pair<Boolean, String> {
+        helloLatch = CountDownLatch(1)
+        startLatch = CountDownLatch(1)
+        closed.set(false)
+        errorRef.set(null)
+        remote = null
+        remotePid = 0
+        bound = false
+
         killOrphanProcess(appCtx, processSuffix)
+        waitForProcessGone(appCtx, processSuffix, maxWaitMs = 1200L)
 
         val intent = Intent(appCtx, serviceClass)
         val okBind = try {
@@ -116,7 +174,7 @@ class DpiNativeClient(
         }
         bound = true
 
-        if (!helloLatch.await(4500L, TimeUnit.MILLISECONDS)) {
+        if (!helloLatch.await(5000L, TimeUnit.MILLISECONDS)) {
             stopBlocking()
             return false to (errorRef.get() ?: "Таймаут запуска процесса $processSuffix")
         }
@@ -176,10 +234,11 @@ class DpiNativeClient(
         }
         val pid = remotePid
         if (pid > 0 && pid != Process.myPid()) {
-            try { Thread.sleep(120) } catch (_: InterruptedException) {}
+            try { Thread.sleep(100) } catch (_: InterruptedException) {}
             try { Process.killProcess(pid) } catch (_: Exception) {}
         }
         killOrphanProcess(appCtx, processSuffix)
+        waitForProcessGone(appCtx, processSuffix, maxWaitMs = 600L)
         remote = null
         remotePid = 0
     }
@@ -192,6 +251,27 @@ class DpiNativeClient(
     }
 
     companion object {
+        private fun isProcessRunning(context: Context, processSuffix: String): Boolean {
+            return try {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+                val targetName = "${context.packageName}$processSuffix"
+                val myUid = Process.myUid()
+                val myPid = Process.myPid()
+                am.runningAppProcesses.orEmpty().any { proc ->
+                    proc.uid == myUid && proc.pid > 0 && proc.pid != myPid && proc.processName == targetName
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun waitForProcessGone(context: Context, processSuffix: String, maxWaitMs: Long = 1000L) {
+            val deadline = System.currentTimeMillis() + maxWaitMs
+            while (System.currentTimeMillis() < deadline && isProcessRunning(context, processSuffix)) {
+                try { Thread.sleep(50L) } catch (_: InterruptedException) { break }
+            }
+        }
+
         fun killOrphanProcess(context: Context, processSuffix: String) {
             try {
                 val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return

@@ -8,6 +8,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -27,39 +28,53 @@ class SmartDnsLocalDnsServer(
     private var udpSocket: DatagramSocket? = null
     private var tcpServer: ServerSocket? = null
     private var pool: ExecutorService? = null
+    private val activeTcpClients = ConcurrentHashMap.newKeySet<Socket>()
+
+    fun isAlive(): Boolean = running.get() && udpSocket != null && tcpServer != null
 
     fun start(): Boolean {
         if (running.getAndSet(true)) return true
-        return try {
-            val loopback = InetAddress.getByName("127.0.0.1")
-            val udp = DatagramSocket(null).apply {
-                reuseAddress = true
-                bind(InetSocketAddress(loopback, port))
-            }
-            val tcp = ServerSocket().apply {
-                reuseAddress = true
-                bind(InetSocketAddress(loopback, port), 32)
-            }
-            val workers = Executors.newFixedThreadPool(16)
-            udpSocket = udp
-            tcpServer = tcp
-            pool = workers
+        var lastErr: Exception? = null
+        for (attempt in 0 until 3) {
+            var udp: DatagramSocket? = null
+            var tcp: ServerSocket? = null
+            try {
+                val loopback = InetAddress.getByName("127.0.0.1")
+                udp = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(loopback, port))
+                }
+                tcp = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(loopback, port), 32)
+                }
+                val workers = Executors.newFixedThreadPool(16)
+                udpSocket = udp
+                tcpServer = tcp
+                pool = workers
 
-            Thread({ runUdpLoop(udp, workers) }, "SmartDnsLocalUdp").apply {
-                isDaemon = true
-                start()
+                Thread({ runUdpLoop(udp, workers) }, "SmartDnsLocalUdp").apply {
+                    isDaemon = true
+                    start()
+                }
+                Thread({ runTcpLoop(tcp, workers) }, "SmartDnsLocalTcp").apply {
+                    isDaemon = true
+                    start()
+                }
+                DiagLogger.i("LOCAL_DNS", "Локальный SmartDNS-сервер (UDP+TCP) запущен на 127.0.0.1:$port")
+                return true
+            } catch (exc: Exception) {
+                lastErr = exc
+                try { udp?.close() } catch (_: Exception) {}
+                try { tcp?.close() } catch (_: Exception) {}
+                if (attempt < 2) {
+                    try { Thread.sleep(200L) } catch (_: InterruptedException) { break }
+                }
             }
-            Thread({ runTcpLoop(tcp, workers) }, "SmartDnsLocalTcp").apply {
-                isDaemon = true
-                start()
-            }
-            DiagLogger.i("LOCAL_DNS", "Локальный SmartDNS-сервер (UDP+TCP) запущен на 127.0.0.1:$port")
-            true
-        } catch (exc: Exception) {
-            DiagLogger.e("LOCAL_DNS", "Ошибка запуска 127.0.0.1:$port: ${exc.message}")
-            stop()
-            false
         }
+        DiagLogger.e("LOCAL_DNS", "Ошибка запуска 127.0.0.1:$port: ${lastErr?.message}")
+        stop()
+        return false
     }
 
     private fun runUdpLoop(sock: DatagramSocket, workers: ExecutorService) {
@@ -90,6 +105,10 @@ class SmartDnsLocalDnsServer(
         while (running.get()) {
             try {
                 val client = server.accept()
+                if (!running.get()) {
+                    try { client.close() } catch (_: Exception) {}
+                    break
+                }
                 workers.execute { handleTcpClient(client) }
             } catch (_: Exception) {
                 if (!running.get()) break
@@ -98,6 +117,7 @@ class SmartDnsLocalDnsServer(
     }
 
     private fun handleTcpClient(client: Socket) {
+        activeTcpClients.add(client)
         try {
             client.soTimeout = 4000
             client.use { s ->
@@ -114,6 +134,8 @@ class SmartDnsLocalDnsServer(
                 }
             }
         } catch (_: Exception) {
+        } finally {
+            activeTcpClients.remove(client)
         }
     }
 
@@ -121,6 +143,10 @@ class SmartDnsLocalDnsServer(
         running.set(false)
         try { udpSocket?.close() } catch (_: Exception) {}
         try { tcpServer?.close() } catch (_: Exception) {}
+        for (c in activeTcpClients.toList()) {
+            try { c.close() } catch (_: Exception) {}
+        }
+        activeTcpClients.clear()
         try { pool?.shutdownNow() } catch (_: Exception) {}
         udpSocket = null
         tcpServer = null

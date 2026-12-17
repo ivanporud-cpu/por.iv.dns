@@ -58,6 +58,8 @@ class SmartDnsVpnService : VpnService() {
     private var vlessEngine: VlessXrayEngine? = null
     private val vlessBgSyncRunning = AtomicBoolean(false)
     private var vlessWifiSyncRunnable: Runnable? = null
+    private var aiWatchdogRunnable: Runnable? = null
+    private val aiWatchdog = AiAutoWatchdog()
     @Volatile private var activeExtensionSession: ExtensionSession? = null
     private var heartbeatRunnable: Runnable? = null
     private val running = AtomicBoolean(false)
@@ -99,6 +101,7 @@ class SmartDnsVpnService : VpnService() {
         WhitelistCidrCache.ensureLoaded(this)
         currentSettings = AppSettings.load(this)
         resolver.updatePinnedRoutes(AppSettings.loadRankedRoutes(this))
+        resolver.setExtraFallbackProviders(AppSettings.loadImportedDnsStrategies(this))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -175,6 +178,14 @@ class SmartDnsVpnService : VpnService() {
             }
             ACTION_VLESS_CHECK_NOW -> {
                 vlessEngine?.checkNowAsync()
+                return START_STICKY
+            }
+            ACTION_AI_NEXT_DNS -> {
+                runAiSwitchNextAsync("ручное переключение из уведомления")
+                return START_STICKY
+            }
+            ACTION_AI_CHECK_NOW -> {
+                runAiWatchdogTickAsync(manual = true)
                 return START_STICKY
             }
             else -> {
@@ -323,6 +334,14 @@ class SmartDnsVpnService : VpnService() {
     }
 
     private fun startVpn() {
+        if (tunInterface != null || localDnsServer != null || dpiClient != null || running.get()) {
+            val prevCfg = currentSettings ?: AppSettings.load(this)
+            val nextEffectiveTg = effectiveTelegramModeFor(prevCfg)
+            val keepRelay = nextEffectiveTg != TelegramProxyMode.OFF &&
+                telegramRelay?.isRunning() == true &&
+                telegramRelay?.activeMode() == nextEffectiveTg
+            stopVpn(stopServiceSelf = false, preserveTelegramRelay = keepRelay)
+        }
         var cfg = currentSettings ?: AppSettings.load(this)
         val netId = WifiProfileMonitor.queryCurrentNetwork(this)
         lastHandledBgNetIdentity = netId
@@ -335,11 +354,13 @@ class SmartDnsVpnService : VpnService() {
         }
 
         resolver.updateSystemDirectDns(WifiProfileMonitor.getUnderlyingIpv4DnsServers(this))
-        resolver.clearCache()
+        resolver.resetConnections()
+        resolver.setExtraFallbackProviders(AppSettings.loadImportedDnsStrategies(this))
         val gen = vpnGeneration.incrementAndGet()
         startForegroundSafe()
         registerWakeAndNetworkWatchers()
         startHourlyWifiVlessSyncLoop()
+        startAiWatchdogLoop()
         if (cfg.plusTgWsEnabled && !TgWsPlusManager.isRunning() && TgWsPlusManager.isAvailable()) {
             TgWsPlusManager.startAsync(this)
         }
@@ -559,6 +580,111 @@ class SmartDnsVpnService : VpnService() {
         onDeviceWakeOrNetworkReturn(reason)
     }
 
+    private fun startAiWatchdogLoop() {
+        stopAiWatchdogLoop()
+        aiWatchdog.reset()
+        val r = object : Runnable {
+            override fun run() {
+                if (!running.get()) return
+                runAiWatchdogTickAsync(manual = false)
+                reloadHandler.postDelayed(this, 60_000L)
+            }
+        }
+        aiWatchdogRunnable = r
+        reloadHandler.postDelayed(r, 60_000L)
+    }
+
+    private fun stopAiWatchdogLoop() {
+        aiWatchdogRunnable?.let { reloadHandler.removeCallbacks(it) }
+        aiWatchdogRunnable = null
+        aiWatchdog.cancel()
+    }
+
+    private fun runAiWatchdogTickAsync(manual: Boolean) {
+        if (!running.get()) return
+        val cfg = currentSettings ?: AppSettings.load(this)
+        if (!cfg.dnsEnabled || cfg.vlessEnabled) return
+        val isDpiMode = cfg.dpiEnabled || cfg.vlessEnabled
+        thread(name = "AiWatchdogTick", isDaemon = true) {
+            aiWatchdog.runPeriodicCheck(
+                context = this,
+                resolver = resolver,
+                isDpiMode = isDpiMode,
+                healthCheck = { isHealthy() },
+                onRestartTunnel = {
+                    vpnControlHandler.post {
+                        if (running.get()) {
+                            stopVpn(stopServiceSelf = false, preserveTelegramRelay = true)
+                            startVpn()
+                        }
+                    }
+                },
+                onStrategyApplied = { _, _ ->
+                    currentSettings = AppSettings.load(this)
+                    reloadHandler.post {
+                        updateNotification()
+                        SmartDnsTileService.requestTileRefresh(this)
+                        PorivNetWidgetProvider.requestUpdateAll(this)
+                    }
+                },
+                onNotify = { title, msg -> postAlertNotification(title, msg) },
+                manual = manual
+            )
+        }
+    }
+
+    private fun runAiSwitchNextAsync(reason: String) {
+        if (!running.get()) return
+        val cfg = currentSettings ?: AppSettings.load(this)
+        if (!cfg.dnsEnabled || cfg.vlessEnabled) return
+        postAlertNotification("SmartDNS", "Переключаю на следующий рабочий DNS для Gemini…")
+        thread(name = "AiSwitchNextDns", isDaemon = true) {
+            aiWatchdog.switchToNextWorkingDns(
+                context = this,
+                reason = reason,
+                resolver = resolver,
+                onStrategyApplied = { _, _ ->
+                    currentSettings = AppSettings.load(this)
+                    reloadHandler.post {
+                        updateNotification()
+                        SmartDnsTileService.requestTileRefresh(this)
+                        PorivNetWidgetProvider.requestUpdateAll(this)
+                    }
+                },
+                onNotify = { title, msg -> postAlertNotification(title, msg) },
+                autoRefetchIfExhausted = true
+            )
+        }
+    }
+
+    private fun postAlertNotification(title: String, message: String) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    ALERT_CHANNEL_ID,
+                    "Уведомления SmartDNS (автопереключение)",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
+                nm.createNotificationChannel(ch)
+            }
+            val openIntent = PendingIntent.getActivity(
+                this, 10, Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val n = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_tile_smartdns)
+                .setContentTitle(title)
+                .setContentText(message)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                .setAutoCancel(true)
+                .setContentIntent(openIntent)
+                .build()
+            nm.notify(ALERT_NOTIF_ID, n)
+        } catch (_: Exception) {
+        }
+    }
+
     private fun startHourlyWifiVlessSyncLoop() {
         stopHourlyWifiVlessSyncLoop()
         val r = object : Runnable {
@@ -622,8 +748,8 @@ class SmartDnsVpnService : VpnService() {
         val now = System.currentTimeMillis()
         if (now - lastWakeRefreshMs < 10_000L) return
         lastWakeRefreshMs = now
-        AppSettings.logI("VPN", "Пробуждение/сеть ($reason) — обновляю DNS-кэш и проверяю Telegram-прокси")
-        resolver.clearCache()
+        AppSettings.logI("VPN", "Пробуждение/сеть ($reason) — сбрасываю соединения DNS и проверяю Telegram-прокси")
+        resolver.resetConnections()
         telegramRelay?.triggerImmediateCheck(bypassCooldown = false)
         vlessEngine?.checkNowAsync()
     }
@@ -781,17 +907,21 @@ class SmartDnsVpnService : VpnService() {
 
         val client = DpiNativeClient(this, DpiNativeService::class.java, ":native")
         client.onUnexpectedExit = { err ->
-            if (running.get() && vpnGeneration.get() == gen) {
-                AppSettings.logE("DPI", "Нативный DPIOff остановился: $err")
-                VpnStateBus.setRunning(false, error = "DPIOff: $err")
-                stopVpn(stopServiceSelf = true)
+            vpnControlHandler.post {
+                if (running.get() && vpnGeneration.get() == gen) {
+                    AppSettings.logE("DPI", "Нативный DPIOff остановился: $err")
+                    VpnStateBus.setRunning(false, error = "DPIOff: $err")
+                    stopVpn(stopServiceSelf = true)
+                }
             }
         }
         dpiClient = client
 
-        if (wantVlessXray) {
-            VpnStateBus.setRunning(true, dpiActive = true, banner = "Запуск VLESS (БС)…")
-        }
+        VpnStateBus.setRunning(
+            running = true,
+            dpiActive = true,
+            banner = if (wantVlessXray) "Запуск VLESS (БС)…" else "Запуск ${cfg.activeEngineSummary()}…"
+        )
 
         thread(name = "DpiVpnStarter", isDaemon = true) {
             var effProxyHost = targetProxyHost
@@ -851,8 +981,20 @@ class SmartDnsVpnService : VpnService() {
                         vlessEngine = null
                         AppSettings.logE("VLESS", "Не удалось запустить Xray VLESS: $vErr — откат на SmartDNS + DPIOff")
                         if (!cfg.dpiEnabled) {
-                            VpnStateBus.setRunning(false, error = vErr)
-                            vpnControlHandler.post { stopVpn(stopServiceSelf = true) }
+                            if (cfg.dnsEnabled) {
+                                AppSettings.logW("VLESS", "DPIOff выключен — переключаюсь на лёгкий режим Только SmartDNS")
+                                vpnControlHandler.post {
+                                    if (running.get() && vpnGeneration.get() == gen) {
+                                        val fallbackCfg = cfg.copy(vlessEnabled = false)
+                                        currentSettings = fallbackCfg
+                                        stopVpn(stopServiceSelf = false, preserveTelegramRelay = true)
+                                        startDnsOnlyVpn(fallbackCfg, vpnGeneration.incrementAndGet())
+                                    }
+                                }
+                            } else {
+                                VpnStateBus.setRunning(false, error = vErr)
+                                vpnControlHandler.post { stopVpn(stopServiceSelf = true) }
+                            }
                             return@thread
                         }
                     }
@@ -891,9 +1033,11 @@ class SmartDnsVpnService : VpnService() {
             }
             if (!ok || !running.get()) {
                 AppSettings.logE("DPI", "Ошибка старта DPIOff: $err")
-                if (running.get() && vpnGeneration.get() == gen) {
-                    VpnStateBus.setRunning(false, error = "Ошибка DPIOff: $err")
-                    stopVpn(stopServiceSelf = true)
+                vpnControlHandler.post {
+                    if (running.get() && vpnGeneration.get() == gen) {
+                        VpnStateBus.setRunning(false, error = "Ошибка DPIOff: $err")
+                        stopVpn(stopServiceSelf = true)
+                    }
                 }
                 return@thread
             }
@@ -1007,6 +1151,16 @@ class SmartDnsVpnService : VpnService() {
         }
     }
 
+    fun isHealthy(): Pair<Boolean, String> {
+        if (!running.get() || !VpnStateBus.isRunning()) return false to "VPN остановлен"
+        if (tunInterface == null) return false to "TUN-интерфейс отсутствует"
+        val cfg = currentSettings ?: AppSettings.load(this)
+        if ((cfg.dpiEnabled || cfg.vlessEnabled) && localDnsServer?.isAlive() != true) {
+            return false to "локальный DNS :1053 не отвечает"
+        }
+        return true to "OK"
+    }
+
     private fun stopVpn(stopServiceSelf: Boolean, preserveTelegramRelay: Boolean = false) {
         cancelPendingTunnelRestart()
         vpnGeneration.incrementAndGet()
@@ -1014,6 +1168,7 @@ class SmartDnsVpnService : VpnService() {
         activeTunnelFingerprint = ""
         unregisterWakeAndNetworkWatchers()
         stopHourlyWifiVlessSyncLoop()
+        stopAiWatchdogLoop()
 
         heartbeatRunnable?.let { reloadHandler.removeCallbacks(it) }
         heartbeatRunnable = null
@@ -1112,6 +1267,11 @@ class SmartDnsVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val nextDnsIntent = PendingIntent.getService(
+            this, 2, Intent(this, SmartDnsVpnService::class.java).setAction(ACTION_AI_NEXT_DNS),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val cfg = currentSettings ?: AppSettings.load(this)
         val wlTag = if (cfg.useAppWhitelist) " · Белый список (${cfg.whitelistedApps.size})" else ""
         val sub = if (cfg.vlessEnabled) {
@@ -1122,14 +1282,16 @@ class SmartDnsVpnService : VpnService() {
             "${cfg.enabledProviderNames().firstOrNull() ?: "SmartDNS"}$wlTag"
         }
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val nb = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_smartdns)
             .setContentTitle("PorivNet · ${cfg.activeEngineSummary()}")
             .setContentText(sub)
             .setOngoing(true)
             .setContentIntent(openIntent)
-            .addAction(0, "Выключить", stopIntent)
-            .build()
+        if (!cfg.vlessEnabled && cfg.dnsEnabled) {
+            nb.addAction(0, "⏭ След. DNS", nextDnsIntent)
+        }
+        return nb.addAction(0, "Выключить", stopIntent).build()
     }
 
     companion object {
@@ -1144,7 +1306,9 @@ class SmartDnsVpnService : VpnService() {
         private const val VIRTUAL_DNS_1 = "10.215.0.2"
         private const val VIRTUAL_DNS_2 = "10.215.0.3"
         private const val CHANNEL_ID = "smartdns_vpn_channel"
+        private const val ALERT_CHANNEL_ID = "smartdns_alert_channel"
         private const val NOTIF_ID = 1042
+        private const val ALERT_NOTIF_ID = 1043
 
         fun startService(context: Context) {
             val i = Intent(context, SmartDnsVpnService::class.java).setAction(ACTION_START)
@@ -1182,7 +1346,21 @@ class SmartDnsVpnService : VpnService() {
         const val ACTION_VLESS_SWITCH_NODE = "ru.muratoptimizer.smartdns.VLESS_SWITCH_NODE"
         const val ACTION_VLESS_NEXT_RESERVE = "ru.muratoptimizer.smartdns.VLESS_NEXT_RESERVE"
         const val ACTION_VLESS_CHECK_NOW = "ru.muratoptimizer.smartdns.VLESS_CHECK_NOW"
+        const val ACTION_AI_NEXT_DNS = "ru.muratoptimizer.smartdns.AI_NEXT_DNS"
+        const val ACTION_AI_CHECK_NOW = "ru.muratoptimizer.smartdns.AI_CHECK_NOW"
         const val EXTRA_VLESS_NODE_ID = "extra_vless_node_id"
+
+        fun switchNextAiDns(context: Context) {
+            if (!VpnStateBus.isRunning()) return
+            val i = Intent(context, SmartDnsVpnService::class.java).setAction(ACTION_AI_NEXT_DNS)
+            context.startService(i)
+        }
+
+        fun triggerAiCheckNow(context: Context) {
+            if (!VpnStateBus.isRunning()) return
+            val i = Intent(context, SmartDnsVpnService::class.java).setAction(ACTION_AI_CHECK_NOW)
+            context.startService(i)
+        }
 
         fun triggerTelegramCheckNow(context: Context) {
             if (!VpnStateBus.isRunning()) return

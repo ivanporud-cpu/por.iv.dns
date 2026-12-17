@@ -663,7 +663,17 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val prevStratId = settings.activeStrategyId
+        settings = AppSettings.load(this)
+        val freshAi = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.AI), aiSortMode)
+        if (freshAi.isNotEmpty()) {
+            aiResults = freshAi
+        }
         renderSettings()
+        if (settings.activeStrategyId != prevStratId) {
+            renderDnsTab(StrategyScope.AI, selectActive = true)
+            updateServiceStatusTiles()
+        }
     }
 
     private fun handleAutoStartIntent(launchIntent: Intent?, allowFromSetting: Boolean) {
@@ -2613,19 +2623,8 @@ class MainActivity : AppCompatActivity() {
         renderProbedOrCachedTile(
             key = "youtube",
             fallback = {
-                val ytDpiRes = activeDpi?.siteResults?.firstOrNull {
-                    it.ok && (it.host.contains("youtube.com") || it.host.contains("youtu.be") ||
-                        it.host.contains("googlevideo.com") || it.host.contains("ytimg.com"))
-                }
-                val ytWebRes = activeWeb?.targetResults?.firstOrNull {
-                    it.ok && (it.host.contains("youtube.com") || it.host.contains("youtu.be"))
-                }
-                when {
-                    ytDpiRes != null -> applyTileVisual("youtube", 1, "✓", "DPIOff · ${ytDpiRes.pingMs} мс")
-                    ytWebRes != null -> applyTileVisual("youtube", 1, "✓", "DNS · ${ytWebRes.tlsMs} мс")
-                    activeDpi != null || activeWeb != null -> applyTileVisual("youtube", -1, "✖", "нет доступа")
-                    else -> applyTileVisual("youtube", 0, "—", "тап — пинг")
-                }
+                if (vpnRunning) applyTileVisual("youtube", 2, "⟳", "проверка…")
+                else applyTileVisual("youtube", 0, "—", "выкл. · тап — пинг")
             }
         )
 
@@ -2657,7 +2656,8 @@ class MainActivity : AppCompatActivity() {
             it.ok && (it.host.contains("telegram.org") || it.host.contains("t.me"))
         }
         val tgManualLive = liveTileOutcomes["telegram"]
-        val preferManualTg = tgManualLive != null && tgManualLive.checkedAtMs >= tgSnap.lastCheckMs
+        val tgFresh = tgManualLive != null && (System.currentTimeMillis() - tgManualLive.checkedAtMs) <= 120_000L
+        val preferManualTg = tgFresh && tgManualLive != null && tgManualLive.checkedAtMs >= tgSnap.lastCheckMs
         when {
             manualProbingTiles.contains("telegram") -> applyTileVisual("telegram", 2, "⟳", "пинг…")
             preferManualTg && tgManualLive != null -> {
@@ -2670,16 +2670,10 @@ class MainActivity : AppCompatActivity() {
                 applyTileVisual("telegram", 1, "✓", "Прокси · $pTxt")
             }
             tgAutoChecking -> applyTileVisual("telegram", 2, "⟳", "подбор прокси…")
-            tgDpiRes != null -> applyTileVisual("telegram", 1, "✓", "DPIOff · ${tgDpiRes.pingMs} мс")
-            tgWebRes != null -> applyTileVisual("telegram", 1, "✓", "DNS · ${tgWebRes.tlsMs} мс")
-            !vpnRunning && tgMode != TelegramProxyMode.OFF && tgSocksPool.isNotEmpty() -> {
-                val bestMs = tgSocksPool.firstOrNull()?.pingMs ?: 0
-                applyTileVisual("telegram", 1, "✓", "резерв ${tgSocksPool.size} · ${bestMs} мс")
-            }
-            vpnRunning && tgMode != TelegramProxyMode.OFF && tgSnap.relayRunning ->
-                applyTileVisual("telegram", -1, "✖", "поиск прокси")
-            activeDpi != null || activeWeb != null -> applyTileVisual("telegram", -1, "✖", "нет прокси")
-            else -> applyTileVisual("telegram", 0, "—", "тап — пинг")
+            vpnRunning -> applyTileVisual("telegram", 2, "⟳", "проверка…")
+            tgMode != TelegramProxyMode.OFF && tgSocksPool.isNotEmpty() ->
+                applyTileVisual("telegram", 0, "—", "резерв ${tgSocksPool.size} · выкл.")
+            else -> applyTileVisual("telegram", 0, "—", "выкл. · тап — пинг")
         }
         }
 
@@ -2687,31 +2681,14 @@ class MainActivity : AppCompatActivity() {
         renderProbedOrCachedTile(
             key = "perplexity",
             fallback = {
-                val perpAi = activeAi?.targetResults?.firstOrNull { it.host.contains("perplexity.ai") }
-                when {
-                    perpAi != null && perpAi.ok -> {
-                        val ms = if (perpAi.tlsMs > 0) "${perpAi.tlsMs} мс" else "OK"
-                        applyTileVisual("perplexity", 1, "✓", ms)
-                    }
-                    vpnRunning && settings.dpiEnabled -> applyTileVisual("perplexity", 0, "—", "DPIOff · тап")
-                    else -> applyTileVisual("perplexity", 0, "—", "тап — пинг")
-                }
+                if (vpnRunning) applyTileVisual("perplexity", 2, "⟳", "проверка…")
+                else applyTileVisual("perplexity", 0, "—", "выкл. · тап — пинг")
             }
         )
 
-        // 4..10. Нейросети через SmartDNS
-        val aiTileMatchers: List<Pair<String, (TargetProbeResult) -> Boolean>> = listOf(
-            "gemini" to { t -> t.host == "gemini.google.com" || t.host.contains("generativelanguage") || t.host.contains("aistudio.google") },
-            "chatgpt" to { t -> t.host.contains("chatgpt.com") || t.host.contains("openai.com") },
-            "claude" to { t -> t.host.contains("claude.ai") || t.host.contains("anthropic.com") },
-            "grok" to { t -> t.host.contains("grok.com") || t.host.contains("x.ai") },
-            "cursor" to { t -> t.host.contains("cursor.com") },
-            "copilot" to { t -> t.host.contains("copilot.github.com") },
-            "elevenlabs" to { t -> t.host.contains("elevenlabs.io") }
-        )
-
-        val pinnedMap = AppSettings.loadRankedRoutes(this)
-        for ((key, matcher) in aiTileMatchers) {
+        // 4..10. Нейросети через SmartDNS (не показываем старые зелёные статусы из кэша/пинов!)
+        val aiKeys = listOf("gemini", "chatgpt", "claude", "grok", "cursor", "copilot", "elevenlabs")
+        for (key in aiKeys) {
             if (!settings.dnsEnabled && !(vpnRunning && settings.vlessEnabled)) {
                 applyTileVisual(key, 0, "—", "SmartDNS выкл.")
                 continue
@@ -2719,38 +2696,8 @@ class MainActivity : AppCompatActivity() {
             renderProbedOrCachedTile(
                 key = key,
                 fallback = {
-                    if (activeAi == null) {
-                        val pinHost = when (key) {
-                            "gemini" -> pinnedMap["gemini.google.com"]
-                            "chatgpt" -> pinnedMap["chatgpt.com"]
-                            "claude" -> pinnedMap["claude.ai"]
-                            "grok" -> pinnedMap["grok.com"]
-                            "cursor" -> pinnedMap["cursor.com"]
-                            "copilot" -> pinnedMap["copilot.github.com"]
-                            "elevenlabs" -> pinnedMap["elevenlabs.io"]
-                            else -> null
-                        }
-                        if (pinHost != null && pinHost.ips.isNotEmpty()) {
-                            val rtt = pinHost.ips.first().rttMs
-                            applyTileVisual(key, 1, "✓", if (rtt > 0) "PIN · ${rtt} мс" else "PIN готов")
-                        } else {
-                            applyTileVisual(key, 0, "—", "тап — пинг")
-                        }
-                    } else {
-                        val matchedTargets = activeAi.targetResults.filter(matcher)
-                        val okTarget = matchedTargets.filter { it.ok }.minByOrNull { it.tlsMs }
-                        when {
-                            okTarget != null -> {
-                                val ms = if (okTarget.tlsMs > 0) "${okTarget.tlsMs} мс" else "OK"
-                                applyTileVisual(key, 1, "✓", ms)
-                            }
-                            matchedTargets.isNotEmpty() -> {
-                                val reason = matchedTargets.first().stage?.label ?: "недоступен"
-                                applyTileVisual(key, -1, "✖", reason)
-                            }
-                            else -> applyTileVisual(key, 0, "—", "тап — пинг")
-                        }
-                    }
+                    if (vpnRunning) applyTileVisual(key, 2, "⟳", "проверка…")
+                    else applyTileVisual(key, 0, "—", "выкл. · тап — пинг")
                 }
             )
         }
@@ -2763,7 +2710,7 @@ class MainActivity : AppCompatActivity() {
         }
         val live = liveTileOutcomes[key]
         val isBgChecking = carouselProbingTiles.contains(key)
-        if (live != null) {
+        if (live != null && (System.currentTimeMillis() - live.checkedAtMs) <= 120_000L) {
             val state = if (live.ok) 1 else -1
             val mark = if (isBgChecking) "⟳" else if (live.ok) "✓" else "✖"
             applyTileVisual(key, state, mark, live.sub)
@@ -3320,6 +3267,11 @@ class MainActivity : AppCompatActivity() {
                 speedHandler.postDelayed({
                     if (!isFinishing && !isDestroyed) maybeAutoCheckGithubUpdate()
                 }, 3000L)
+                speedHandler.postDelayed({
+                    if (!isFinishing && !isDestroyed && VpnStateBus.isRunning()) {
+                        probeAllTilesNow(silentToast = true)
+                    }
+                }, 900L)
             }
             if (pendingAutoMinimize) {
                 pendingAutoMinimize = false

@@ -10,6 +10,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -143,26 +144,22 @@ object ServiceTileProber {
                 else TileProbeOutcome(key, false, 0, errHttp)
             }
             "chatgpt" -> {
-                val (ok1, ms1, err1) = httpProbeViaVlessSocks5(port, "chatgpt.com", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
-                if (ok1) return TileProbeOutcome(key, true, ms1, "VLESS · ${ms1} мс")
-                val (ok2, ms2, err2) = httpProbeViaVlessSocks5(port, "api.openai.com", "/", checkGeoblock = true, allowCfChallenge = true)
-                if (ok2) TileProbeOutcome(key, true, ms2, "VLESS · ${ms2} мс")
-                else TileProbeOutcome(key, false, 0, if (err1 == "геоблок РФ") err1 else err2)
+                val (ok1, ms1, err1) = httpProbeViaVlessSocks5(port, "chatgpt.com", "/robots.txt", checkGeoblock = true, allowCfChallenge = false)
+                if (ok1) TileProbeOutcome(key, true, ms1, "VLESS · ${ms1} мс")
+                else TileProbeOutcome(key, false, 0, err1)
             }
             "claude" -> {
-                val (ok1, ms1, err1) = httpProbeViaVlessSocks5(port, "claude.ai", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
-                if (ok1) return TileProbeOutcome(key, true, ms1, "VLESS · ${ms1} мс")
-                val (ok2, ms2, err2) = httpProbeViaVlessSocks5(port, "www.anthropic.com", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
-                if (ok2) TileProbeOutcome(key, true, ms2, "VLESS · ${ms2} мс")
-                else TileProbeOutcome(key, false, 0, if (err1 == "геоблок РФ") err1 else err2)
+                val (ok1, ms1, err1) = httpProbeViaVlessSocks5(port, "claude.ai", "/robots.txt", checkGeoblock = true, allowCfChallenge = false)
+                if (ok1) TileProbeOutcome(key, true, ms1, "VLESS · ${ms1} мс")
+                else TileProbeOutcome(key, false, 0, err1)
             }
             "grok" -> {
-                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "grok.com", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
+                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "grok.com", "/robots.txt", checkGeoblock = true, allowCfChallenge = false)
                 if (ok) TileProbeOutcome(key, true, ms, "VLESS · ${ms} мс")
                 else TileProbeOutcome(key, false, 0, err)
             }
             "cursor" -> {
-                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "cursor.com", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
+                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "cursor.com", "/robots.txt", checkGeoblock = true, allowCfChallenge = false)
                 if (ok) TileProbeOutcome(key, true, ms, "VLESS · ${ms} мс")
                 else TileProbeOutcome(key, false, 0, err)
             }
@@ -172,12 +169,12 @@ object ServiceTileProber {
                 else TileProbeOutcome(key, false, 0, err)
             }
             "elevenlabs" -> {
-                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "elevenlabs.io", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
+                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "elevenlabs.io", "/robots.txt", checkGeoblock = true, allowCfChallenge = false)
                 if (ok) TileProbeOutcome(key, true, ms, "VLESS · ${ms} мс")
                 else TileProbeOutcome(key, false, 0, err)
             }
             "perplexity" -> {
-                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "www.perplexity.ai", "/robots.txt", checkGeoblock = true, allowCfChallenge = true)
+                val (ok, ms, err) = httpProbeViaVlessSocks5(port, "www.perplexity.ai", "/robots.txt", checkGeoblock = true, allowCfChallenge = false)
                 if (ok) TileProbeOutcome(key, true, ms, "VLESS · ${ms} мс")
                 else TileProbeOutcome(key, false, 0, err)
             }
@@ -431,40 +428,40 @@ object ServiceTileProber {
         val activeAiEval = aiResults.firstOrNull { it.strategy.id == settings.activeStrategyId && it.targetResults.isNotEmpty() }
             ?: aiResults.firstOrNull { it.targetResults.isNotEmpty() }
 
-        var lastErr = "недоступен"
-        for (host in hosts) {
-            val ip = resolveAiTargetIp(host, settings, vpnRunning, pinnedMap, activeAiEval, forceFresh)
-            if (ip.isEmpty()) {
-                lastErr = "нет маршрута"
-                continue
-            }
-            if (SmartDnsResolver.isKnownDirectGeoBlockedIp(host, ip)) {
-                lastErr = "геоблок РФ"
-                continue
-            }
-
-            val (okDirect, msDirect, errDirect) = tlsHandshakeDirect(ip, host, PROBE_TIMEOUT_MS, checkHttp = true)
-            if (okDirect) {
-                return TileProbeOutcome(key, true, msDirect, "${msDirect} мс")
-            }
-            if (errDirect.contains("/sorry/") || errDirect.contains("геоблок") || errDirect.contains("429")) {
-                return TileProbeOutcome(key, false, 0, errDirect)
-            }
-
-            if (vpnRunning && settings.dpiEnabled) {
-                val (okDpi, msDpi, errDpi) = tlsHandshakeViaLocalSocks5(ip, host, PROBE_TIMEOUT_MS, checkHttp = true)
-                if (okDpi) {
-                    return TileProbeOutcome(key, true, msDpi, "${msDpi} мс")
-                }
-                if (errDpi.contains("/sorry/") || errDpi.contains("геоблок") || errDpi.contains("429")) {
-                    return TileProbeOutcome(key, false, 0, errDpi)
-                }
-                lastErr = errDpi
-            } else {
-                lastErr = errDirect
-            }
+        val primaryHost = hosts.first()
+        val primaryIp = resolveAiTargetIp(primaryHost, settings, vpnRunning, pinnedMap, activeAiEval, forceFresh)
+        if (primaryIp.isEmpty()) {
+            return TileProbeOutcome(key, false, 0, if (vpnRunning) "DNS не отвечает" else "нет маршрута")
         }
-        return TileProbeOutcome(key, false, 0, lastErr)
+        if (SmartDnsResolver.isKnownDirectGeoBlockedIp(primaryHost, primaryIp)) {
+            return TileProbeOutcome(key, false, 0, "геоблок РФ")
+        }
+
+        val (okDirect, msDirect, errDirect) = tlsHandshakeDirect(primaryIp, primaryHost, PROBE_TIMEOUT_MS, checkHttp = true)
+        if (okDirect) {
+            if (key == "gemini" && hosts.size > 1) {
+                val secHost = hosts[1]
+                val secIp = resolveAiTargetIp(secHost, settings, vpnRunning, pinnedMap, activeAiEval, forceFresh)
+                if (secIp.isNotEmpty() && SmartDnsResolver.isKnownDirectGeoBlockedIp(secHost, secIp)) {
+                    return TileProbeOutcome(key, false, 0, "геоблок API")
+                }
+            }
+            return TileProbeOutcome(key, true, msDirect, "${msDirect} мс")
+        }
+        if (errDirect.contains("заблок") || errDirect.contains("/sorry/") || errDirect.contains("геоблок") ||
+            errDirect.contains("429") || errDirect.contains("403") || errDirect.contains("чужой серт")
+        ) {
+            return TileProbeOutcome(key, false, 0, errDirect)
+        }
+
+        if (vpnRunning && settings.dpiEnabled) {
+            val (okDpi, msDpi, errDpi) = tlsHandshakeViaLocalSocks5(primaryIp, primaryHost, PROBE_TIMEOUT_MS, checkHttp = true)
+            if (okDpi) {
+                return TileProbeOutcome(key, true, msDpi, "${msDpi} мс")
+            }
+            return TileProbeOutcome(key, false, 0, errDpi.ifBlank { errDirect })
+        }
+        return TileProbeOutcome(key, false, 0, errDirect)
     }
 
     private fun resolveDirectIp(
@@ -506,17 +503,27 @@ object ServiceTileProber {
         activeAiEval: StrategyEvalResult?,
         forceFresh: Boolean
     ): String {
+        // Когда VPN работает, проверяем ТОЛЬКО живой резолв через текущий туннель (не старый кэш/пин!)
+        if (vpnRunning) {
+            return if (settings.dpiEnabled) {
+                queryUdpSingleA("127.0.0.1", DpiProtocol.LOCAL_SMARTDNS_PORT, host, 1400)
+            } else {
+                try {
+                    InetAddress.getAllByName(host)
+                        .filterIsInstance<Inet4Address>()
+                        .mapNotNull { it.hostAddress }
+                        .firstOrNull { !it.startsWith("0.") && !it.startsWith("127.") && !it.startsWith("10.") }
+                        .orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+            }
+        }
+
         val pinned = pinnedMap[host]?.ips
             ?.map { it.ip }
             ?.firstOrNull { it.isNotBlank() && !SmartDnsResolver.isKnownDirectGeoBlockedIp(host, it) }
         if (!pinned.isNullOrEmpty()) return pinned
-
-        if (vpnRunning) {
-            val localIp = queryUdpSingleA("127.0.0.1", DpiProtocol.LOCAL_SMARTDNS_PORT, host, 1100)
-            if (localIp.isNotEmpty() && !SmartDnsResolver.isKnownDirectGeoBlockedIp(host, localIp)) {
-                return localIp
-            }
-        }
 
         val evalIp = activeAiEval?.targetResults
             ?.firstOrNull { it.host == host && it.ok && it.ip.isNotBlank() && !SmartDnsResolver.isKnownDirectGeoBlockedIp(host, it.ip) }

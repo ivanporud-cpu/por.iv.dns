@@ -180,6 +180,19 @@ data class SettingsSnapshot(
             h.endsWith(".pereval.top") ||
             h.endsWith(".wlrus.cfd") ||
             h.endsWith(".webshiftvpn.ru") ||
+            h.endsWith(".magicdns.ru") ||
+            h.endsWith(".lunemi.ru") ||
+            h.endsWith(".commonnet.work") ||
+            h.endsWith(".yo1nk.app") ||
+            h.endsWith(".keyoneday.ru") ||
+            h.endsWith(".gonestore.ru") ||
+            h.endsWith(".astracat.ru") ||
+            h.endsWith(".astracat.network") ||
+            h.endsWith(".zapret.moe") ||
+            h.endsWith(".mafioznik.xyz") ||
+            h.endsWith(".portbuddy.tech") ||
+            h.endsWith(".magicinfo.art") ||
+            h.endsWith(".403.online") ||
             DnsCatalog.ALL_DOH_BYPASS_HOSTS.contains(h) ||
             AppSettings.importedDohHostsCached.contains(h)
         ) {
@@ -558,42 +571,134 @@ object AppSettings {
         "autopush-cloudcode-pa.sandbox.googleapis.com",
         "staging-cloudcode-pa.googleapis.com",
         "cloudcode-pa.googleapis.com",
-        "aicode.googleapis.com"
+        "aicode.googleapis.com",
+        "aicode.clients.google.com",
+        "aicode.clients6.google.com",
+        "alkalicore-pa.clients.google.com",
+        "alkalimakersuite-pa.clients.google.com",
+        "webchannel-alkalimakersuite-pa.clients.google.com",
+        "antigravity.google.com",
+        "antigravity.static.usercontent.goog",
+        "g.ai",
+        "gemma.ai"
     )
 
     val PACK_OPENAI = listOf(
         "chatgpt.com",
+        "chat.com",
+        "chatgpt.site",
         "openai.com",
+        "openai.org",
         "api.openai.com",
         "auth.openai.com",
         "auth0.openai.com",
+        "platform.openai.com",
+        "cdn.platform.openai.com",
+        "developers.openai.com",
         "oaistatic.com",
+        "oaistatsig.com",
         "oaiusercontent.com",
         "sora.com",
+        "sora.chatgpt.com",
+        "searchgpt.com",
+        "crixet.com",
+        "ab.chatgpt.com",
+        "operator.chatgpt.com",
+        "videos.openai.com",
+        "webrtc.chatgpt.com",
         "chatgpt.livekit.cloud",
-        "turn.livekit.cloud"
+        "host.livekit.cloud",
+        "turn.livekit.cloud",
+        "openai.com.cdn.cloudflare.net",
+        "openaiapi-site.azureedge.net",
+        "openaiassets.blob.core.windows.net",
+        "production-openaicom-storage.azureedge.net"
     )
 
     val PACK_CLAUDE = listOf(
         "claude.ai",
         "anthropic.com",
         "claude.com",
-        "claude.site"
+        "claude.site",
+        "clau.de",
+        "claude.app",
+        "claude.dev",
+        "claude.new",
+        "claudeacademy.com",
+        "claudemcpclient.com",
+        "claudemcpcontent.com",
+        "claudepages.dev",
+        "claudestudio.com",
+        "claudeusercontent.com",
+        "anthropic.team",
+        "ant.dev",
+        "antspace.dev",
+        "api.anthropic.com",
+        "console.anthropic.com",
+        "servd-anthropic-website.b-cdn.net"
     )
 
     val PACK_DEV_AI = listOf(
         "copilot.github.com",
         "api.githubcopilot.com",
         "githubcopilot.com",
+        "api.individual.githubcopilot.com",
+        "proxy.individual.githubcopilot.com",
         "copilot-proxy.githubusercontent.com",
+        "copilot-workspace.githubnext.com",
         "copilot.microsoft.com",
+        "copilot.com",
+        "copilot.cloud.microsoft",
+        "copilot-stg.com",
+        "sydney.bing.com",
+        "edgeservices.bing.com",
+        "designer.microsoft.com",
         "cursor.com",
         "cursor.sh",
+        "cursor-cdn.com",
+        "cursorapi.com",
+        "cursorvm.com",
+        "api2.cursor.sh",
+        "api3.cursor.sh",
+        "api4.cursor.sh",
+        "api5.cursor.sh",
+        "authenticate.cursor.sh",
+        "authenticator.cursor.sh",
         "windsurf.com",
+        "windsurf.build",
         "codeium.com",
+        "codeiumdata.com",
         "grok.com",
+        "grok.x.com",
+        "grokbot.com",
+        "grokipedia.com",
+        "assets.grok.com",
         "x.ai",
+        "accounts.x.ai",
         "elevenlabs.io",
+        "elevenlabs.com",
+        "elevenlabsusercontent.com",
+        "elevenreader.io",
+        "api.elevenlabs.io",
+        "api.us.elevenlabs.io",
+        "deepseek.com",
+        "deepseeksvc.com",
+        "jetbrains.ai",
+        "api.jetbrains.ai",
+        "grazie.ai",
+        "grazie.aws.intellij.net",
+        "trae.ai",
+        "devin.ai",
+        "cline.bot",
+        "opencode.ai",
+        "openrouter.ai",
+        "manus.im",
+        "manuscdn.com",
+        "groq.com",
+        "api.groq.com",
+        "mistral.ai",
+        "chat.mistral.ai",
+        "meta.ai",
         "midjourney.com",
         "character.ai",
         "poe.com",
@@ -610,6 +715,7 @@ object AppSettings {
         "ideogram.ai",
         "leonardo.ai",
         "v0.dev",
+        "v0.app",
         "bolt.new",
         "lovable.dev",
         "replit.com",
@@ -1807,7 +1913,9 @@ object AppSettings {
                 map[item.id] = item
             }
         }
-        val clean = map.values.take(60)
+        val clean = map.values
+            .sortedBy { if (it.category == "Bot-SmartDNS" || it.category == "Bot-Relay") 0 else 1 }
+            .take(120)
         val arr = JSONArray()
         for (s in clean) {
             val o = JSONObject()
