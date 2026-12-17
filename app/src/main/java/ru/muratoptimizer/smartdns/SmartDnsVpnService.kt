@@ -1014,7 +1014,7 @@ class SmartDnsVpnService : VpnService() {
                 }
                 return@thread
             }
-            val (ok, err) = client.startBlocking(
+            var (ok, err) = client.startBlocking(
                 args = argv,
                 host = effProxyHost,
                 port = effProxyPort,
@@ -1031,12 +1031,68 @@ class SmartDnsVpnService : VpnService() {
             if (vpnGeneration.get() != gen) {
                 return@thread
             }
+
+            if (!ok && running.get() && !useVlessXray &&
+                cfg.dpiCommand.trim() != DpiCatalog.DEFAULT_DPI_COMMAND &&
+                !err.contains("libhev-socks5-tunnel", ignoreCase = true)
+            ) {
+                AppSettings.logW("DPI", "Старт с командой '${cfg.dpiCommand}' не удался ($err) — пробую стандартную команду DPIOff")
+                val retryFd = try {
+                    ParcelFileDescriptor.dup(pfd.fileDescriptor)
+                } catch (_: Exception) {
+                    null
+                }
+                if (retryFd != null) {
+                    val defaultArgv = DpiCatalog.buildByeDpiArgv(
+                        command = DpiCatalog.DEFAULT_DPI_COMMAND,
+                        host = DpiProtocol.VPN_PROXY_HOST,
+                        port = DpiProtocol.VPN_PROXY_PORT,
+                        sni = cfg.dpiSni,
+                        skipDesyncIpsetPath = tgIpsetPath,
+                        context = this,
+                        hostCacheFilePath = hostCachePath
+                    )
+                    val retryRes = client.startBlocking(
+                        args = defaultArgv,
+                        host = effProxyHost,
+                        port = effProxyPort,
+                        dnsRedirectPort = DpiProtocol.LOCAL_SMARTDNS_PORT,
+                        blockQuic = cfg.blockIpv6OnSmartDns,
+                        tgRelayPort = activeTgRelayPort,
+                        tunFd = retryFd,
+                        skipByeDpi = false,
+                        tunMtu = effectiveMtu,
+                        timeoutMs = 10_000L
+                    )
+                    try { retryFd.close() } catch (_: Exception) {}
+                    ok = retryRes.first
+                    err = retryRes.second
+                }
+            }
+
+            if (vpnGeneration.get() != gen) {
+                return@thread
+            }
             if (!ok || !running.get()) {
                 AppSettings.logE("DPI", "Ошибка старта DPIOff: $err")
-                vpnControlHandler.post {
-                    if (running.get() && vpnGeneration.get() == gen) {
-                        VpnStateBus.setRunning(false, error = "Ошибка DPIOff: $err")
-                        stopVpn(stopServiceSelf = true)
+                if (running.get() && cfg.dnsEnabled && !useVlessXray) {
+                    AppSettings.logW("VPN", "DPIOff недоступен ($err) — безопасный откат на режим Только SmartDNS")
+                    postAlertNotification("DPIOff недоступен — включён SmartDNS", "Причина: $err")
+                    vpnControlHandler.post {
+                        if (running.get() && vpnGeneration.get() == gen) {
+                            val fallbackCfg = cfg.copy(dpiEnabled = false, vlessEnabled = false)
+                            currentSettings = fallbackCfg
+                            stopVpn(stopServiceSelf = false, preserveTelegramRelay = true)
+                            startDnsOnlyVpn(fallbackCfg, vpnGeneration.incrementAndGet())
+                        }
+                    }
+                } else {
+                    vpnControlHandler.post {
+                        if (running.get() && vpnGeneration.get() == gen) {
+                            VpnStateBus.setRunning(false, error = "Ошибка DPIOff: $err")
+                            postAlertNotification("Ошибка запуска VPN", err)
+                            stopVpn(stopServiceSelf = true)
+                        }
                     }
                 }
                 return@thread

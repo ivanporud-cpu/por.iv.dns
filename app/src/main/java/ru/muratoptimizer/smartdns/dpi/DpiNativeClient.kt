@@ -28,6 +28,7 @@ class DpiNativeClient(
     private var helloLatch = CountDownLatch(1)
     private var startLatch = CountDownLatch(1)
     private val closed = AtomicBoolean(false)
+    private val starting = AtomicBoolean(false)
     private val errorRef = AtomicReference<String?>(null)
 
     @Volatile
@@ -53,7 +54,7 @@ class DpiNativeClient(
                 errorRef.set(err)
                 helloLatch.countDown()
                 startLatch.countDown()
-                if (!closed.get()) {
+                if (!closed.get() && !starting.get()) {
                     onUnexpectedExit?.invoke(err)
                 }
             }
@@ -86,7 +87,9 @@ class DpiNativeClient(
                 errorRef.compareAndSet(null, err)
                 helloLatch.countDown()
                 startLatch.countDown()
-                onUnexpectedExit?.invoke(err)
+                if (!starting.get()) {
+                    onUnexpectedExit?.invoke(err)
+                }
             }
         }
     }
@@ -103,41 +106,46 @@ class DpiNativeClient(
         tunMtu: Int = 8500,
         timeoutMs: Long = 10_000L
     ): Pair<Boolean, String> {
-        val firstRes = startAttempt(
-            args = args,
-            host = host,
-            port = port,
-            dnsRedirectPort = dnsRedirectPort,
-            blockQuic = blockQuic,
-            tgRelayPort = tgRelayPort,
-            tunFd = tunFd,
-            skipByeDpi = skipByeDpi,
-            tunMtu = tunMtu,
-            timeoutMs = timeoutMs
-        )
-        if (firstRes.first) return firstRes
+        starting.set(true)
+        try {
+            val firstRes = startAttempt(
+                args = args,
+                host = host,
+                port = port,
+                dnsRedirectPort = dnsRedirectPort,
+                blockQuic = blockQuic,
+                tgRelayPort = tgRelayPort,
+                tunFd = tunFd,
+                skipByeDpi = skipByeDpi,
+                tunMtu = tunMtu,
+                timeoutMs = timeoutMs
+            )
+            if (firstRes.first) return firstRes
 
-        val err = firstRes.second
-        val isStaleProcessErr = err.contains("уже был использован", ignoreCase = true) ||
-            err.contains("аварийно завершился", ignoreCase = true) ||
-            err.contains("процесс остановлен", ignoreCase = true) ||
-            err.contains("Таймаут запуска", ignoreCase = true)
-        if (!isStaleProcessErr) return firstRes
+            val err = firstRes.second
+            val isStaleProcessErr = err.contains("уже был использован", ignoreCase = true) ||
+                err.contains("аварийно завершился", ignoreCase = true) ||
+                err.contains("процесс остановлен", ignoreCase = true) ||
+                err.contains("Таймаут запуска", ignoreCase = true)
+            if (!isStaleProcessErr) return firstRes
 
-        DiagLogger.w("DPI", "Повторный запуск $processSuffix после сбоя: $err")
-        try { Thread.sleep(350L) } catch (_: InterruptedException) {}
-        return startAttempt(
-            args = args,
-            host = host,
-            port = port,
-            dnsRedirectPort = dnsRedirectPort,
-            blockQuic = blockQuic,
-            tgRelayPort = tgRelayPort,
-            tunFd = tunFd,
-            skipByeDpi = skipByeDpi,
-            tunMtu = tunMtu,
-            timeoutMs = timeoutMs
-        )
+            DiagLogger.w("DPI", "Повторный запуск $processSuffix после сбоя: $err")
+            try { Thread.sleep(350L) } catch (_: InterruptedException) {}
+            return startAttempt(
+                args = args,
+                host = host,
+                port = port,
+                dnsRedirectPort = dnsRedirectPort,
+                blockQuic = blockQuic,
+                tgRelayPort = tgRelayPort,
+                tunFd = tunFd,
+                skipByeDpi = skipByeDpi,
+                tunMtu = tunMtu,
+                timeoutMs = timeoutMs
+            )
+        } finally {
+            starting.set(false)
+        }
     }
 
     private fun startAttempt(

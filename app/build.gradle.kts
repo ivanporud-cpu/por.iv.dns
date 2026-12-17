@@ -201,6 +201,13 @@ tasks.register("runNdkBuild") {
             println("libhev-socks5-tunnel.so already built for all ABIs, skipping ndk-build")
             return@doLast
         }
+        val hevAndroidMk = file("src/main/jni/hev-socks5-tunnel/Android.mk")
+        if (!hevAndroidMk.isFile) {
+            throw GradleException(
+                "Отсутствуют исходники app/src/main/jni/hev-socks5-tunnel/Android.mk. " +
+                    "Выполните: git clone --depth 1 --recursive https://github.com/heiher/hev-socks5-tunnel.git app/src/main/jni/hev-socks5-tunnel"
+            )
+        }
         val ndkBuild = resolveNdkBuildExecutable()
         println("Using ndk-build: ${ndkBuild.absolutePath}")
         exec {
@@ -212,6 +219,13 @@ tasks.register("runNdkBuild") {
                 "NDK_LIBS_OUT=src/main/jniLibs",
                 "APP_BUILD_SCRIPT=src/main/jni/Android.mk",
                 "NDK_APPLICATION_MK=src/main/jni/Application.mk"
+            )
+        }
+        val missing = required.filterNot { it.isFile }
+        if (missing.isNotEmpty()) {
+            throw GradleException(
+                "libhev-socks5-tunnel.so не собран для ABI: " +
+                    missing.joinToString { it.parentFile.name }
             )
         }
     }

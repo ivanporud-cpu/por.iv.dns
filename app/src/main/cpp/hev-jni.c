@@ -30,7 +30,7 @@ Java_ru_muratoptimizer_smartdns_dpi_TProxyService_startTunnel(
     pthread_once(&tunnel_once, load_tunnel);
     if (!tunnel_main || !tunnel_quit) {
         HEV_LOGE("tunnel entry points unavailable");
-        return -1;
+        return -2;
     }
 
     const char *config_str = (*env)->GetStringUTFChars(env, config, NULL);

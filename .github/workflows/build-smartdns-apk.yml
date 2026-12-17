@@ -169,6 +169,18 @@ jobs:
             exit 1
           fi
           echo "[OK] Found $XRAY_CNT libxray.so binaries inside APK"
+          HEV_CNT=$(unzip -l "$APK_SRC" | grep -c "libhev-socks5-tunnel.so" || true)
+          if [ "$HEV_CNT" -lt 4 ]; then
+            echo "ERROR: libhev-socks5-tunnel.so missing or incomplete ($HEV_CNT/4) in $APK_SRC!"
+            exit 1
+          fi
+          echo "[OK] Found $HEV_CNT libhev-socks5-tunnel.so binaries inside APK"
+          BYEDPI_CNT=$(unzip -l "$APK_SRC" | grep -c "libbyedpi.so" || true)
+          if [ "$BYEDPI_CNT" -lt 4 ]; then
+            echo "ERROR: libbyedpi.so missing or incomplete ($BYEDPI_CNT/4) in $APK_SRC!"
+            exit 1
+          fi
+          echo "[OK] Found $BYEDPI_CNT libbyedpi.so binaries inside APK"
           TGWS_CNT=$(unzip -l "$APK_SRC" | grep -c "libtgwsproxy.so" || true)
           echo "[INFO] Found $TGWS_CNT libtgwsproxy.so binaries inside APK"
           mkdir -p release_out

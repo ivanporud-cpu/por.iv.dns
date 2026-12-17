@@ -151,7 +151,12 @@ open class DpiNativeService : Service() {
                             -1
                         }
                         if (!stopping.get()) {
-                            handler.post { sendFailure("HEV-туннель завершился с кодом $rc") }
+                            val errMsg = if (rc == -2) {
+                                "HEV-туннель: отсутствует libhev-socks5-tunnel.so (код -2)"
+                            } else {
+                                "HEV-туннель завершился с кодом $rc"
+                            }
+                            handler.post { sendFailure(errMsg) }
                         }
                     }
                     try { Thread.sleep(100) } catch (_: InterruptedException) {}
