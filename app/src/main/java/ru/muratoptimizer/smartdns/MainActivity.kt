@@ -671,7 +671,7 @@ class MainActivity : AppCompatActivity() {
         }
         renderSettings()
         if (settings.activeStrategyId != prevStratId) {
-            renderDnsTab(StrategyScope.AI, selectActive = true)
+            renderDnsScanTab(StrategyScope.AI, selectActive = true)
             updateServiceStatusTiles()
         }
     }
