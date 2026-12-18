@@ -1,5 +1,6 @@
 package ru.muratoptimizer.smartdns
 
+import ru.muratoptimizer.smartdns.dpi.DpiProtocol
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.DatagramPacket
@@ -8,26 +9,40 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Локальный UDP + TCP DNS-сервер на 127.0.0.1:1053.
- * Используется в режиме одновременной работы SmartDNS + ByeDPI:
- * C-обёртка в byedpi-jni.c прозрачно перенаправляет все DNS-запросы (10.215.0.2/3:53)
- * сюда на 127.0.0.1:1053, где их обрабатывает SmartDnsResolver (DoH/UDP/пины/кэш).
+ * Локальный UDP + TCP DNS-сервер на 127.0.0.1:1053 (с авто-резервом портов).
+ *
+ * Исправления:
+ * - Публикует реальный порт в companion `activeBoundPort`, чтобы VlessXrayEngine и
+ *   проуберы не теряли локальный DNS, если порт 1053 был временно занят.
+ * - Использует ограниченный ThreadPoolExecutor с защитой от RejectedExecutionException
+ *   и переполнения очереди при всплесках DNS-запросов.
  */
 class SmartDnsLocalDnsServer(
     private val port: Int,
     private val resolver: SmartDnsResolver,
     private val settingsProvider: () -> SettingsSnapshot
 ) {
+    companion object {
+        @Volatile
+        var activeBoundPort: Int = DpiProtocol.LOCAL_SMARTDNS_PORT
+            private set
+    }
+
     private val running = AtomicBoolean(false)
-    private var udpSocket: DatagramSocket? = null
-    private var tcpServer: ServerSocket? = null
-    private var pool: ExecutorService? = null
+    @Volatile private var udpSocket: DatagramSocket? = null
+    @Volatile private var tcpServer: ServerSocket? = null
+    @Volatile private var pool: ExecutorService? = null
     private val activeTcpClients = ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile
@@ -56,10 +71,25 @@ class SmartDnsLocalDnsServer(
                 val actualPort = udp.localPort
                 tcp = ServerSocket().apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(loopback, actualPort), 32)
+                    bind(InetSocketAddress(loopback, actualPort), 48)
                 }
-                val workers = Executors.newFixedThreadPool(16)
+                val seq = AtomicInteger(1)
+                val workers = ThreadPoolExecutor(
+                    4,
+                    20,
+                    30L,
+                    TimeUnit.SECONDS,
+                    ArrayBlockingQueue(256),
+                    ThreadFactory { r ->
+                        Thread(r, "SmartDnsWorker-${seq.getAndIncrement()}").apply { isDaemon = true }
+                    },
+                    ThreadPoolExecutor.DiscardOldestPolicy()
+                ).apply {
+                    allowCoreThreadTimeOut(true)
+                }
+
                 boundPort = actualPort
+                activeBoundPort = actualPort
                 udpSocket = udp
                 tcpServer = tcp
                 pool = workers
@@ -97,14 +127,17 @@ class SmartDnsLocalDnsServer(
                 val query = buf.copyOf(pkt.length)
                 val clientAddr = pkt.address
                 val clientPort = pkt.port
-                workers.execute {
-                    if (!running.get()) return@execute
-                    try {
-                        val resp = resolver.resolvePacket(query, settingsProvider())
-                        val outPkt = DatagramPacket(resp, resp.size, clientAddr, clientPort)
-                        sock.send(outPkt)
-                    } catch (_: Exception) {
+                try {
+                    workers.execute {
+                        if (!running.get()) return@execute
+                        try {
+                            val resp = resolver.resolvePacket(query, settingsProvider())
+                            val outPkt = DatagramPacket(resp, resp.size, clientAddr, clientPort)
+                            sock.send(outPkt)
+                        } catch (_: Exception) {
+                        }
                     }
+                } catch (_: RejectedExecutionException) {
                 }
             } catch (_: Exception) {
                 if (!running.get()) break
@@ -120,7 +153,11 @@ class SmartDnsLocalDnsServer(
                     try { client.close() } catch (_: Exception) {}
                     break
                 }
-                workers.execute { handleTcpClient(client) }
+                try {
+                    workers.execute { handleTcpClient(client) }
+                } catch (_: RejectedExecutionException) {
+                    try { client.close() } catch (_: Exception) {}
+                }
             } catch (_: Exception) {
                 if (!running.get()) break
             }

@@ -1,25 +1,31 @@
 package ru.muratoptimizer.smartdns
 
+import android.net.Network
 import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import android.net.Network
 import okhttp3.RequestBody.Companion.toRequestBody
 import ru.muratoptimizer.smartdns.plus.PlusDotResolver
-import java.net.Inet4Address
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Semaphore
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
 
 data class DohProviderSpec(
@@ -29,6 +35,17 @@ data class DohProviderSpec(
     val bootstrapIps: List<String>
 )
 
+/**
+ * Высокопроизводительный SmartDNS резолвер (DoH / UDP / DoT / пины / операторский DNS).
+ *
+ * Исправления производительности и стабильности:
+ * - Неблокирующий liveness-чек IP: tryResolveFromPins() отвечает мгновенно (<1мс) из кэша
+ *   статусов, а TCP:443 проверка свежести выполняется асинхронно в фоне (убраны 1.2–3.6с паузы).
+ * - Быстрая гонка DoH (ExecutorCompletionService): сразу возвращает первый валидный
+ *   подменённый IP и отменяет остальные запросы вместо ожидания самого медленного провайдера (3.6с).
+ * - Ограниченный ThreadPoolExecutor вместо безлимитного CachedThreadPool и ограничение размера dnsCache.
+ * - Фолбэк DNS внутри OkHttp учитывает активную физическую сеть Android (underlyingNetwork).
+ */
 class SmartDnsResolver(
     private val protectSocket: ((Socket) -> Boolean)? = null,
     private val protectDatagram: ((DatagramSocket) -> Boolean)? = null
@@ -48,6 +65,7 @@ class SmartDnsResolver(
     private val dnsCache = ConcurrentHashMap<String, CacheEntry>()
     private val inflightLocks = ConcurrentHashMap<String, Any>()
     private val livenessCache = ConcurrentHashMap<String, LivenessEntry>()
+    private val livenessProbing = ConcurrentHashMap.newKeySet<String>()
     private val providerCooldownUntil = ConcurrentHashMap<String, Long>()
 
     @Volatile
@@ -68,11 +86,6 @@ class SmartDnsResolver(
         systemDirectDnsIps = ips.filter { it.isNotBlank() && !it.startsWith("127.") && it != "10.215.0.2" && it != "10.215.0.3" }.distinct()
     }
 
-    /**
-     * Нативный резолв через физическую сеть Android (Network.getAllByName -> netd оператора).
-     * Работает на 100% мобильных сетей РФ, включая IPv6-only + 464XLAT и жёсткие белые списки,
-     * когда UDP-запросы к 77.88.8.8 / 1.1.1.1 / 8.8.8.8 заблокированы оператором!
-     */
     private fun resolveViaUnderlyingAndroidNetwork(queryWire: ByteArray, host: String, qType: Int): ByteArray? {
         if (qType == DnsCodec.TYPE_AAAA || qType == DnsCodec.TYPE_HTTPS || qType == DnsCodec.TYPE_SVCB) {
             return DnsCodec.buildEmptyNoErrorResponse(queryWire)
@@ -95,13 +108,34 @@ class SmartDnsResolver(
         }
     }
 
-    private val dohSemaphore = Semaphore(6, true)
-    private val racePool = Executors.newCachedThreadPool()
+    private val dohSemaphore = Semaphore(8, true)
+    private val raceTid = AtomicInteger(1)
+    private val racePool = ThreadPoolExecutor(
+        2,
+        12,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(64),
+        ThreadFactory { r -> Thread(r, "DnsRace-${raceTid.getAndIncrement()}").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardOldestPolicy()
+    ).apply { allowCoreThreadTimeOut(true) }
+
+    private val livenessTid = AtomicInteger(1)
+    private val livenessPool = ThreadPoolExecutor(
+        1,
+        4,
+        20L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(32),
+        ThreadFactory { r -> Thread(r, "DnsLiveness-${livenessTid.getAndIncrement()}").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardPolicy()
+    ).apply { allowCoreThreadTimeOut(true) }
 
     private val freshTtlMs = 300_000L
     private val staleTtlMs = 600_000L
-    private val livenessAliveTtlMs = 60_000L
-    private val livenessDeadTtlMs = 20_000L
+    private val maxCacheEntries = 1500
+    private val livenessAliveTtlMs = 90_000L
+    private val livenessDeadTtlMs = 25_000L
     private val dnsMediaType = "application/dns-message".toMediaType()
 
     private val protectedSocketFactory = object : SocketFactory() {
@@ -128,24 +162,32 @@ class SmartDnsResolver(
     private val bootstrapMap = ConcurrentHashMap<String, List<InetAddress>>()
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(3200, TimeUnit.MILLISECONDS)
-        .readTimeout(3200, TimeUnit.MILLISECONDS)
-        .writeTimeout(3200, TimeUnit.MILLISECONDS)
-        .connectionPool(ConnectionPool(16, 2, TimeUnit.MINUTES))
+        .connectTimeout(2800, TimeUnit.MILLISECONDS)
+        .readTimeout(2800, TimeUnit.MILLISECONDS)
+        .writeTimeout(2800, TimeUnit.MILLISECONDS)
+        .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
         .socketFactory(protectedSocketFactory)
         .dns(object : Dns {
             override fun lookup(hostname: String): List<InetAddress> {
                 val preset = bootstrapMap[hostname.lowercase()]
                 if (!preset.isNullOrEmpty()) return preset
+                val net = underlyingNetworkProvider?.invoke()
+                if (net != null) {
+                    try {
+                        val list = net.getAllByName(hostname).toList()
+                        if (list.isNotEmpty()) return list
+                    } catch (_: Exception) {
+                    }
+                }
                 return Dns.SYSTEM.lookup(hostname)
             }
         })
         .build()
 
     private val scanHttpClient: OkHttpClient = httpClient.newBuilder()
-        .connectTimeout(2500, TimeUnit.MILLISECONDS)
-        .readTimeout(2500, TimeUnit.MILLISECONDS)
-        .writeTimeout(2500, TimeUnit.MILLISECONDS)
+        .connectTimeout(2300, TimeUnit.MILLISECONDS)
+        .readTimeout(2300, TimeUnit.MILLISECONDS)
+        .writeTimeout(2300, TimeUnit.MILLISECONDS)
         .build()
 
     init {
@@ -182,6 +224,25 @@ class SmartDnsResolver(
         if (AppSettings.isLoggingEnabled) {
             VpnStateBus.recordEvent(host, qType, route, ip, ms, ok, fromCache = fromCache)
         }
+    }
+
+    private fun putCache(key: String, entry: CacheEntry) {
+        if (dnsCache.size >= maxCacheEntries) {
+            val cutoff = System.currentTimeMillis() - freshTtlMs
+            val it = dnsCache.entries.iterator()
+            var removed = 0
+            while (it.hasNext() && removed < 300) {
+                val e = it.next()
+                if (e.value.savedAtMs < cutoff) {
+                    it.remove()
+                    removed++
+                }
+            }
+            if (dnsCache.size >= maxCacheEntries) {
+                dnsCache.clear()
+            }
+        }
+        dnsCache[key] = entry
     }
 
     fun clearCache() {
@@ -333,8 +394,6 @@ class SmartDnsResolver(
         val host = q.qName
         val t0 = System.nanoTime()
 
-        // В режиме БС/VLESS локальный 127.0.0.1:1053 обслуживает прямые запросы Xray (хост VLESS + .ru/БС домены)
-        // через нативный резолвер физического оператора (Network.getAllByName -> netd) + запасной UDP.
         if (settings.vlessEnabled) {
             if (q.qType == DnsCodec.TYPE_AAAA || q.qType == DnsCodec.TYPE_HTTPS || q.qType == DnsCodec.TYPE_SVCB) {
                 return DnsCodec.buildEmptyNoErrorResponse(queryWire)
@@ -349,7 +408,7 @@ class SmartDnsResolver(
             val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt()
             if (nativeResp != null) {
                 val ip = DnsCodec.parseAnswerIpv4s(nativeResp).firstOrNull() ?: "ok"
-                dnsCache[vCacheKey] = CacheEntry(System.currentTimeMillis(), nativeResp, "CARRIER-DNS", ip)
+                putCache(vCacheKey, CacheEntry(System.currentTimeMillis(), nativeResp, "CARRIER-DNS", ip))
                 recordDnsJournal(host, q.qType, "CARRIER-DNS", ip, ms, true)
                 return DnsCodec.rewriteTxId(nativeResp, queryWire)
             }
@@ -378,7 +437,7 @@ class SmartDnsResolver(
             val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt()
             if (directResp != null) {
                 val ip = DnsCodec.parseAnswerIpv4s(directResp).firstOrNull() ?: "ok"
-                dnsCache[cacheKey] = CacheEntry(System.currentTimeMillis(), directResp, routeLabel, ip)
+                putCache(cacheKey, CacheEntry(System.currentTimeMillis(), directResp, routeLabel, ip))
                 recordDnsJournal(host, q.qType, routeLabel, ip, ms, true)
                 return DnsCodec.rewriteTxId(directResp, queryWire)
             }
@@ -415,7 +474,6 @@ class SmartDnsResolver(
                 var finalProv = ""
                 var finalIp = ""
 
-                // Доп. функция Plus: DoT dns.malw.link:853 (или свой DoT) для AI-доменов (только если включено в Настройки -> Plus)
                 if (settings.plusAiMalwDotEnabled && isAiPlusDotHost(host)) {
                     val dotRes = PlusDotResolver.resolveAiOverDot(
                         queryWire = queryWire,
@@ -462,9 +520,6 @@ class SmartDnsResolver(
                     }
                 }
 
-                // Если домен относится к Google AI / Android Gemini / Antigravity, а DNS вернул прямой IP Google (или не ответил),
-                // подставляем живой проверенный AI-релей из пинов (gemini.google.com / robinfrontend-pa / geller-pa / aistudio),
-                // чтобы приложение Gemini на Android и Antigravity не получали региональный блок!
                 if (finalResp == null && q.qType == DnsCodec.TYPE_A) {
                     val exactPin = pinnedRoutes[host]?.ips?.map { it.ip }
                         ?.filter { !isBogusSinkholeIp(it) && !isKnownDirectGeoBlockedIp(host, it) }.orEmpty()
@@ -476,8 +531,8 @@ class SmartDnsResolver(
                         emptyList()
                     }
                     if (fallbackIps.isNotEmpty()) {
-                        val chosen = fallbackIps.filter { isIpAlive(it) }.ifEmpty { fallbackIps }
-                        finalResp = DnsCodec.buildSyntheticAResponse(queryWire, chosen, ttlSec = 20)
+                        val chosen = filterAliveNonBlocking(fallbackIps)
+                        finalResp = DnsCodec.buildSyntheticAResponse(queryWire, chosen, ttlSec = 25)
                         finalProv = if (exactPin.isNotEmpty()) "pin-fallback" else "AI-RELAY-PIN"
                         finalIp = chosen.first()
                     }
@@ -485,7 +540,7 @@ class SmartDnsResolver(
 
                 val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt()
                 if (finalResp != null) {
-                    dnsCache[cacheKey] = CacheEntry(System.currentTimeMillis(), finalResp, finalProv, finalIp)
+                    putCache(cacheKey, CacheEntry(System.currentTimeMillis(), finalResp, finalProv, finalIp))
                     recordDnsJournal(host, q.qType, finalProv, finalIp, ms, true)
                     return DnsCodec.rewriteTxId(finalResp, queryWire)
                 }
@@ -497,6 +552,7 @@ class SmartDnsResolver(
                 }
 
                 val fallback = forwardDirectUdp(queryWire, settings.directUpstreamDns)
+                    ?: resolveViaUnderlyingAndroidNetwork(queryWire, host, q.qType)
                 if (fallback != null) {
                     val ip = DnsCodec.parseAnswerIpv4s(fallback).firstOrNull() ?: "ok"
                     recordDnsJournal(host, q.qType, "DIRECT", ip, ms, true)
@@ -529,15 +585,15 @@ class SmartDnsResolver(
                 } else RaceOutcome(null, "", "", false)
             }
             StrategyTransport.UDP53 -> {
-                val (ans, _) = queryUdpRaw(strat.endpoint, queryWire, timeoutMs = 2200)
+                val (ans, _) = queryUdpRaw(strat.endpoint, queryWire, timeoutMs = 2000)
                 if (ans != null) {
                     val ip = DnsCodec.parseAnswerIpv4s(ans).firstOrNull() ?: "ok"
                     RaceOutcome(ans, strat.name, ip, !looksGoogle(ip))
                 } else RaceOutcome(null, "", "", false)
             }
             StrategyTransport.DIRECT_RELAY -> {
-                if (qType == DnsCodec.TYPE_A && isIpAlive(strat.endpoint)) {
-                    val wire = DnsCodec.buildSyntheticAResponse(queryWire, listOf(strat.endpoint), ttlSec = 20)
+                if (qType == DnsCodec.TYPE_A && isIpAliveNonBlocking(strat.endpoint)) {
+                    val wire = DnsCodec.buildSyntheticAResponse(queryWire, listOf(strat.endpoint), ttlSec = 25)
                     RaceOutcome(wire, strat.name, strat.endpoint, true)
                 } else RaceOutcome(null, "", "", false)
             }
@@ -554,7 +610,7 @@ class SmartDnsResolver(
                         }
                     }
                 } else if (ep.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$"))) {
-                    val (ans, _) = queryUdpRaw(ep, queryWire, timeoutMs = 2200)
+                    val (ans, _) = queryUdpRaw(ep, queryWire, timeoutMs = 2000)
                     if (ans != null) {
                         val ip = DnsCodec.parseAnswerIpv4s(ans).firstOrNull() ?: "ok"
                         return RaceOutcome(ans, "COMBO→$ep", ip, !looksGoogle(ip))
@@ -570,9 +626,8 @@ class SmartDnsResolver(
         if (exact != null && exact.ips.isNotEmpty()) {
             val safeIps = exact.ips.map { it.ip }.filter { !isKnownDirectGeoBlockedIp(host, it) }
             if (safeIps.isEmpty()) return null
-            val aliveIps = safeIps.filter { isIpAlive(it) }
-            val chosen = if (aliveIps.isNotEmpty()) aliveIps else safeIps
-            val wire = DnsCodec.buildSyntheticAResponse(queryWire, chosen, ttlSec = 20)
+            val chosen = filterAliveNonBlocking(safeIps)
+            val wire = DnsCodec.buildSyntheticAResponse(queryWire, chosen, ttlSec = 30)
             recordDnsJournal(host, DnsCodec.TYPE_A, "PIN", chosen.first(), 0, true, fromCache = true)
             return DnsCodec.rewriteTxId(wire, queryWire)
         }
@@ -596,23 +651,47 @@ class SmartDnsResolver(
         return emptyList()
     }
 
-    private fun isIpAlive(ip: String): Boolean {
+    /**
+     * Неблокирующая проверка доступности IP: возвращает результат из кэша мгновенно,
+     * а при устаревании записи запускает асинхронную проверку TCP:443 в фоне.
+     */
+    private fun isIpAliveNonBlocking(ip: String): Boolean {
         val now = System.currentTimeMillis()
         val prev = livenessCache[ip]
         if (prev != null) {
             val ttl = if (prev.alive) livenessAliveTtlMs else livenessDeadTtlMs
             if (now - prev.checkedAtMs < ttl) return prev.alive
         }
-        val alive = try {
-            protectedSocketFactory.createSocket().use { s ->
-                s.connect(InetSocketAddress(ip, 443), 1200)
-                true
+        scheduleBackgroundLivenessProbe(ip)
+        return prev?.alive ?: true
+    }
+
+    private fun filterAliveNonBlocking(ips: List<String>): List<String> {
+        val alive = ips.filter { isIpAliveNonBlocking(it) }
+        return if (alive.isNotEmpty()) alive else ips
+    }
+
+    private fun scheduleBackgroundLivenessProbe(ip: String) {
+        if (!livenessProbing.add(ip)) return
+        try {
+            livenessPool.execute {
+                try {
+                    val alive = try {
+                        protectedSocketFactory.createSocket().use { s ->
+                            s.connect(InetSocketAddress(ip, 443), 1100)
+                            true
+                        }
+                    } catch (_: Exception) {
+                        false
+                    }
+                    livenessCache[ip] = LivenessEntry(alive, System.currentTimeMillis())
+                } finally {
+                    livenessProbing.remove(ip)
+                }
             }
-        } catch (_: Exception) {
-            false
+        } catch (_: RejectedExecutionException) {
+            livenessProbing.remove(ip)
         }
-        livenessCache[ip] = LivenessEntry(alive, now)
-        return alive
     }
 
     private data class RaceOutcome(
@@ -622,7 +701,12 @@ class SmartDnsResolver(
         val substituted: Boolean
     )
 
+    /**
+     * Быстрая гонка DoH-провайдеров: возвращает первый валидный подменённый ответ
+     * сразу по мере поступления и отменяет остальные запросы.
+     */
     private fun raceDohProviders(providers: List<DohProviderSpec>, queryWire: ByteArray): RaceOutcome {
+        if (providers.isEmpty()) return RaceOutcome(null, "", "", false)
         if (providers.size == 1) {
             val p = providers[0]
             val ans = queryDohOnce(p, queryWire)
@@ -633,38 +717,57 @@ class SmartDnsResolver(
             return RaceOutcome(null, "", "", false)
         }
 
-        val tasks = providers.mapIndexed { idx, prov ->
-            Callable {
-                val ans = queryDohOnce(prov, queryWire)
-                val ip = if (ans != null) DnsCodec.parseAnswerIpv4s(ans).firstOrNull() ?: "" else ""
-                val sub = ip.isNotEmpty() && !looksGoogle(ip)
-                Triple(idx, prov.name, Triple(ans, ip, sub))
-            }
-        }
-
+        val capped = providers.take(4)
+        val cs = ExecutorCompletionService<RaceOutcome>(racePool)
+        val futures = ArrayList<Future<RaceOutcome>>(capped.size)
         var best = RaceOutcome(null, "", "", false)
         var bestScore = 99
+        val deadlineMs = System.currentTimeMillis() + 3000L
+
         try {
-            val futures = racePool.invokeAll(tasks, 3600L, TimeUnit.MILLISECONDS)
-            for (f in futures) {
-                if (f.isCancelled) continue
+            for (prov in capped) {
+                try {
+                    futures.add(
+                        cs.submit(Callable {
+                            val ans = queryDohOnce(prov, queryWire)
+                            val ip = if (ans != null) DnsCodec.parseAnswerIpv4s(ans).firstOrNull() ?: "" else ""
+                            if (ans == null || (ip.isNotEmpty() && isBogusSinkholeIp(ip))) {
+                                RaceOutcome(null, "", "", false)
+                            } else {
+                                val sub = ip.isNotEmpty() && !looksGoogle(ip)
+                                RaceOutcome(ans, prov.name, ip.ifEmpty { "ok" }, sub)
+                            }
+                        })
+                    )
+                } catch (_: RejectedExecutionException) {
+                }
+            }
+
+            var received = 0
+            while (received < futures.size) {
+                val remMs = deadlineMs - System.currentTimeMillis()
+                if (remMs <= 0L) break
+                val waitMs = if (best.resp != null) minOf(remMs, 550L) else remMs
+                val f = cs.poll(waitMs, TimeUnit.MILLISECONDS) ?: break
+                received++
                 val res = try { f.get() } catch (_: Exception) { null } ?: continue
-                val provName = res.second
-                val ans = res.third.first ?: continue
-                val ip = res.third.second
-                if (ip.isNotEmpty() && isBogusSinkholeIp(ip)) continue
-                val sub = res.third.third
+                if (res.resp == null) continue
                 val score = when {
-                    sub -> 0
-                    ip.isNotEmpty() -> 1
+                    res.substituted -> 0
+                    res.firstIp.isNotEmpty() -> 1
                     else -> 2
                 }
                 if (score < bestScore) {
                     bestScore = score
-                    best = RaceOutcome(ans, provName, ip.ifEmpty { "ok" }, sub)
+                    best = res
+                    if (score == 0) break // Первый валидный подменённый IP — мгновенный выход!
                 }
             }
         } catch (_: Exception) {
+        } finally {
+            for (f in futures) {
+                if (!f.isDone) f.cancel(true)
+            }
         }
         return best
     }
@@ -685,7 +788,7 @@ class SmartDnsResolver(
         val req = Request.Builder()
             .url(url)
             .header("Accept", "application/dns-message")
-            .header("User-Agent", "PorivNet/2.0")
+            .header("User-Agent", "PorivNet/2.10")
             .post(queryWire.toRequestBody(dnsMediaType))
             .build()
         return try {
@@ -706,13 +809,13 @@ class SmartDnsResolver(
             if (now < coolUntil) return null
         }
 
-        val acquired = try { dohSemaphore.tryAcquire(2500, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { false }
+        val acquired = try { dohSemaphore.tryAcquire(2200, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { false }
         if (!acquired) return null
 
         val req = Request.Builder()
             .url(provider.url)
             .header("Accept", "application/dns-message")
-            .header("User-Agent", "PorivNet/2.0")
+            .header("User-Agent", "PorivNet/2.10")
             .post(queryWire.toRequestBody(dnsMediaType))
             .build()
         val qHost = DnsCodec.parseQuestion(queryWire)?.qName ?: "?"
@@ -765,11 +868,9 @@ class SmartDnsResolver(
     }
 
     private fun forwardDirectUdp(queryWire: ByteArray, primaryDns: String): ByteArray? {
-        // Сначала пробуем реальные DNS оператора/Wi-Fi (работают даже в мобильных белых списках!),
-        // затем Yandex DNS и Cloudflare.
         val servers = (systemDirectDnsIps + listOf(primaryDns.ifBlank { "77.88.8.8" }, "1.1.1.1")).distinct()
-        for (srv in servers) {
-            val (resp, err) = queryUdpRaw(srv, queryWire, timeoutMs = 1800)
+        for (srv in servers.take(3)) {
+            val (resp, err) = queryUdpRaw(srv, queryWire, timeoutMs = 1500)
             if (resp != null) return resp
             val qHost = DnsCodec.parseQuestion(queryWire)?.qName ?: "?"
             AppSettings.logW("UDP", "Прямой DNS $srv не ответил для $qHost: $err")

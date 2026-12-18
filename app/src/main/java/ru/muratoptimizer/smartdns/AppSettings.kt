@@ -15,6 +15,7 @@ import ru.muratoptimizer.smartdns.telegram.TelegramSocksProxy
 import ru.muratoptimizer.smartdns.vless.VlessCatalog
 import ru.muratoptimizer.smartdns.vless.VlessNode
 import ru.muratoptimizer.smartdns.vless.VlessSubSource
+import java.io.File
 import java.net.URI
 
 data class RankedIp(
@@ -119,7 +120,8 @@ data class SettingsSnapshot(
 
     fun tunnelFingerprint(): String {
         val wl = if (useAppWhitelist) whitelistedApps.sorted().joinToString(",") else "ALL"
-        return "vless=$vlessEnabled:$vlessBypassRuDirect:$vlessAutoFailover:$vlessOperatorCode|dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer|plus=$plusBypassRuApps:$plusBlobsEnabled:$plusHostAutolearnEnabled"
+        // vlessOperatorCode не влияет на активный туннель (только на загрузку/сортировку списков) — исключён, чтобы не рвать VPN
+        return "vless=$vlessEnabled:$vlessBypassRuDirect:$vlessAutoFailover|dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer|plus=$plusBypassRuApps:$plusBlobsEnabled:$plusHostAutolearnEnabled"
     }
 
     fun activeStrategyOrNull(): StrategyCandidate? {
@@ -171,28 +173,7 @@ data class SettingsSnapshot(
             h.endsWith(".internal") ||
             h == "gstatic.com" ||
             (h.endsWith(".gstatic.com") && h != "gemini.gstatic.com") ||
-            h.endsWith(".geohide.ru") ||
-            h.endsWith(".dns-ai.ru") ||
-            h.endsWith(".bezmezhau.com") ||
-            h.endsWith(".comss.one") ||
-            h.endsWith(".malw.link") ||
-            h.endsWith(".dagami.ru") ||
-            h.endsWith(".pereval.top") ||
-            h.endsWith(".wlrus.cfd") ||
-            h.endsWith(".webshiftvpn.ru") ||
-            h.endsWith(".magicdns.ru") ||
-            h.endsWith(".lunemi.ru") ||
-            h.endsWith(".commonnet.work") ||
-            h.endsWith(".yo1nk.app") ||
-            h.endsWith(".keyoneday.ru") ||
-            h.endsWith(".gonestore.ru") ||
-            h.endsWith(".astracat.ru") ||
-            h.endsWith(".astracat.network") ||
-            h.endsWith(".zapret.moe") ||
-            h.endsWith(".mafioznik.xyz") ||
-            h.endsWith(".portbuddy.tech") ||
-            h.endsWith(".magicinfo.art") ||
-            h.endsWith(".403.online") ||
+            matchesDomainSet(h, AppSettings.ALWAYS_BYPASS_SUFFIX_SET) ||
             DnsCatalog.ALL_DOH_BYPASS_HOSTS.contains(h) ||
             AppSettings.importedDohHostsCached.contains(h)
         ) {
@@ -214,15 +195,13 @@ data class SettingsSnapshot(
             return false
         }
 
-        // При включённом ByeDPI сервисы обхода ТСПУ (YouTube, Discord, Instagram, Telegram, RuTracker, Perplexity)
-        // резолвятся напрямую, чтобы SmartDNS-релеи не возвращали на них заглушку 0.0.0.0 или кривые IP.
-        if (dpiEnabled && matchesAny(h, AppSettings.DPI_DIRECT_DNS_DOMAINS)) {
+        if (dpiEnabled && matchesDomainSet(h, AppSettings.DPI_DIRECT_DNS_SET)) {
             return false
         }
 
         if (matchesEnabledPacks(h)) return true
 
-        if (matchesAny(h, AppSettings.ANDROID_TELEMETRY_DIRECT)) {
+        if (matchesDomainSet(h, AppSettings.ANDROID_TELEMETRY_DIRECT_SET)) {
             return false
         }
 
@@ -239,17 +218,18 @@ data class SettingsSnapshot(
         if (mode != AppSettings.MODE_ALL_EXCEPT_RU || !excludeGeminiInAllMode) return false
         val h = normalizeDomain(rawHost)
         if (h.isEmpty()) return false
-        return matchesAny(h, AppSettings.PACK_GOOGLE_AI)
+        return matchesDomainSet(h, AppSettings.PACK_GOOGLE_AI_SET)
     }
 
     private fun matchesEnabledPacks(host: String): Boolean {
-        if (packGoogleAi && matchesAny(host, AppSettings.PACK_GOOGLE_AI)) return true
-        if (packOpenAi && matchesAny(host, AppSettings.PACK_OPENAI)) return true
-        if (packClaude && matchesAny(host, AppSettings.PACK_CLAUDE)) return true
-        if (packDevAi && matchesAny(host, AppSettings.PACK_DEV_AI)) return true
-        if (packGeoWeb && matchesAny(host, DnsCatalog.PACK_GEO_WEB_DOMAINS)) return true
-        if (AppSettings.importedAiDomainsCached.isNotEmpty() && matchesAny(host, AppSettings.importedAiDomainsCached)) return true
-        if (customDomains.isNotEmpty() && matchesAny(host, customDomains)) return true
+        if (packGoogleAi && matchesDomainSet(host, AppSettings.PACK_GOOGLE_AI_SET)) return true
+        if (packOpenAi && matchesDomainSet(host, AppSettings.PACK_OPENAI_SET)) return true
+        if (packClaude && matchesDomainSet(host, AppSettings.PACK_CLAUDE_SET)) return true
+        if (packDevAi && matchesDomainSet(host, AppSettings.PACK_DEV_AI_SET)) return true
+        if (packGeoWeb && matchesDomainSet(host, AppSettings.PACK_GEO_WEB_SET)) return true
+        val imp = AppSettings.importedAiDomainsCached
+        if (imp.isNotEmpty() && matchesDomainSet(host, imp)) return true
+        if (customDomains.isNotEmpty() && matchesDomainSet(host, customDomains)) return true
         return false
     }
 
@@ -278,7 +258,25 @@ data class SettingsSnapshot(
             }
         }
 
+        /**
+         * O(количество уровней домена) проверка вхождения домена или любого его родителя в Set
+         * (вместо линейного перебора ~300 строк с аллокацией ".$d" на каждый DNS-пакет).
+         */
+        fun matchesDomainSet(host: String, domainSet: Set<String>): Boolean {
+            if (domainSet.isEmpty() || host.isEmpty()) return false
+            if (domainSet.contains(host)) return true
+            var dot = host.indexOf('.')
+            while (dot > 0 && dot + 1 < host.length) {
+                if (domainSet.contains(host.substring(dot + 1))) return true
+                dot = host.indexOf('.', dot + 1)
+            }
+            return false
+        }
+
         fun matchesAny(host: String, domains: Collection<String>): Boolean {
+            if (domains is Set<String>) {
+                return matchesDomainSet(host, domains)
+            }
             for (d in domains) {
                 if (host == d || host.endsWith(".$d")) return true
             }
@@ -287,6 +285,18 @@ data class SettingsSnapshot(
     }
 }
 
+/**
+ * Хранилище настроек, профилей и кэшей с in-memory кэшированием.
+ *
+ * Оптимизации производительности (Пакет 4):
+ * - load(context) отдаёт кэшированный SettingsSnapshot в памяти за O(1) без повторного
+ *   чтения SharedPreferences и парсинга JSON-массивов на Main Thread.
+ * - refreshBotCaches() выполняется 1 раз при инициализации и при сохранении/очистке баз ботов.
+ * - syncSettingsToActiveProfile() в save() сериализует профили только если изменились поля профиля.
+ * - Введены in-memory кэши для profiles, vlessPool, rankedRoutes и O(1) счётчик
+ *   getVlessDownloadedCacheCount() — UI больше не парсит JSON из 3500 узлов на главном потоке.
+ * - Проверка доменов в shouldRouteViaSmartDns() переведена на HashSet (O(levels) без аллокаций).
+ */
 object AppSettings {
     private const val PREFS_NAME = "smartdns_tv_prefs"
 
@@ -321,6 +331,30 @@ object AppSettings {
     private const val KEY_REMOTE_SERVERS_LIST = "remote_servers_list_v1"
     private const val KEY_SESSION_MAX_MINUTES = "session_max_minutes_v1"
     private const val KEY_AUTO_RECONNECT_SAME_SERVER = "auto_reconnect_same_server_v1"
+    private const val KEY_VLESS_CACHE_COUNT = "vless_downloaded_cache_count_v1"
+
+    private val cacheLock = Any()
+
+    @Volatile
+    private var cachedSnapshot: SettingsSnapshot? = null
+
+    @Volatile
+    private var cachedProfiles: List<ProviderProfile>? = null
+
+    @Volatile
+    private var botCachesLoaded: Boolean = false
+
+    @Volatile
+    private var cachedVlessPool: List<VlessNode>? = null
+
+    @Volatile
+    private var cachedVlessDownloadedCount: Int = -1
+
+    @Volatile
+    private var cachedRankedProfileId: String = ""
+
+    @Volatile
+    private var cachedRankedRoutes: Map<String, RankedHost>? = null
 
     @Volatile
     var isTgMediaGuardEnabled: Boolean = true
@@ -347,6 +381,7 @@ object AppSettings {
     fun logNet(context: Context, tag: String) {
         DiagLogger.logNetworkSnapshot(context, tag)
     }
+
     private const val KEY_LAST_UPDATE_CHECK = "last_update_check_ms"
     private const val KEY_EXCLUDE_GEMINI_IN_ALL = "exclude_gemini_in_all"
 
@@ -395,6 +430,31 @@ object AppSettings {
 
     @Volatile
     var importedDohHostsCached: Set<String> = emptySet()
+
+    internal val ALWAYS_BYPASS_SUFFIX_SET: Set<String> = hashSetOf(
+        "geohide.ru",
+        "dns-ai.ru",
+        "bezmezhau.com",
+        "comss.one",
+        "malw.link",
+        "dagami.ru",
+        "pereval.top",
+        "wlrus.cfd",
+        "webshiftvpn.ru",
+        "magicdns.ru",
+        "lunemi.ru",
+        "commonnet.work",
+        "yo1nk.app",
+        "keyoneday.ru",
+        "gonestore.ru",
+        "astracat.ru",
+        "astracat.network",
+        "zapret.moe",
+        "mafioznik.xyz",
+        "portbuddy.tech",
+        "magicinfo.art",
+        "403.online"
+    )
 
     val DPI_DIRECT_DNS_DOMAINS = listOf(
         "perplexity.ai",
@@ -477,7 +537,6 @@ object AppSettings {
     )
 
     val PACK_GOOGLE_AI = listOf(
-        // --- Gemini Web & Android App (критические эндпоинты 2026) ---
         "gemini.google.com",
         "gemini.google",
         "gemini.googleapis.com",
@@ -521,7 +580,6 @@ object AppSettings {
         "appsgenaiserver-pa.googleapis.com",
         "appsgenaiserver-pa.clients6.google.com",
         "taskassist-pa.googleapis.com",
-        // --- NotebookLM, Jules, Labs, Opal, Flow, DeepMind ---
         "notebooklm.google.com",
         "notebooklm.google",
         "notebooklm.googleapis.com",
@@ -549,7 +607,6 @@ object AppSettings {
         "deepmind.google.com",
         "aiplatform.googleapis.com",
         "s-aiplatform.googleapis.com",
-        // --- Antigravity / Cloud Code Assist ---
         "antigravity.google",
         "antigravity-pa.googleapis.com",
         "antigravity.googleapis.com",
@@ -725,269 +782,319 @@ object AppSettings {
         "scdn.co"
     )
 
+    internal val DPI_DIRECT_DNS_SET: Set<String> = DPI_DIRECT_DNS_DOMAINS.toHashSet()
+    internal val ANDROID_TELEMETRY_DIRECT_SET: Set<String> = ANDROID_TELEMETRY_DIRECT.toHashSet()
+    internal val PACK_GOOGLE_AI_SET: Set<String> = PACK_GOOGLE_AI.toHashSet()
+    internal val PACK_OPENAI_SET: Set<String> = PACK_OPENAI.toHashSet()
+    internal val PACK_CLAUDE_SET: Set<String> = PACK_CLAUDE.toHashSet()
+    internal val PACK_DEV_AI_SET: Set<String> = PACK_DEV_AI.toHashSet()
+    internal val PACK_GEO_WEB_SET: Set<String> by lazy { DnsCatalog.PACK_GEO_WEB_DOMAINS.toHashSet() }
+
     fun load(context: Context): SettingsSnapshot {
-        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        refreshBotCaches(p)
-        val rawCustom = p.getStringSet(KEY_CUSTOM_DOMAINS, emptySet()) ?: emptySet()
-        val cleanCustom = rawCustom.mapNotNull {
-            SettingsSnapshot.normalizeDomain(it).ifEmpty { null }
-        }.toSet()
+        cachedSnapshot?.let { return it }
+        synchronized(cacheLock) {
+            cachedSnapshot?.let { return it }
+            val p = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (!botCachesLoaded) {
+                refreshBotCachesLocked(p)
+            }
+            val rawCustom = p.getStringSet(KEY_CUSTOM_DOMAINS, emptySet()) ?: emptySet()
+            val cleanCustom = rawCustom.mapNotNull {
+                SettingsSnapshot.normalizeDomain(it).ifEmpty { null }
+            }.toSet()
 
-        val savedRepo = p.getString(KEY_GITHUB_REPO, null)
-        val effectiveRepo = if (savedRepo != null) {
-            GithubUpdater.normalizeRepo(savedRepo)
-        } else {
-            GithubUpdater.normalizeRepo(BuildConfig.DEFAULT_GITHUB_REPO)
+            val savedRepo = p.getString(KEY_GITHUB_REPO, null)
+            val effectiveRepo = if (savedRepo != null) {
+                GithubUpdater.normalizeRepo(savedRepo)
+            } else {
+                GithubUpdater.normalizeRepo(BuildConfig.DEFAULT_GITHUB_REPO)
+            }
+
+            val bsRaw = (p.getString(KEY_ACTIVE_STRAT_BOOTSTRAP, "") ?: "").trim()
+            val bsList = if (bsRaw.isEmpty()) emptyList() else bsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+
+            val wlApps = (p.getStringSet(KEY_WHITELISTED_APPS, emptySet()) ?: emptySet())
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it != context.packageName }
+                .toSet()
+
+            val activeProfId = (p.getString(KEY_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_HOME) ?: DEFAULT_PROFILE_HOME)
+                .trim()
+                .ifEmpty { DEFAULT_PROFILE_HOME }
+
+            val snap = SettingsSnapshot(
+                activeProfileId = activeProfId,
+                dnsEnabled = p.getBoolean(KEY_DNS_ENABLED, true),
+                dpiEnabled = p.getBoolean(KEY_DPI_ENABLED, true),
+                mode = p.getString(KEY_MODE, MODE_SMART_LIST) ?: MODE_SMART_LIST,
+                useGeohide = p.getBoolean(KEY_USE_GEOHIDE, true),
+                useBezmezhau = p.getBoolean(KEY_USE_BEZMEZHAU, true),
+                useDnsAi = p.getBoolean(KEY_USE_DNSAI, false),
+                customDohUrl = (p.getString(KEY_CUSTOM_DOH, "") ?: "").trim(),
+                directUpstreamDns = (p.getString(KEY_DIRECT_DNS, "77.88.8.8") ?: "77.88.8.8").trim(),
+                blockIpv6OnSmartDns = p.getBoolean(KEY_BLOCK_IPV6, true),
+                autoStartOnBoot = p.getBoolean(KEY_AUTO_BOOT, false),
+                packGoogleAi = p.getBoolean(KEY_PACK_GOOGLE, true),
+                packOpenAi = p.getBoolean(KEY_PACK_OPENAI, true),
+                packClaude = p.getBoolean(KEY_PACK_CLAUDE, true),
+                packDevAi = p.getBoolean(KEY_PACK_DEV, true),
+                packGeoWeb = p.getBoolean(KEY_PACK_GEO_WEB, true),
+                customDomains = cleanCustom,
+                githubRepo = effectiveRepo,
+                autoInstallUpdates = p.getBoolean(KEY_AUTO_INSTALL_UPDATES, true),
+                loggingEnabled = p.getBoolean(KEY_LOGGING_ENABLED, false).also { isLoggingEnabled = it },
+                tgMediaGuardEnabled = p.getBoolean(KEY_TG_MEDIA_GUARD, true).also { isTgMediaGuardEnabled = it },
+                autoCloseGuiOnMinimize = p.getBoolean(KEY_AUTO_CLOSE_GUI_MINIMIZE, true),
+                remoteServerVpnEnabled = p.getBoolean(KEY_REMOTE_SERVER_VPN_ENABLED, false),
+                activeRemoteServerId = (p.getString(KEY_ACTIVE_REMOTE_SERVER_ID, "") ?: "").trim(),
+                remoteApiEndpoints = (p.getString(KEY_REMOTE_API_ENDPOINTS, RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV)
+                    ?: RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV).trim().ifEmpty { RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV },
+                sessionMaxMinutes = p.getInt(KEY_SESSION_MAX_MINUTES, 59).coerceIn(1, 1440),
+                autoReconnectSameServer = p.getBoolean(KEY_AUTO_RECONNECT_SAME_SERVER, true),
+                excludeGeminiInAllMode = p.getBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, true),
+                activeStrategyId = (p.getString(KEY_ACTIVE_STRAT_ID, "") ?: "").trim(),
+                activeStrategyName = (p.getString(KEY_ACTIVE_STRAT_NAME, "") ?: "").trim(),
+                activeStrategyTransport = (p.getString(KEY_ACTIVE_STRAT_TRANSPORT, "") ?: "").trim(),
+                activeStrategyEndpoint = (p.getString(KEY_ACTIVE_STRAT_ENDPOINT, "") ?: "").trim(),
+                activeStrategyHost = (p.getString(KEY_ACTIVE_STRAT_HOST, "") ?: "").trim(),
+                activeStrategyBootstrap = bsList,
+                activeStrategyPingMs = p.getInt(KEY_ACTIVE_STRAT_PING, 0),
+                dpiCommand = (p.getString(KEY_DPI_COMMAND, DpiCatalog.DEFAULT_DPI_COMMAND) ?: DpiCatalog.DEFAULT_DPI_COMMAND).trim().ifEmpty { DpiCatalog.DEFAULT_DPI_COMMAND },
+                dpiSni = (p.getString(KEY_DPI_SNI, DpiCatalog.DEFAULT_DPI_SNI) ?: DpiCatalog.DEFAULT_DPI_SNI).trim().ifEmpty { DpiCatalog.DEFAULT_DPI_SNI },
+                dpiSitePackId = (p.getString(KEY_DPI_SITE_PACK, "all_dpi") ?: "all_dpi").trim(),
+                dpiActivePingMs = p.getInt(KEY_DPI_PING, 0),
+                useAppWhitelist = p.getBoolean(KEY_USE_APP_WHITELIST, false),
+                whitelistedApps = wlApps,
+                tgProxyMode = (p.getString(KEY_TG_PROXY_MODE, TelegramProxyMode.AUTO_VPN_TRANSPARENT.code)
+                    ?: TelegramProxyMode.AUTO_VPN_TRANSPARENT.code).trim(),
+                vlessEnabled = p.getBoolean(KEY_VLESS_ENABLED, false),
+                vlessActiveNodeId = (p.getString(KEY_VLESS_ACTIVE_NODE_ID, "") ?: "").trim(),
+                vlessPreferMobileReality = p.getBoolean(KEY_VLESS_PREFER_REALITY, true),
+                vlessAutoFailover = p.getBoolean(KEY_VLESS_AUTO_FAILOVER, true),
+                vlessBypassRuDirect = p.getBoolean(KEY_VLESS_BYPASS_RU, true),
+                vlessExcludeRuNodes = p.getBoolean(KEY_VLESS_EXCLUDE_RU, false),
+                vlessAutoNetworkSwitch = p.getBoolean(KEY_VLESS_AUTO_NET_SWITCH, true),
+                vlessWifiHourlySync = p.getBoolean(KEY_VLESS_WIFI_HOURLY_SYNC, true),
+                vlessOperatorCode = (p.getString(KEY_VLESS_OPERATOR_CODE, "auto") ?: "auto").trim().ifEmpty { "auto" },
+                plusAiMalwDotEnabled = p.getBoolean(KEY_PLUS_AI_MALW_DOT, false),
+                plusCustomAiDotEndpoint = (p.getString(KEY_PLUS_CUSTOM_AI_DOT, "") ?: "").trim(),
+                plusBypassRuApps = p.getBoolean(KEY_PLUS_BYPASS_RU_APPS, false),
+                plusTgWsEnabled = p.getBoolean(KEY_PLUS_TG_WS_ENABLED, false),
+                plusTgWsCfEnabled = p.getBoolean(KEY_PLUS_TG_WS_CF, true),
+                plusTgWsHttp80 = p.getBoolean(KEY_PLUS_TG_WS_HTTP80, true),
+                plusTgWsFakeTlsDomain = (p.getString(KEY_PLUS_TG_WS_FAKETLS, "") ?: "").trim(),
+                plusBlobsEnabled = p.getBoolean(KEY_PLUS_BLOBS_ENABLED, false),
+                plusHostAutolearnEnabled = p.getBoolean(KEY_PLUS_HOST_AUTOLEARN, false),
+                vlessAutoDetectWhitelist = p.getBoolean(KEY_VLESS_AUTO_DETECT_WL, true),
+                catafoteAnimEnabled = p.getBoolean(KEY_CATAFOTE_ANIM, true),
+                anonymizeLogs = p.getBoolean(KEY_ANONYMIZE_LOGS, false)
+            )
+            cachedSnapshot = snap
+            return snap
         }
-
-        val bsRaw = (p.getString(KEY_ACTIVE_STRAT_BOOTSTRAP, "") ?: "").trim()
-        val bsList = if (bsRaw.isEmpty()) emptyList() else bsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-
-        val wlApps = (p.getStringSet(KEY_WHITELISTED_APPS, emptySet()) ?: emptySet())
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && it != context.packageName }
-            .toSet()
-
-        val activeProfId = (p.getString(KEY_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_HOME) ?: DEFAULT_PROFILE_HOME)
-            .trim()
-            .ifEmpty { DEFAULT_PROFILE_HOME }
-
-        return SettingsSnapshot(
-            activeProfileId = activeProfId,
-            dnsEnabled = p.getBoolean(KEY_DNS_ENABLED, true),
-            dpiEnabled = p.getBoolean(KEY_DPI_ENABLED, true),
-            mode = p.getString(KEY_MODE, MODE_SMART_LIST) ?: MODE_SMART_LIST,
-            useGeohide = p.getBoolean(KEY_USE_GEOHIDE, true),
-            useBezmezhau = p.getBoolean(KEY_USE_BEZMEZHAU, true),
-            useDnsAi = p.getBoolean(KEY_USE_DNSAI, false),
-            customDohUrl = (p.getString(KEY_CUSTOM_DOH, "") ?: "").trim(),
-            directUpstreamDns = (p.getString(KEY_DIRECT_DNS, "77.88.8.8") ?: "77.88.8.8").trim(),
-            blockIpv6OnSmartDns = p.getBoolean(KEY_BLOCK_IPV6, true),
-            autoStartOnBoot = p.getBoolean(KEY_AUTO_BOOT, false),
-            packGoogleAi = p.getBoolean(KEY_PACK_GOOGLE, true),
-            packOpenAi = p.getBoolean(KEY_PACK_OPENAI, true),
-            packClaude = p.getBoolean(KEY_PACK_CLAUDE, true),
-            packDevAi = p.getBoolean(KEY_PACK_DEV, true),
-            packGeoWeb = p.getBoolean(KEY_PACK_GEO_WEB, true),
-            customDomains = cleanCustom,
-            githubRepo = effectiveRepo,
-            autoInstallUpdates = p.getBoolean(KEY_AUTO_INSTALL_UPDATES, true),
-            loggingEnabled = p.getBoolean(KEY_LOGGING_ENABLED, false).also { isLoggingEnabled = it },
-            tgMediaGuardEnabled = p.getBoolean(KEY_TG_MEDIA_GUARD, true).also { isTgMediaGuardEnabled = it },
-            autoCloseGuiOnMinimize = p.getBoolean(KEY_AUTO_CLOSE_GUI_MINIMIZE, true),
-            remoteServerVpnEnabled = p.getBoolean(KEY_REMOTE_SERVER_VPN_ENABLED, false),
-            activeRemoteServerId = (p.getString(KEY_ACTIVE_REMOTE_SERVER_ID, "") ?: "").trim(),
-            remoteApiEndpoints = (p.getString(KEY_REMOTE_API_ENDPOINTS, RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV)
-                ?: RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV).trim().ifEmpty { RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV },
-            sessionMaxMinutes = p.getInt(KEY_SESSION_MAX_MINUTES, 59).coerceIn(1, 1440),
-            autoReconnectSameServer = p.getBoolean(KEY_AUTO_RECONNECT_SAME_SERVER, true),
-            excludeGeminiInAllMode = p.getBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, true),
-            activeStrategyId = (p.getString(KEY_ACTIVE_STRAT_ID, "") ?: "").trim(),
-            activeStrategyName = (p.getString(KEY_ACTIVE_STRAT_NAME, "") ?: "").trim(),
-            activeStrategyTransport = (p.getString(KEY_ACTIVE_STRAT_TRANSPORT, "") ?: "").trim(),
-            activeStrategyEndpoint = (p.getString(KEY_ACTIVE_STRAT_ENDPOINT, "") ?: "").trim(),
-            activeStrategyHost = (p.getString(KEY_ACTIVE_STRAT_HOST, "") ?: "").trim(),
-            activeStrategyBootstrap = bsList,
-            activeStrategyPingMs = p.getInt(KEY_ACTIVE_STRAT_PING, 0),
-            dpiCommand = (p.getString(KEY_DPI_COMMAND, DpiCatalog.DEFAULT_DPI_COMMAND) ?: DpiCatalog.DEFAULT_DPI_COMMAND).trim().ifEmpty { DpiCatalog.DEFAULT_DPI_COMMAND },
-            dpiSni = (p.getString(KEY_DPI_SNI, DpiCatalog.DEFAULT_DPI_SNI) ?: DpiCatalog.DEFAULT_DPI_SNI).trim().ifEmpty { DpiCatalog.DEFAULT_DPI_SNI },
-            dpiSitePackId = (p.getString(KEY_DPI_SITE_PACK, "all_dpi") ?: "all_dpi").trim(),
-            dpiActivePingMs = p.getInt(KEY_DPI_PING, 0),
-            useAppWhitelist = p.getBoolean(KEY_USE_APP_WHITELIST, false),
-            whitelistedApps = wlApps,
-            tgProxyMode = (p.getString(KEY_TG_PROXY_MODE, TelegramProxyMode.AUTO_VPN_TRANSPARENT.code)
-                ?: TelegramProxyMode.AUTO_VPN_TRANSPARENT.code).trim(),
-            vlessEnabled = p.getBoolean(KEY_VLESS_ENABLED, false),
-            vlessActiveNodeId = (p.getString(KEY_VLESS_ACTIVE_NODE_ID, "") ?: "").trim(),
-            vlessPreferMobileReality = p.getBoolean(KEY_VLESS_PREFER_REALITY, true),
-            vlessAutoFailover = p.getBoolean(KEY_VLESS_AUTO_FAILOVER, true),
-            vlessBypassRuDirect = p.getBoolean(KEY_VLESS_BYPASS_RU, true),
-            vlessExcludeRuNodes = p.getBoolean(KEY_VLESS_EXCLUDE_RU, false),
-            vlessAutoNetworkSwitch = p.getBoolean(KEY_VLESS_AUTO_NET_SWITCH, true),
-            vlessWifiHourlySync = p.getBoolean(KEY_VLESS_WIFI_HOURLY_SYNC, true),
-            vlessOperatorCode = (p.getString(KEY_VLESS_OPERATOR_CODE, "auto") ?: "auto").trim().ifEmpty { "auto" },
-            plusAiMalwDotEnabled = p.getBoolean(KEY_PLUS_AI_MALW_DOT, false),
-            plusCustomAiDotEndpoint = (p.getString(KEY_PLUS_CUSTOM_AI_DOT, "") ?: "").trim(),
-            plusBypassRuApps = p.getBoolean(KEY_PLUS_BYPASS_RU_APPS, false),
-            plusTgWsEnabled = p.getBoolean(KEY_PLUS_TG_WS_ENABLED, false),
-            plusTgWsCfEnabled = p.getBoolean(KEY_PLUS_TG_WS_CF, true),
-            plusTgWsHttp80 = p.getBoolean(KEY_PLUS_TG_WS_HTTP80, true),
-            plusTgWsFakeTlsDomain = (p.getString(KEY_PLUS_TG_WS_FAKETLS, "") ?: "").trim(),
-            plusBlobsEnabled = p.getBoolean(KEY_PLUS_BLOBS_ENABLED, false),
-            plusHostAutolearnEnabled = p.getBoolean(KEY_PLUS_HOST_AUTOLEARN, false),
-            vlessAutoDetectWhitelist = p.getBoolean(KEY_VLESS_AUTO_DETECT_WL, true),
-            catafoteAnimEnabled = p.getBoolean(KEY_CATAFOTE_ANIM, true),
-            anonymizeLogs = p.getBoolean(KEY_ANONYMIZE_LOGS, false)
-        )
     }
 
     fun save(context: Context, s: SettingsSnapshot) {
-        isLoggingEnabled = s.loggingEnabled
-        isTgMediaGuardEnabled = s.tgMediaGuardEnabled
-        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val normalized = s.copy(
+            activeProfileId = s.activeProfileId.trim().ifEmpty { DEFAULT_PROFILE_HOME },
+            customDohUrl = s.customDohUrl.trim(),
+            directUpstreamDns = s.directUpstreamDns.trim().ifEmpty { "77.88.8.8" },
+            githubRepo = GithubUpdater.normalizeRepo(s.githubRepo),
+            activeRemoteServerId = s.activeRemoteServerId.trim(),
+            remoteApiEndpoints = s.remoteApiEndpoints.trim().ifEmpty { RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV },
+            sessionMaxMinutes = s.sessionMaxMinutes.coerceIn(1, 1440),
+            activeStrategyId = s.activeStrategyId.trim(),
+            activeStrategyName = s.activeStrategyName.trim(),
+            activeStrategyTransport = s.activeStrategyTransport.trim(),
+            activeStrategyEndpoint = s.activeStrategyEndpoint.trim(),
+            activeStrategyHost = s.activeStrategyHost.trim(),
+            dpiCommand = s.dpiCommand.trim(),
+            dpiSni = s.dpiSni.trim().ifEmpty { DpiCatalog.DEFAULT_DPI_SNI },
+            dpiSitePackId = s.dpiSitePackId.trim(),
+            whitelistedApps = s.whitelistedApps.filter { it != context.packageName }.toSet(),
+            tgProxyMode = s.tgProxyMode.trim().ifEmpty { TelegramProxyMode.AUTO_VPN_TRANSPARENT.code },
+            vlessOperatorCode = s.vlessOperatorCode.trim().ifEmpty { "auto" },
+            plusCustomAiDotEndpoint = s.plusCustomAiDotEndpoint.trim(),
+            plusTgWsFakeTlsDomain = s.plusTgWsFakeTlsDomain.trim()
+        )
+        isLoggingEnabled = normalized.loggingEnabled
+        isTgMediaGuardEnabled = normalized.tgMediaGuardEnabled
+        cachedSnapshot = normalized
+
+        val p = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         p.edit()
-            .putString(KEY_ACTIVE_PROFILE_ID, s.activeProfileId.trim().ifEmpty { DEFAULT_PROFILE_HOME })
-            .putBoolean(KEY_DNS_ENABLED, s.dnsEnabled)
-            .putBoolean(KEY_DPI_ENABLED, s.dpiEnabled)
-            .putString(KEY_MODE, s.mode)
-            .putBoolean(KEY_USE_GEOHIDE, s.useGeohide)
-            .putBoolean(KEY_USE_BEZMEZHAU, s.useBezmezhau)
-            .putBoolean(KEY_USE_DNSAI, s.useDnsAi)
-            .putString(KEY_CUSTOM_DOH, s.customDohUrl.trim())
-            .putString(KEY_DIRECT_DNS, s.directUpstreamDns.trim().ifEmpty { "77.88.8.8" })
-            .putBoolean(KEY_BLOCK_IPV6, s.blockIpv6OnSmartDns)
-            .putBoolean(KEY_AUTO_BOOT, s.autoStartOnBoot)
-            .putBoolean(KEY_PACK_GOOGLE, s.packGoogleAi)
-            .putBoolean(KEY_PACK_OPENAI, s.packOpenAi)
-            .putBoolean(KEY_PACK_CLAUDE, s.packClaude)
-            .putBoolean(KEY_PACK_DEV, s.packDevAi)
-            .putBoolean(KEY_PACK_GEO_WEB, s.packGeoWeb)
-            .putStringSet(KEY_CUSTOM_DOMAINS, s.customDomains.toSet())
-            .putString(KEY_GITHUB_REPO, GithubUpdater.normalizeRepo(s.githubRepo))
-            .putBoolean(KEY_AUTO_INSTALL_UPDATES, s.autoInstallUpdates)
-            .putBoolean(KEY_LOGGING_ENABLED, s.loggingEnabled)
-            .putBoolean(KEY_TG_MEDIA_GUARD, s.tgMediaGuardEnabled)
-            .putBoolean(KEY_AUTO_CLOSE_GUI_MINIMIZE, s.autoCloseGuiOnMinimize)
-            .putBoolean(KEY_REMOTE_SERVER_VPN_ENABLED, s.remoteServerVpnEnabled)
-            .putString(KEY_ACTIVE_REMOTE_SERVER_ID, s.activeRemoteServerId.trim())
-            .putString(KEY_REMOTE_API_ENDPOINTS, s.remoteApiEndpoints.trim().ifEmpty { RemoteVpnServerCatalog.DEFAULT_API_ENDPOINTS_CSV })
-            .putInt(KEY_SESSION_MAX_MINUTES, s.sessionMaxMinutes.coerceIn(1, 1440))
-            .putBoolean(KEY_AUTO_RECONNECT_SAME_SERVER, s.autoReconnectSameServer)
-            .putBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, s.excludeGeminiInAllMode)
-            .putString(KEY_ACTIVE_STRAT_ID, s.activeStrategyId.trim())
-            .putString(KEY_ACTIVE_STRAT_NAME, s.activeStrategyName.trim())
-            .putString(KEY_ACTIVE_STRAT_TRANSPORT, s.activeStrategyTransport.trim())
-            .putString(KEY_ACTIVE_STRAT_ENDPOINT, s.activeStrategyEndpoint.trim())
-            .putString(KEY_ACTIVE_STRAT_HOST, s.activeStrategyHost.trim())
-            .putString(KEY_ACTIVE_STRAT_BOOTSTRAP, s.activeStrategyBootstrap.joinToString(","))
-            .putInt(KEY_ACTIVE_STRAT_PING, s.activeStrategyPingMs)
-            .putString(KEY_DPI_COMMAND, s.dpiCommand.trim())
-            .putString(KEY_DPI_SNI, s.dpiSni.trim().ifEmpty { DpiCatalog.DEFAULT_DPI_SNI })
-            .putString(KEY_DPI_SITE_PACK, s.dpiSitePackId.trim())
-            .putInt(KEY_DPI_PING, s.dpiActivePingMs)
-            .putBoolean(KEY_USE_APP_WHITELIST, s.useAppWhitelist)
-            .putStringSet(KEY_WHITELISTED_APPS, s.whitelistedApps.filter { it != context.packageName }.toSet())
-            .putString(KEY_TG_PROXY_MODE, s.tgProxyMode.trim().ifEmpty { TelegramProxyMode.AUTO_VPN_TRANSPARENT.code })
-            .putBoolean(KEY_VLESS_ENABLED, s.vlessEnabled)
-            .putString(KEY_VLESS_ACTIVE_NODE_ID, s.vlessActiveNodeId)
-            .putBoolean(KEY_VLESS_PREFER_REALITY, s.vlessPreferMobileReality)
-            .putBoolean(KEY_VLESS_AUTO_FAILOVER, s.vlessAutoFailover)
-            .putBoolean(KEY_VLESS_BYPASS_RU, s.vlessBypassRuDirect)
-            .putBoolean(KEY_VLESS_EXCLUDE_RU, s.vlessExcludeRuNodes)
-            .putBoolean(KEY_VLESS_AUTO_NET_SWITCH, s.vlessAutoNetworkSwitch)
-            .putBoolean(KEY_VLESS_WIFI_HOURLY_SYNC, s.vlessWifiHourlySync)
-            .putString(KEY_VLESS_OPERATOR_CODE, s.vlessOperatorCode.trim().ifEmpty { "auto" })
-            .putBoolean(KEY_PLUS_AI_MALW_DOT, s.plusAiMalwDotEnabled)
-            .putString(KEY_PLUS_CUSTOM_AI_DOT, s.plusCustomAiDotEndpoint.trim())
-            .putBoolean(KEY_PLUS_BYPASS_RU_APPS, s.plusBypassRuApps)
-            .putBoolean(KEY_PLUS_TG_WS_ENABLED, s.plusTgWsEnabled)
-            .putBoolean(KEY_PLUS_TG_WS_CF, s.plusTgWsCfEnabled)
-            .putBoolean(KEY_PLUS_TG_WS_HTTP80, s.plusTgWsHttp80)
-            .putString(KEY_PLUS_TG_WS_FAKETLS, s.plusTgWsFakeTlsDomain.trim())
-            .putBoolean(KEY_PLUS_BLOBS_ENABLED, s.plusBlobsEnabled)
-            .putBoolean(KEY_PLUS_HOST_AUTOLEARN, s.plusHostAutolearnEnabled)
-            .putBoolean(KEY_VLESS_AUTO_DETECT_WL, s.vlessAutoDetectWhitelist)
-            .putBoolean(KEY_CATAFOTE_ANIM, s.catafoteAnimEnabled)
-            .putBoolean(KEY_ANONYMIZE_LOGS, s.anonymizeLogs)
+            .putString(KEY_ACTIVE_PROFILE_ID, normalized.activeProfileId)
+            .putBoolean(KEY_DNS_ENABLED, normalized.dnsEnabled)
+            .putBoolean(KEY_DPI_ENABLED, normalized.dpiEnabled)
+            .putString(KEY_MODE, normalized.mode)
+            .putBoolean(KEY_USE_GEOHIDE, normalized.useGeohide)
+            .putBoolean(KEY_USE_BEZMEZHAU, normalized.useBezmezhau)
+            .putBoolean(KEY_USE_DNSAI, normalized.useDnsAi)
+            .putString(KEY_CUSTOM_DOH, normalized.customDohUrl)
+            .putString(KEY_DIRECT_DNS, normalized.directUpstreamDns)
+            .putBoolean(KEY_BLOCK_IPV6, normalized.blockIpv6OnSmartDns)
+            .putBoolean(KEY_AUTO_BOOT, normalized.autoStartOnBoot)
+            .putBoolean(KEY_PACK_GOOGLE, normalized.packGoogleAi)
+            .putBoolean(KEY_PACK_OPENAI, normalized.packOpenAi)
+            .putBoolean(KEY_PACK_CLAUDE, normalized.packClaude)
+            .putBoolean(KEY_PACK_DEV, normalized.packDevAi)
+            .putBoolean(KEY_PACK_GEO_WEB, normalized.packGeoWeb)
+            .putStringSet(KEY_CUSTOM_DOMAINS, normalized.customDomains.toSet())
+            .putString(KEY_GITHUB_REPO, normalized.githubRepo)
+            .putBoolean(KEY_AUTO_INSTALL_UPDATES, normalized.autoInstallUpdates)
+            .putBoolean(KEY_LOGGING_ENABLED, normalized.loggingEnabled)
+            .putBoolean(KEY_TG_MEDIA_GUARD, normalized.tgMediaGuardEnabled)
+            .putBoolean(KEY_AUTO_CLOSE_GUI_MINIMIZE, normalized.autoCloseGuiOnMinimize)
+            .putBoolean(KEY_REMOTE_SERVER_VPN_ENABLED, normalized.remoteServerVpnEnabled)
+            .putString(KEY_ACTIVE_REMOTE_SERVER_ID, normalized.activeRemoteServerId)
+            .putString(KEY_REMOTE_API_ENDPOINTS, normalized.remoteApiEndpoints)
+            .putInt(KEY_SESSION_MAX_MINUTES, normalized.sessionMaxMinutes)
+            .putBoolean(KEY_AUTO_RECONNECT_SAME_SERVER, normalized.autoReconnectSameServer)
+            .putBoolean(KEY_EXCLUDE_GEMINI_IN_ALL, normalized.excludeGeminiInAllMode)
+            .putString(KEY_ACTIVE_STRAT_ID, normalized.activeStrategyId)
+            .putString(KEY_ACTIVE_STRAT_NAME, normalized.activeStrategyName)
+            .putString(KEY_ACTIVE_STRAT_TRANSPORT, normalized.activeStrategyTransport)
+            .putString(KEY_ACTIVE_STRAT_ENDPOINT, normalized.activeStrategyEndpoint)
+            .putString(KEY_ACTIVE_STRAT_HOST, normalized.activeStrategyHost)
+            .putString(KEY_ACTIVE_STRAT_BOOTSTRAP, normalized.activeStrategyBootstrap.joinToString(","))
+            .putInt(KEY_ACTIVE_STRAT_PING, normalized.activeStrategyPingMs)
+            .putString(KEY_DPI_COMMAND, normalized.dpiCommand)
+            .putString(KEY_DPI_SNI, normalized.dpiSni)
+            .putString(KEY_DPI_SITE_PACK, normalized.dpiSitePackId)
+            .putInt(KEY_DPI_PING, normalized.dpiActivePingMs)
+            .putBoolean(KEY_USE_APP_WHITELIST, normalized.useAppWhitelist)
+            .putStringSet(KEY_WHITELISTED_APPS, normalized.whitelistedApps)
+            .putString(KEY_TG_PROXY_MODE, normalized.tgProxyMode)
+            .putBoolean(KEY_VLESS_ENABLED, normalized.vlessEnabled)
+            .putString(KEY_VLESS_ACTIVE_NODE_ID, normalized.vlessActiveNodeId)
+            .putBoolean(KEY_VLESS_PREFER_REALITY, normalized.vlessPreferMobileReality)
+            .putBoolean(KEY_VLESS_AUTO_FAILOVER, normalized.vlessAutoFailover)
+            .putBoolean(KEY_VLESS_BYPASS_RU, normalized.vlessBypassRuDirect)
+            .putBoolean(KEY_VLESS_EXCLUDE_RU, normalized.vlessExcludeRuNodes)
+            .putBoolean(KEY_VLESS_AUTO_NET_SWITCH, normalized.vlessAutoNetworkSwitch)
+            .putBoolean(KEY_VLESS_WIFI_HOURLY_SYNC, normalized.vlessWifiHourlySync)
+            .putString(KEY_VLESS_OPERATOR_CODE, normalized.vlessOperatorCode)
+            .putBoolean(KEY_PLUS_AI_MALW_DOT, normalized.plusAiMalwDotEnabled)
+            .putString(KEY_PLUS_CUSTOM_AI_DOT, normalized.plusCustomAiDotEndpoint)
+            .putBoolean(KEY_PLUS_BYPASS_RU_APPS, normalized.plusBypassRuApps)
+            .putBoolean(KEY_PLUS_TG_WS_ENABLED, normalized.plusTgWsEnabled)
+            .putBoolean(KEY_PLUS_TG_WS_CF, normalized.plusTgWsCfEnabled)
+            .putBoolean(KEY_PLUS_TG_WS_HTTP80, normalized.plusTgWsHttp80)
+            .putString(KEY_PLUS_TG_WS_FAKETLS, normalized.plusTgWsFakeTlsDomain)
+            .putBoolean(KEY_PLUS_BLOBS_ENABLED, normalized.plusBlobsEnabled)
+            .putBoolean(KEY_PLUS_HOST_AUTOLEARN, normalized.plusHostAutolearnEnabled)
+            .putBoolean(KEY_VLESS_AUTO_DETECT_WL, normalized.vlessAutoDetectWhitelist)
+            .putBoolean(KEY_CATAFOTE_ANIM, normalized.catafoteAnimEnabled)
+            .putBoolean(KEY_ANONYMIZE_LOGS, normalized.anonymizeLogs)
             .apply()
-        syncSettingsToActiveProfile(context, s)
+        syncSettingsToActiveProfileIfChanged(context, normalized)
     }
 
     fun getActiveProfileId(context: Context): String {
-        return (context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        cachedSnapshot?.let { return it.activeProfileId }
+        return (context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_HOME) ?: DEFAULT_PROFILE_HOME)
             .trim()
             .ifEmpty { DEFAULT_PROFILE_HOME }
     }
 
     fun loadProfiles(context: Context): List<ProviderProfile> {
-        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = p.getString(KEY_PROFILES_JSON, "") ?: ""
-        val parsed = mutableListOf<ProviderProfile>()
-        if (raw.isNotBlank()) {
-            try {
-                val arr = JSONArray(raw)
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val id = o.optString("id", "").trim()
-                    val name = o.optString("name", "").trim()
-                    if (id.isEmpty() || name.isEmpty()) continue
-                    val bsRaw = o.optString("bootstrap", "")
-                    val bs = if (bsRaw.isBlank()) emptyList() else bsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-                    parsed.add(
-                        ProviderProfile(
-                            id = id,
-                            name = name,
-                            dnsEnabled = o.optBoolean("dnsEnabled", true),
-                            dpiEnabled = o.optBoolean("dpiEnabled", true),
-                            activeStrategyId = o.optString("stratId", ""),
-                            activeStrategyName = o.optString("stratName", ""),
-                            activeStrategyTransport = o.optString("stratTransport", ""),
-                            activeStrategyEndpoint = o.optString("stratEndpoint", ""),
-                            activeStrategyHost = o.optString("stratHost", ""),
-                            activeStrategyBootstrap = bs,
-                            activeStrategyPingMs = o.optInt("stratPing", 0),
-                            dpiCommand = o.optString("dpiCmd", DpiCatalog.DEFAULT_DPI_COMMAND).ifBlank { DpiCatalog.DEFAULT_DPI_COMMAND },
-                            dpiSni = o.optString("dpiSni", DpiCatalog.DEFAULT_DPI_SNI).ifBlank { DpiCatalog.DEFAULT_DPI_SNI },
-                            dpiSitePackId = o.optString("dpiPack", "all_dpi").ifBlank { "all_dpi" },
-                            dpiActivePingMs = o.optInt("dpiPing", 0),
-                            wifiSsids = run {
-                                val set = LinkedHashSet<String>()
-                                val wArr = o.optJSONArray("wifiSsids")
-                                if (wArr != null) {
-                                    for (k in 0 until wArr.length()) {
-                                        val s = normalizeSsid(wArr.optString(k, ""))
-                                        if (s.isNotEmpty()) set.add(s)
+        cachedProfiles?.let { return it }
+        synchronized(cacheLock) {
+            cachedProfiles?.let { return it }
+            val p = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = p.getString(KEY_PROFILES_JSON, "") ?: ""
+            val parsed = mutableListOf<ProviderProfile>()
+            if (raw.isNotBlank()) {
+                try {
+                    val arr = JSONArray(raw)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id", "").trim()
+                        val name = o.optString("name", "").trim()
+                        if (id.isEmpty() || name.isEmpty()) continue
+                        val bsRaw = o.optString("bootstrap", "")
+                        val bs = if (bsRaw.isBlank()) emptyList() else bsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                        parsed.add(
+                            ProviderProfile(
+                                id = id,
+                                name = name,
+                                dnsEnabled = o.optBoolean("dnsEnabled", true),
+                                dpiEnabled = o.optBoolean("dpiEnabled", true),
+                                activeStrategyId = o.optString("stratId", ""),
+                                activeStrategyName = o.optString("stratName", ""),
+                                activeStrategyTransport = o.optString("stratTransport", ""),
+                                activeStrategyEndpoint = o.optString("stratEndpoint", ""),
+                                activeStrategyHost = o.optString("stratHost", ""),
+                                activeStrategyBootstrap = bs,
+                                activeStrategyPingMs = o.optInt("stratPing", 0),
+                                dpiCommand = o.optString("dpiCmd", DpiCatalog.DEFAULT_DPI_COMMAND).ifBlank { DpiCatalog.DEFAULT_DPI_COMMAND },
+                                dpiSni = o.optString("dpiSni", DpiCatalog.DEFAULT_DPI_SNI).ifBlank { DpiCatalog.DEFAULT_DPI_SNI },
+                                dpiSitePackId = o.optString("dpiPack", "all_dpi").ifBlank { "all_dpi" },
+                                dpiActivePingMs = o.optInt("dpiPing", 0),
+                                wifiSsids = run {
+                                    val set = LinkedHashSet<String>()
+                                    val wArr = o.optJSONArray("wifiSsids")
+                                    if (wArr != null) {
+                                        for (k in 0 until wArr.length()) {
+                                            val s = normalizeSsid(wArr.optString(k, ""))
+                                            if (s.isNotEmpty()) set.add(s)
+                                        }
                                     }
-                                }
-                                set
-                            },
-                            autoMatchMobile = o.optBoolean("autoMatchMobile", id == DEFAULT_PROFILE_MOBILE)
+                                    set
+                                },
+                                autoMatchMobile = o.optBoolean("autoMatchMobile", id == DEFAULT_PROFILE_MOBILE)
+                            )
                         )
-                    )
+                    }
+                } catch (_: Exception) {
                 }
-            } catch (_: Exception) {
             }
-        }
-        if (parsed.isNotEmpty()) return parsed
+            if (parsed.isNotEmpty()) {
+                val res = parsed.toList()
+                cachedProfiles = res
+                return res
+            }
 
-        // Первый запуск с профилями: переносим текущие настройки в «Дом»
-        val cur = load(context)
-        val defaults = listOf(
-            ProviderProfile(
-                id = DEFAULT_PROFILE_HOME,
-                name = "🏠 Дом",
-                dnsEnabled = cur.dnsEnabled,
-                dpiEnabled = cur.dpiEnabled,
-                activeStrategyId = cur.activeStrategyId,
-                activeStrategyName = cur.activeStrategyName,
-                activeStrategyTransport = cur.activeStrategyTransport,
-                activeStrategyEndpoint = cur.activeStrategyEndpoint,
-                activeStrategyHost = cur.activeStrategyHost,
-                activeStrategyBootstrap = cur.activeStrategyBootstrap,
-                activeStrategyPingMs = cur.activeStrategyPingMs,
-                dpiCommand = cur.dpiCommand,
-                dpiSni = cur.dpiSni,
-                dpiSitePackId = cur.dpiSitePackId,
-                dpiActivePingMs = cur.dpiActivePingMs
-            ),
-            ProviderProfile(
-                id = DEFAULT_PROFILE_WORK,
-                name = "🏢 Работа"
-            ),
-            ProviderProfile(
-                id = DEFAULT_PROFILE_MOBILE,
-                name = "📱 Мобильная сеть",
-                autoMatchMobile = true
+            val cur = load(context)
+            val defaults = listOf(
+                ProviderProfile(
+                    id = DEFAULT_PROFILE_HOME,
+                    name = "🏠 Дом",
+                    dnsEnabled = cur.dnsEnabled,
+                    dpiEnabled = cur.dpiEnabled,
+                    activeStrategyId = cur.activeStrategyId,
+                    activeStrategyName = cur.activeStrategyName,
+                    activeStrategyTransport = cur.activeStrategyTransport,
+                    activeStrategyEndpoint = cur.activeStrategyEndpoint,
+                    activeStrategyHost = cur.activeStrategyHost,
+                    activeStrategyBootstrap = cur.activeStrategyBootstrap,
+                    activeStrategyPingMs = cur.activeStrategyPingMs,
+                    dpiCommand = cur.dpiCommand,
+                    dpiSni = cur.dpiSni,
+                    dpiSitePackId = cur.dpiSitePackId,
+                    dpiActivePingMs = cur.dpiActivePingMs
+                ),
+                ProviderProfile(
+                    id = DEFAULT_PROFILE_WORK,
+                    name = "🏢 Работа"
+                ),
+                ProviderProfile(
+                    id = DEFAULT_PROFILE_MOBILE,
+                    name = "📱 Мобильная сеть",
+                    autoMatchMobile = true
+                )
             )
-        )
-        saveProfiles(context, defaults)
-        return defaults
+            saveProfiles(context, defaults)
+            return defaults
+        }
     }
 
     fun saveProfiles(context: Context, profiles: List<ProviderProfile>) {
+        val copy = profiles.toList()
+        cachedProfiles = copy
         val arr = JSONArray()
-        for (pr in profiles) {
+        for (pr in copy) {
             val o = JSONObject()
             o.put("id", pr.id)
             o.put("name", pr.name)
@@ -1013,42 +1120,46 @@ object AppSettings {
             o.put("autoMatchMobile", pr.autoMatchMobile)
             arr.put(o)
         }
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_PROFILES_JSON, arr.toString())
             .apply()
     }
 
-    private fun syncSettingsToActiveProfile(context: Context, s: SettingsSnapshot) {
-        val profiles = loadProfiles(context).toMutableList()
+    private fun syncSettingsToActiveProfileIfChanged(context: Context, s: SettingsSnapshot) {
+        val profiles = loadProfiles(context)
         val idx = profiles.indexOfFirst { it.id == s.activeProfileId }
-        if (idx >= 0) {
-            val cur = profiles[idx]
-            profiles[idx] = cur.copy(
-                dnsEnabled = s.dnsEnabled,
-                dpiEnabled = s.dpiEnabled,
-                activeStrategyId = s.activeStrategyId,
-                activeStrategyName = s.activeStrategyName,
-                activeStrategyTransport = s.activeStrategyTransport,
-                activeStrategyEndpoint = s.activeStrategyEndpoint,
-                activeStrategyHost = s.activeStrategyHost,
-                activeStrategyBootstrap = s.activeStrategyBootstrap,
-                activeStrategyPingMs = s.activeStrategyPingMs,
-                dpiCommand = s.dpiCommand,
-                dpiSni = s.dpiSni,
-                dpiSitePackId = s.dpiSitePackId,
-                dpiActivePingMs = s.dpiActivePingMs
-            )
-            saveProfiles(context, profiles)
-        }
+        if (idx < 0) return
+        val cur = profiles[idx]
+        val updated = cur.copy(
+            dnsEnabled = s.dnsEnabled,
+            dpiEnabled = s.dpiEnabled,
+            activeStrategyId = s.activeStrategyId,
+            activeStrategyName = s.activeStrategyName,
+            activeStrategyTransport = s.activeStrategyTransport,
+            activeStrategyEndpoint = s.activeStrategyEndpoint,
+            activeStrategyHost = s.activeStrategyHost,
+            activeStrategyBootstrap = s.activeStrategyBootstrap,
+            activeStrategyPingMs = s.activeStrategyPingMs,
+            dpiCommand = s.dpiCommand,
+            dpiSni = s.dpiSni,
+            dpiSitePackId = s.dpiSitePackId,
+            dpiActivePingMs = s.dpiActivePingMs
+        )
+        if (updated == cur) return
+        val nextList = profiles.toMutableList()
+        nextList[idx] = updated
+        saveProfiles(context, nextList)
     }
 
     fun switchProfile(context: Context, targetProfileId: String): SettingsSnapshot {
         val current = load(context)
-        syncSettingsToActiveProfile(context, current)
+        syncSettingsToActiveProfileIfChanged(context, current)
 
         val profiles = loadProfiles(context)
         val target = profiles.firstOrNull { it.id == targetProfileId } ?: profiles.first()
+        cachedRankedRoutes = null
+        cachedRankedProfileId = ""
         val next = current.copy(
             activeProfileId = target.id,
             dnsEnabled = target.dnsEnabled,
@@ -1076,12 +1187,12 @@ object AppSettings {
     }
 
     fun isInitialAutoSetupDone(context: Context): Boolean {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_INITIAL_AUTO_SETUP_DONE, false)
     }
 
     fun setInitialAutoSetupDone(context: Context, done: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_INITIAL_AUTO_SETUP_DONE, done)
             .apply()
@@ -1090,7 +1201,7 @@ object AppSettings {
     fun hasPromptedUnknownWifi(context: Context, ssid: String): Boolean {
         val key = normalizeSsid(ssid).lowercase()
         if (key.isEmpty()) return true
-        val set = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val set = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getStringSet(KEY_PROMPTED_UNKNOWN_WIFI_SSIDS, emptySet()) ?: emptySet()
         return set.contains(key)
     }
@@ -1098,7 +1209,7 @@ object AppSettings {
     fun markUnknownWifiPrompted(context: Context, ssid: String) {
         val key = normalizeSsid(ssid).lowercase()
         if (key.isEmpty()) return
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val updated = HashSet<String>(prefs.getStringSet(KEY_PROMPTED_UNKNOWN_WIFI_SSIDS, emptySet()) ?: emptySet())
         if (updated.add(key)) {
             prefs.edit().putStringSet(KEY_PROMPTED_UNKNOWN_WIFI_SSIDS, updated).apply()
@@ -1106,40 +1217,40 @@ object AppSettings {
     }
 
     fun getManualOverrideNetworkKey(context: Context): String {
-        return (context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return (context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_MANUAL_OVERRIDE_NET_KEY, "") ?: "").trim()
     }
 
     fun setManualOverrideNetworkKey(context: Context, netKey: String) {
         val clean = netKey.trim()
         if (clean.isEmpty()) return
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_MANUAL_OVERRIDE_NET_KEY, clean)
             .apply()
     }
 
     fun clearManualOverride(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(KEY_MANUAL_OVERRIDE_NET_KEY)
             .apply()
     }
 
     fun loadImportedDpiStrategies(context: Context): List<String> {
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_IMPORTED_DPI_STRATEGIES, "") ?: ""
         if (raw.isBlank()) return emptyList()
         return raw.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.distinct()
     }
 
     fun isImportedDpiReplaceMode(context: Context): Boolean {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_IMPORTED_DPI_REPLACE, false)
     }
 
     fun getImportedDpiSourceLabel(context: Context): String {
-        return (context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return (context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_IMPORTED_DPI_SOURCE, "") ?: "").trim()
     }
 
@@ -1150,7 +1261,7 @@ object AppSettings {
         sourceLabel: String
     ) {
         val cleaned = strategies.map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.distinct()
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_IMPORTED_DPI_STRATEGIES, cleaned.joinToString("\n"))
             .putBoolean(KEY_IMPORTED_DPI_REPLACE, replaceBuiltin)
@@ -1159,7 +1270,7 @@ object AppSettings {
     }
 
     fun clearImportedDpiStrategies(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(KEY_IMPORTED_DPI_STRATEGIES)
             .remove(KEY_IMPORTED_DPI_REPLACE)
@@ -1168,11 +1279,11 @@ object AppSettings {
     }
 
     fun loadRemoteServers(context: Context): List<RemoteVpnServer> {
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_REMOTE_SERVERS_LIST, "") ?: ""
         if (raw.isBlank()) return RemoteVpnServerCatalog.BUILTIN_SAMPLE_SERVERS
         return try {
-            val arr = org.json.JSONArray(raw)
+            val arr = JSONArray(raw)
             val list = mutableListOf<RemoteVpnServer>()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
@@ -1203,9 +1314,9 @@ object AppSettings {
     }
 
     fun saveRemoteServers(context: Context, servers: List<RemoteVpnServer>) {
-        val arr = org.json.JSONArray()
+        val arr = JSONArray()
         for (s in servers.take(120)) {
-            val o = org.json.JSONObject()
+            val o = JSONObject()
             o.put("id", s.id)
             o.put("name", s.name)
             o.put("country", s.country)
@@ -1220,17 +1331,12 @@ object AppSettings {
             o.put("custom", s.isCustom)
             arr.put(o)
         }
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_REMOTE_SERVERS_LIST, arr.toString())
             .apply()
     }
 
-    /**
-     * Возвращает true, если для текущей сети пользователь уже вручную переключил профиль
-     * (в этом случае автопереключение НЕ возвращает профиль обратно на привязанный).
-     * Как только устройство переходит в ДРУГУЮ сеть — ручная блокировка автоматически сбрасывается.
-     */
     fun isAutoSwitchBlockedForNetwork(context: Context, netKey: String): Boolean {
         val clean = netKey.trim()
         if (clean.isEmpty()) return true
@@ -1310,13 +1416,18 @@ object AppSettings {
         profiles.removeAll { it.id == profileId }
         saveProfiles(context, profiles)
 
-        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val p = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         p.edit()
             .remove(profileKey(KEY_RANKED_ROUTES, profileId))
             .remove(profileKey(KEY_SCAN_CACHE_AI, profileId))
             .remove(profileKey(KEY_SCAN_CACHE_WEB, profileId))
             .remove(profileKey(KEY_SCAN_CACHE_DPI, profileId))
             .apply()
+
+        if (cachedRankedProfileId == profileId) {
+            cachedRankedRoutes = null
+            cachedRankedProfileId = ""
+        }
 
         val cur = load(context)
         return if (cur.activeProfileId == profileId) {
@@ -1332,12 +1443,12 @@ object AppSettings {
     }
 
     fun getLastUpdateCheckMs(context: Context): Long {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getLong(KEY_LAST_UPDATE_CHECK, 0L)
     }
 
     fun setLastUpdateCheckMs(context: Context, tsMs: Long) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putLong(KEY_LAST_UPDATE_CHECK, tsMs)
             .apply()
@@ -1345,10 +1456,13 @@ object AppSettings {
 
     fun saveRankedRoutes(context: Context, routes: List<RankedHost>) {
         val arr = JSONArray()
+        val map = LinkedHashMap<String, RankedHost>()
         for (rh in routes) {
             if (rh.ips.isEmpty()) continue
+            val hostLow = rh.host.lowercase()
+            map[hostLow] = rh.copy(host = hostLow)
             val obj = JSONObject()
-            obj.put("host", rh.host.lowercase())
+            obj.put("host", hostLow)
             obj.put("updatedAtMs", rh.updatedAtMs)
             val ipArr = JSONArray()
             for (item in rh.ips) {
@@ -1362,20 +1476,30 @@ object AppSettings {
             arr.put(obj)
         }
         val pid = getActiveProfileId(context)
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        cachedRankedProfileId = pid
+        cachedRankedRoutes = map
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(profileKey(KEY_RANKED_ROUTES, pid), arr.toString())
             .apply()
     }
 
     fun loadRankedRoutes(context: Context): Map<String, RankedHost> {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val pid = getActiveProfileId(context)
+        val cached = cachedRankedRoutes
+        if (cached != null && cachedRankedProfileId == pid) {
+            return cached
+        }
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         var raw = prefs.getString(profileKey(KEY_RANKED_ROUTES, pid), "") ?: ""
         if (raw.isBlank() && pid == DEFAULT_PROFILE_HOME) {
             raw = prefs.getString(KEY_RANKED_ROUTES, "") ?: ""
         }
-        if (raw.isBlank()) return emptyMap()
+        if (raw.isBlank()) {
+            cachedRankedProfileId = pid
+            cachedRankedRoutes = emptyMap()
+            return emptyMap()
+        }
         val result = LinkedHashMap<String, RankedHost>()
         try {
             val arr = JSONArray(raw)
@@ -1404,12 +1528,16 @@ object AppSettings {
             }
         } catch (_: Exception) {
         }
+        cachedRankedProfileId = pid
+        cachedRankedRoutes = result
         return result
     }
 
     fun clearRankedRoutes(context: Context) {
         val pid = getActiveProfileId(context)
-        val ed = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        cachedRankedProfileId = pid
+        cachedRankedRoutes = emptyMap()
+        val ed = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(profileKey(KEY_RANKED_ROUTES, pid))
         if (pid == DEFAULT_PROFILE_HOME) ed.remove(KEY_RANKED_ROUTES)
@@ -1475,7 +1603,7 @@ object AppSettings {
             o.put("ranked", rArr)
             arr.put(o)
         }
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(key, arr.toString())
             .apply()
@@ -1483,7 +1611,7 @@ object AppSettings {
 
     fun loadScanResults(context: Context, scope: StrategyScope): List<StrategyEvalResult> {
         val baseKey = if (scope == StrategyScope.AI) KEY_SCAN_CACHE_AI else KEY_SCAN_CACHE_WEB
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val pid = getActiveProfileId(context)
         var raw = prefs.getString(profileKey(baseKey, pid), "") ?: ""
         if (raw.isBlank() && pid == DEFAULT_PROFILE_HOME) {
@@ -1603,14 +1731,14 @@ object AppSettings {
             arr.put(o)
         }
         val pid = getActiveProfileId(context)
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(profileKey(KEY_SCAN_CACHE_DPI, pid), arr.toString())
             .apply()
     }
 
     fun loadDpiScanResults(context: Context): List<DpiStrategyResult> {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val pid = getActiveProfileId(context)
         var raw = prefs.getString(profileKey(KEY_SCAN_CACHE_DPI, pid), "") ?: ""
         if (raw.isBlank() && pid == DEFAULT_PROFILE_HOME) {
@@ -1664,7 +1792,7 @@ object AppSettings {
     // ==================== TELEGRAM BOTS & PROXY POOLS ====================
 
     fun loadTelegramBots(context: Context): List<TelegramBotSource> {
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_TG_BOTS_JSON, "") ?: ""
         if (raw.isBlank()) return TelegramProxyCatalog.DEFAULT_BOT_SOURCES
         val out = mutableListOf<TelegramBotSource>()
@@ -1704,7 +1832,7 @@ object AppSettings {
             o.put("custom", b.isCustom)
             arr.put(o)
         }
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_TG_BOTS_JSON, arr.toString())
             .apply()
@@ -1722,7 +1850,7 @@ object AppSettings {
             arr.put(o)
         }
         val pid = getActiveProfileId(context)
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(profileKey(KEY_TG_SOCKS_POOL, pid), arr.toString())
             .apply()
@@ -1730,7 +1858,7 @@ object AppSettings {
 
     fun loadTelegramSocksPool(context: Context): List<TelegramSocksProxy> {
         val pid = getActiveProfileId(context)
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(profileKey(KEY_TG_SOCKS_POOL, pid), "") ?: ""
         if (raw.isBlank()) return emptyList()
         val out = mutableListOf<TelegramSocksProxy>()
@@ -1770,7 +1898,7 @@ object AppSettings {
             arr.put(o)
         }
         val pid = getActiveProfileId(context)
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(profileKey(KEY_TG_MTPROTO_POOL, pid), arr.toString())
             .apply()
@@ -1778,7 +1906,7 @@ object AppSettings {
 
     fun loadTelegramMtprotoPool(context: Context): List<TelegramMtprotoProxy> {
         val pid = getActiveProfileId(context)
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(profileKey(KEY_TG_MTPROTO_POOL, pid), "") ?: ""
         if (raw.isBlank()) return emptyList()
         val out = mutableListOf<TelegramMtprotoProxy>()
@@ -1807,9 +1935,9 @@ object AppSettings {
         return out
     }
 
-    private fun refreshBotCaches(p: android.content.SharedPreferences) {
+    private fun refreshBotCachesLocked(p: android.content.SharedPreferences) {
         val rawDoms = p.getStringSet(KEY_IMPORTED_AI_DOMAINS, emptySet()) ?: emptySet()
-        importedAiDomainsCached = rawDoms.mapNotNull { SettingsSnapshot.normalizeDomain(it).ifEmpty { null } }.toSet()
+        importedAiDomainsCached = rawDoms.mapNotNull { SettingsSnapshot.normalizeDomain(it).ifEmpty { null } }.toHashSet()
 
         val rawStrats = p.getString(KEY_IMPORTED_DNS_STRATS, "") ?: ""
         val parsed = mutableListOf<StrategyCandidate>()
@@ -1850,21 +1978,27 @@ object AppSettings {
         }
         importedDnsStrategiesCached = parsed
         importedDohHostsCached = dohHosts
+        botCachesLoaded = true
     }
 
     fun loadImportedAiDomains(context: Context): Set<String> {
-        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        refreshBotCaches(p)
+        if (!botCachesLoaded) {
+            synchronized(cacheLock) {
+                if (!botCachesLoaded) {
+                    refreshBotCachesLocked(context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+                }
+            }
+        }
         return importedAiDomainsCached
     }
 
     fun getImportedAiDomainsSource(context: Context): String {
-        return (context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return (context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_IMPORTED_AI_DOMAINS_SRC, "") ?: "").trim()
     }
 
     fun saveImportedAiDomains(context: Context, domains: Set<String>, sourceLabel: String, mergeWithExisting: Boolean = true) {
-        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val p = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val merged = LinkedHashSet<String>()
         if (mergeWithExisting) {
             merged.addAll(loadImportedAiDomains(context))
@@ -1877,11 +2011,12 @@ object AppSettings {
             .putStringSet(KEY_IMPORTED_AI_DOMAINS, merged)
             .putString(KEY_IMPORTED_AI_DOMAINS_SRC, sourceLabel.trim())
             .apply()
-        importedAiDomainsCached = merged
+        importedAiDomainsCached = merged.toHashSet()
+        botCachesLoaded = true
     }
 
     fun clearImportedAiDomains(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(KEY_IMPORTED_AI_DOMAINS)
             .remove(KEY_IMPORTED_AI_DOMAINS_SRC)
@@ -1890,18 +2025,23 @@ object AppSettings {
     }
 
     fun loadImportedDnsStrategies(context: Context): List<StrategyCandidate> {
-        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        refreshBotCaches(p)
+        if (!botCachesLoaded) {
+            synchronized(cacheLock) {
+                if (!botCachesLoaded) {
+                    refreshBotCachesLocked(context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+                }
+            }
+        }
         return importedDnsStrategiesCached
     }
 
     fun getImportedDnsStrategiesSource(context: Context): String {
-        return (context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return (context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_IMPORTED_DNS_STRATS_SRC, "") ?: "").trim()
     }
 
     fun saveImportedDnsStrategies(context: Context, list: List<StrategyCandidate>, sourceLabel: String, mergeWithExisting: Boolean = true) {
-        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val p = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val map = LinkedHashMap<String, StrategyCandidate>()
         if (mergeWithExisting) {
             for (item in loadImportedDnsStrategies(context)) {
@@ -1935,11 +2075,13 @@ object AppSettings {
             .putString(KEY_IMPORTED_DNS_STRATS, arr.toString())
             .putString(KEY_IMPORTED_DNS_STRATS_SRC, sourceLabel.trim())
             .apply()
-        refreshBotCaches(p)
+        synchronized(cacheLock) {
+            refreshBotCachesLocked(p)
+        }
     }
 
     fun clearImportedDnsStrategies(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(KEY_IMPORTED_DNS_STRATS)
             .remove(KEY_IMPORTED_DNS_STRATS_SRC)
@@ -1951,7 +2093,7 @@ object AppSettings {
     // ==================== VLESS / ОБХОД БЕЛЫХ СПИСКОВ (ИСТОЧНИКИ И ПОЛНЫЙ РЕЗЕРВ) ====================
 
     fun loadVlessSources(context: Context): List<VlessSubSource> {
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_VLESS_SOURCES_JSON, "") ?: ""
         if (raw.isBlank()) return VlessCatalog.DEFAULT_SUB_SOURCES
 
@@ -1979,56 +2121,50 @@ object AppSettings {
     fun saveVlessSources(context: Context, list: List<VlessSubSource>) {
         val arr = JSONArray()
         for (s in list) arr.put(s.toJson())
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_VLESS_SOURCES_JSON, arr.toString())
             .apply()
     }
 
     fun resetVlessSources(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(KEY_VLESS_SOURCES_JSON)
             .apply()
     }
 
     fun getVlessLastSyncMs(context: Context): Long {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getLong(KEY_VLESS_LAST_SYNC_MS, 0L)
     }
 
     fun setVlessLastSyncMs(context: Context, tsMs: Long = System.currentTimeMillis()) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putLong(KEY_VLESS_LAST_SYNC_MS, tsMs)
             .apply()
     }
 
     fun setVlessManualOverrideForTransport(context: Context, transportKey: String) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_VLESS_MANUAL_TRANSPORT, transportKey.trim().uppercase())
             .apply()
     }
 
     fun getVlessManualOverrideTransport(context: Context): String {
-        return (context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return (context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_VLESS_MANUAL_TRANSPORT, "") ?: "").trim().uppercase()
     }
 
     fun clearVlessManualOverride(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(KEY_VLESS_MANUAL_TRANSPORT)
             .apply()
     }
 
-    /**
-     * Определяет, должен ли быть включён БС/VLESS для текущего типа сети:
-     * - При Wi-Fi / Ethernet: по умолчанию ВЫКЛ (работает быстрый SmartDNS + ByeDPI).
-     * - При Мобильной сети: по умолчанию ВКЛ (обход белых списков оператора).
-     * - Если пользователь вручную переключил кнопку на текущей сети, ручной выбор удерживается до смены типа сети.
-     */
     fun resolveEffectiveVlessForNetwork(context: Context, s: SettingsSnapshot, netKind: ActiveNetKind): Boolean {
         if (!s.vlessAutoNetworkSwitch) return s.vlessEnabled
         val tKey = when (netKind) {
@@ -2041,7 +2177,6 @@ object AppSettings {
             if (manualT == tKey) {
                 return s.vlessEnabled
             } else {
-                // Тип сети реально сменился (Wi-Fi <-> Мобильная) — сбрасываем ручное удержание!
                 clearVlessManualOverride(context)
             }
         }
@@ -2049,12 +2184,14 @@ object AppSettings {
     }
 
     fun saveVlessPool(context: Context, nodes: List<VlessNode>) {
+        val limited = nodes.take(1000)
+        cachedVlessPool = limited
         try {
             val arr = JSONArray()
-            for (n in nodes.take(1000)) {
+            for (n in limited) {
                 arr.put(n.toJson())
             }
-            val file = java.io.File(context.filesDir, "vless_pool_global.json")
+            val file = File(context.applicationContext.filesDir, "vless_pool_global.json")
             file.writeText(arr.toString())
         } catch (e: Exception) {
             logW("VLESS", "Ошибка сохранения пула VLESS: ${e.message}")
@@ -2062,54 +2199,93 @@ object AppSettings {
     }
 
     fun loadVlessPool(context: Context): List<VlessNode> {
-        val globalFile = java.io.File(context.filesDir, "vless_pool_global.json")
-        if (globalFile.isFile) {
-            return readVlessNodeListFile(globalFile)
-        }
-        // Автомиграция из старых по-профильных файлов vless_pool_*.json (чтобы не потерять резерв!)
-        val merged = LinkedHashMap<String, VlessNode>()
-        try {
-            context.filesDir.listFiles { f -> f.isFile && f.name.startsWith("vless_pool_") && f.name.endsWith(".json") }
-                ?.forEach { f ->
-                    for (n in readVlessNodeListFile(f)) {
-                        merged.putIfAbsent(n.id, n)
+        cachedVlessPool?.let { return it }
+        synchronized(cacheLock) {
+            cachedVlessPool?.let { return it }
+            val appFiles = context.applicationContext.filesDir
+            val globalFile = File(appFiles, "vless_pool_global.json")
+            if (globalFile.isFile) {
+                val res = readVlessNodeListFile(globalFile)
+                cachedVlessPool = res
+                return res
+            }
+            val merged = LinkedHashMap<String, VlessNode>()
+            try {
+                appFiles.listFiles { f -> f.isFile && f.name.startsWith("vless_pool_") && f.name.endsWith(".json") }
+                    ?.forEach { f ->
+                        for (n in readVlessNodeListFile(f)) {
+                            merged.putIfAbsent(n.id, n)
+                        }
                     }
-                }
-        } catch (_: Exception) {
+            } catch (_: Exception) {
+            }
+            val list = merged.values.toList()
+            if (list.isNotEmpty()) {
+                saveVlessPool(context, list)
+            } else {
+                cachedVlessPool = emptyList()
+            }
+            return list
         }
-        val list = merged.values.toList()
-        if (list.isNotEmpty()) {
-            saveVlessPool(context, list)
-        }
-        return list
     }
 
-    /**
-     * Полный офлайн-кэш всех скачанных узлов (для проверки пинга на мобильной сети, где GitHub закрыт белыми списками).
-     */
     fun saveVlessDownloadedCache(context: Context, nodes: List<VlessNode>) {
+        val limited = nodes.take(3500)
+        cachedVlessDownloadedCount = limited.size
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_VLESS_CACHE_COUNT, limited.size)
+            .apply()
         try {
             val arr = JSONArray()
-            for (n in nodes.take(3500)) {
+            for (n in limited) {
                 arr.put(n.toJson())
             }
-            val file = java.io.File(context.filesDir, "vless_downloaded_cache.json")
+            val file = File(context.applicationContext.filesDir, "vless_downloaded_cache.json")
             file.writeText(arr.toString())
         } catch (e: Exception) {
             logW("VLESS", "Ошибка сохранения офлайн-кэша VLESS: ${e.message}")
         }
     }
 
-    fun loadVlessDownloadedCache(context: Context): List<VlessNode> {
-        val file = java.io.File(context.filesDir, "vless_downloaded_cache.json")
-        if (!file.isFile) return emptyList()
-        return readVlessNodeListFile(file)
+    /**
+     * Мгновенное O(1) получение размера офлайн-кэша VLESS без чтения и парсинга JSON с диска.
+     * Безопасно вызывать с UI-потока в renderVlessTab / renderHomeVlessWidget.
+     */
+    fun getVlessDownloadedCacheCount(context: Context): Int {
+        val mem = cachedVlessDownloadedCount
+        if (mem >= 0) return mem
+        val p = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val saved = p.getInt(KEY_VLESS_CACHE_COUNT, -1)
+        if (saved >= 0) {
+            cachedVlessDownloadedCount = saved
+            return saved
+        }
+        val file = File(context.applicationContext.filesDir, "vless_downloaded_cache.json")
+        if (!file.isFile || file.length() <= 2L) {
+            cachedVlessDownloadedCount = 0
+            return 0
+        }
+        // Если счётчик ещё не был сохранён старой версией — возвращаем быструю оценку без парсинга,
+        // а точное значение обновится при первом фоновом loadVlessDownloadedCache()
+        return (file.length() / 420L).toInt().coerceAtLeast(1)
     }
 
-    /**
-     * Сохраняет скачанные списки в офлайн-кэш и мягко пополняет резервный пул новыми узлами
-     * В КОНЕЦ (не сбивая уже проверенный рейтинг и НЕ переключая текущий активный узел!).
-     */
+    fun loadVlessDownloadedCache(context: Context): List<VlessNode> {
+        val file = File(context.applicationContext.filesDir, "vless_downloaded_cache.json")
+        if (!file.isFile) {
+            cachedVlessDownloadedCount = 0
+            return emptyList()
+        }
+        val list = readVlessNodeListFile(file)
+        cachedVlessDownloadedCount = list.size
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_VLESS_CACHE_COUNT, list.size)
+            .apply()
+        return list
+    }
+
     fun mergeDownloadedIntoCacheAndReserve(
         context: Context,
         downloaded: List<VlessNode>,
@@ -2118,7 +2294,6 @@ object AppSettings {
     ): Pair<Int, List<VlessNode>> {
         val existingCache = loadVlessDownloadedCache(context)
         val cacheMap = LinkedHashMap<String, VlessNode>()
-        // Новые узлы кладём первыми (свежие ключи актуальнее), старые добавляем в хвост кэша
         for (n in downloaded) cacheMap.putIfAbsent(n.id, n)
         for (n in existingCache) cacheMap.putIfAbsent(n.id, n)
         val mergedCache = cacheMap.values.take(3500)
@@ -2126,7 +2301,6 @@ object AppSettings {
 
         val existingReserve = loadVlessPool(context)
         val updatedReserve: List<VlessNode> = if (existingReserve.isEmpty()) {
-            // Если резерв был пуст — сразу подготавливаем стартовый резерв с приоритетом Reality+Vision и XHTTP
             val prioritized = downloaded
                 .map { it.copy(score = VlessCatalog.computeScore(it, preferMobileReality, operator)) }
                 .sortedWith(
@@ -2147,8 +2321,6 @@ object AppSettings {
             saveVlessPool(context, seeded)
             seeded
         } else {
-            // Если резерв уже есть — НЕ перетасовываем топ и НЕ меняем активный узел,
-            // просто дописываем свежие кандидаты в хвост (до лимита 1000).
             val reserveMap = LinkedHashMap<String, VlessNode>()
             for (n in existingReserve) reserveMap[n.id] = n
             val freshSorted = downloaded.sortedBy { if (preferMobileReality) it.tier.rank else 0 }
@@ -2164,7 +2336,7 @@ object AppSettings {
         return mergedCache.size to updatedReserve
     }
 
-    private fun readVlessNodeListFile(file: java.io.File): List<VlessNode> {
+    private fun readVlessNodeListFile(file: File): List<VlessNode> {
         val out = mutableListOf<VlessNode>()
         try {
             val raw = file.readText()

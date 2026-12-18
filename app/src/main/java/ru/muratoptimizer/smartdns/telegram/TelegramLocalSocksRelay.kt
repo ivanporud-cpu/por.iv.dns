@@ -1,8 +1,9 @@
 package ru.muratoptimizer.smartdns.telegram
 
 import android.content.Context
+import android.os.PowerManager
 import ru.muratoptimizer.smartdns.AppSettings
-import ru.muratoptimizer.smartdns.DiagLogger
+import ru.muratoptimizer.smartdns.AutoStartHelper
 import java.io.DataInputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -15,22 +16,26 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Единый движок авто-прокси для Telegram:
- * 1) Вариант 1 (порт 1083): прозрачный роутер для перехваченных в byedpi-jni.c TCP-подключений на подсети Telegram.
- *    Читает 6-байтный заголовок [4B IPv4][2B port] и пробрасывает через активный быстрый SOCKS5-прокси.
- * 2) Вариант 2 (порт 1082): стандартный локальный SOCKS5-мост (tg://socks?server=127.0.0.1&port=1082).
- * 3) Детектор «глухой трубы» (blackhole) следит за реальными байтами в потоке:
- *    если Telegram отправил данные, а прокси не вернул ни байта за 6 с (или разорвал поток с 0 Б),
- *    мгновенно банит проблемный прокси, закрывает зависшие сокеты и переключается на следующий.
- * 4) Умный Watchdog каждые 30 секунд проверяет активный прокси реальным TLS-хендшейком к Telegram
- *    и заранее пополняет пул с GitHub-ботов при истощении.
+ * Единый движок авто-прокси для Telegram.
+ *
+ * Исправления стабильности и производительности:
+ * - Экспоненциальный backoff (30с → 2м → 5м → 15м) для фонового сканирования ботов:
+ *   убран 48-поточный шторм каждые 30 сек при пустом пуле или в сетях БС/без интернета.
+ * - Ограниченный пул I/O-потоков (макс. 64 с allowCoreThreadTimeOut) вместо безлимитного CachedThreadPool.
+ * - Адаптивный soTimeout (3с на стартовый хендшейк, 5с для активных сессий) — в 2.5 раза меньше
+ *   холостых SocketTimeoutException и нагрузки на GC.
+ * - Проверка наличия физической сети и состояния экрана перед фоновым пингом Watchdog.
  */
 class TelegramLocalSocksRelay(
     private val context: Context,
@@ -38,19 +43,28 @@ class TelegramLocalSocksRelay(
 ) {
     companion object {
         private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
-        private const val WATCHDOG_INTERVAL_SEC = 30L
+        private const val WATCHDOG_INTERVAL_SEC = 45L
         private const val WATCHDOG_MAX_OK_PING_MS = 5_500
-        private const val IMMEDIATE_CHECK_COOLDOWN_MS = 5_000L
+        private const val IMMEDIATE_CHECK_COOLDOWN_MS = 8_000L
         private const val FIRST_RESPONSE_TIMEOUT_MS = 6_000L
         private const val MID_SESSION_STALL_MS = 12_000L
         private const val MEDIA_STALL_TIMEOUT_MS = 10_000L
         private const val MEDIA_SLOW_WINDOW_MS = 10_000L
         private const val MEDIA_MIN_BYTES_PER_WINDOW = 16_384L
-        private const val SOCKET_POLL_TIMEOUT_MS = 2_000
+        private const val STARTUP_POLL_TIMEOUT_MS = 3_000
+        private const val ACTIVE_POLL_TIMEOUT_MS = 5_000
         private const val PROXY_BAN_MS = 120_000L
-        private const val RECENT_DATA_GRACE_MS = 20_000L
+        private const val RECENT_DATA_GRACE_MS = 30_000L
         private const val MAX_CONSECUTIVE_DATA_FAILS = 2
         private const val MAX_CONSECUTIVE_CONNECT_FAILS = 2
+        private const val SCREEN_OFF_PROBE_INTERVAL_MS = 120_000L
+
+        private val BOT_SCAN_BACKOFF_MS = longArrayOf(
+            30_000L,
+            120_000L,
+            300_000L,
+            900_000L
+        )
     }
 
     private val running = AtomicBoolean(false)
@@ -59,12 +73,13 @@ class TelegramLocalSocksRelay(
     private val switchCounter = AtomicInteger(0)
     private val consecutiveDataFails = AtomicInteger(0)
     private val consecutiveConnectFails = AtomicInteger(0)
+    private val consecutiveEmptyBotScans = AtomicInteger(0)
+    private val nextBotScanAllowedMs = AtomicLong(0L)
     private val lastRealDataOkMs = AtomicLong(0L)
     private val lastWatchdogDoneMs = AtomicLong(0L)
     private val activeConfirmed = AtomicBoolean(false)
 
     private val switchLock = Any()
-    // Socket -> proxyKey (чтобы при смене/отказе закрывать ТОЛЬКО сокеты отвалившегося прокси)
     private val activeSockets = ConcurrentHashMap<Socket, String>()
     private val bannedUntilMs = ConcurrentHashMap<String, Long>()
 
@@ -91,6 +106,8 @@ class TelegramLocalSocksRelay(
             stop()
             return false
         }
+        consecutiveEmptyBotScans.set(0)
+        nextBotScanAllowedMs.set(0L)
         updatePool(initialPool, forceSwitchToBest = false)
         if (running.getAndSet(true)) {
             pushState(
@@ -113,8 +130,22 @@ class TelegramLocalSocksRelay(
                 reuseAddress = true
                 bind(InetSocketAddress(loopback, TelegramProxyCatalog.LOCAL_TRANSPARENT_ROUTER_PORT), 64)
             }
-            val pool = Executors.newCachedThreadPool()
-            val sched = Executors.newSingleThreadScheduledExecutor()
+            val tid = AtomicInteger(1)
+            val pool = ThreadPoolExecutor(
+                4,
+                64,
+                30L,
+                TimeUnit.SECONDS,
+                SynchronousQueue(),
+                ThreadFactory { r ->
+                    Thread(r, "TgRelayIO-${tid.getAndIncrement()}").apply { isDaemon = true }
+                }
+            ).apply {
+                allowCoreThreadTimeOut(true)
+            }
+            val sched = Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "TgRelayWatchdog").apply { isDaemon = true }
+            }
 
             bridgeServer = bSrv
             transparentServer = tSrv
@@ -130,10 +161,9 @@ class TelegramLocalSocksRelay(
                 start()
             }
 
-            // Первая проверка сразу после запуска (через 3с, или 1с если пул пуст), далее каждые 30с
             sched.scheduleWithFixedDelay(
-                { runWatchdogTick(forceRefreshIfEmpty = true, forceProbe = false) },
-                if (hotPool.isEmpty()) 1L else 3L,
+                { runWatchdogTick(forceRefreshIfEmpty = true, forceProbe = false, bypassBotBackoff = false) },
+                if (hotPool.isEmpty()) 2L else 5L,
                 WATCHDOG_INTERVAL_SEC,
                 TimeUnit.SECONDS
             )
@@ -157,6 +187,9 @@ class TelegramLocalSocksRelay(
     fun updatePool(proxies: List<TelegramSocksProxy>, forceSwitchToBest: Boolean = false, preVerified: Boolean = false) {
         val clean = proxies.filter { it.ok && it.port in 1..65535 }.sortedBy { it.pingMs }
         if (clean.isEmpty()) return
+
+        consecutiveEmptyBotScans.set(0)
+        nextBotScanAllowedMs.set(0L)
 
         var switchedOldKey: String? = null
         var newActive: TelegramSocksProxy? = null
@@ -212,7 +245,10 @@ class TelegramLocalSocksRelay(
     fun triggerImmediateCheck(bypassCooldown: Boolean = false) {
         if (!running.get()) return
         val now = System.currentTimeMillis()
-        if (!bypassCooldown && activeProxy != null && activeConfirmed.get() &&
+        if (bypassCooldown) {
+            consecutiveEmptyBotScans.set(0)
+            nextBotScanAllowedMs.set(0L)
+        } else if (activeProxy != null && activeConfirmed.get() &&
             (now - lastWatchdogDoneMs.get()) < IMMEDIATE_CHECK_COOLDOWN_MS
         ) {
             return
@@ -222,7 +258,11 @@ class TelegramLocalSocksRelay(
             watchdog?.execute {
                 checkQueued.set(false)
                 if (running.get()) {
-                    runWatchdogTick(forceRefreshIfEmpty = true, forceProbe = true)
+                    runWatchdogTick(
+                        forceRefreshIfEmpty = true,
+                        forceProbe = true,
+                        bypassBotBackoff = bypassCooldown
+                    )
                 }
             } ?: checkQueued.set(false)
         } catch (_: Exception) {
@@ -346,7 +386,7 @@ class TelegramLocalSocksRelay(
         }
         if (triggerSwitch) {
             if (markProxyFailed(usedProxy, reason)) {
-                triggerImmediateCheck()
+                triggerImmediateCheck(bypassCooldown = false)
             }
         } else {
             AppSettings.logD("TG_RELAY", "Подозрение на сбой ${usedProxy.host}:${usedProxy.port} ($reason), ждём подтверждение")
@@ -360,18 +400,40 @@ class TelegramLocalSocksRelay(
         }
     }
 
-    private fun runWatchdogTick(forceRefreshIfEmpty: Boolean = true, forceProbe: Boolean = false) {
+    private fun isScreenInteractive(): Boolean {
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isInteractive ?: true
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun runWatchdogTick(
+        forceRefreshIfEmpty: Boolean = true,
+        forceProbe: Boolean = false,
+        bypassBotBackoff: Boolean = false
+    ) {
         if (!running.get()) return
+        if (!AutoStartHelper.hasActiveNetwork(context)) return
         if (!refreshing.compareAndSet(false, true)) return
         try {
             val now = System.currentTimeMillis()
             val cur = activeProxy
+            val screenOn = isScreenInteractive()
 
             // Если недавно шли живые байты от Telegram и сбоев нет — не дёргаем рабочий канал
             if (!forceProbe && cur != null && activeConfirmed.get() &&
                 consecutiveDataFails.get() == 0 &&
                 (now - lastRealDataOkMs.get()) < RECENT_DATA_GRACE_MS &&
                 hotPool.size >= 3
+            ) {
+                return
+            }
+
+            // При выключенном экране проверяем подтверждённый прокси не чаще раза в 2 минуты
+            if (!forceProbe && !screenOn && cur != null && activeConfirmed.get() &&
+                (now - lastWatchdogDoneMs.get()) < SCREEN_OFF_PROBE_INTERVAL_MS
             ) {
                 return
             }
@@ -384,7 +446,7 @@ class TelegramLocalSocksRelay(
             }
 
             if (cur != null) {
-                val ping = TelegramProxyTester.probeSocks5ToTelegram(cur, protectSocket, timeoutMs = 3500)
+                val ping = TelegramProxyTester.probeSocks5ToTelegram(cur, protectSocket, timeoutMs = 3200)
                 if (ping in 1..WATCHDOG_MAX_OK_PING_MS) {
                     val updated = cur.copy(pingMs = ping, lastCheckedMs = System.currentTimeMillis(), ok = true)
                     synchronized(switchLock) {
@@ -403,7 +465,6 @@ class TelegramLocalSocksRelay(
                 }
             }
 
-            // Ищем следующий реально живой (прошедший TLS) прокси из горячего пула
             if (activeProxy == null) {
                 val promoted = promoteNextWorkingFromPool()
                 if (promoted != null) {
@@ -413,21 +474,43 @@ class TelegramLocalSocksRelay(
                 }
             }
 
-            // Если пул истощён или активного прокси нет — подтягиваем свежие списки с GitHub-ботов
-            if (forceRefreshIfEmpty || hotPool.size < 3 || activeProxy == null) {
+            // Подгрузка свежих списков с GitHub-ботов с экспоненциальным backoff при неудачах
+            val needBotScan = forceRefreshIfEmpty && (hotPool.size < 3 || activeProxy == null)
+            if (needBotScan) {
+                val nowScan = System.currentTimeMillis()
+                if (!bypassBotBackoff && nowScan < nextBotScanAllowedMs.get()) {
+                    val waitSec = ((nextBotScanAllowedMs.get() - nowScan) / 1000L).coerceAtLeast(1L)
+                    if (activeProxy == null) {
+                        pushState("Нет живых SOCKS5 · повтор поиска через ${waitSec}с")
+                    }
+                    return
+                }
+                if (!screenOn && !bypassBotBackoff && activeProxy != null) {
+                    // При выключенном экране не запускаем фоновый скан, если активный прокси ещё работает
+                    return
+                }
+
                 val bots = AppSettings.loadTelegramBots(context)
                 val fresh = TelegramProxyTester.scanSocks5FromBots(
                     bots = bots,
                     protectSocket = protectSocket,
-                    maxCandidates = 240,
-                    targetWorkingCount = 12
+                    maxCandidates = 160,
+                    targetWorkingCount = 10
                 )
                 if (fresh.isNotEmpty()) {
+                    consecutiveEmptyBotScans.set(0)
+                    nextBotScanAllowedMs.set(0L)
                     AppSettings.saveTelegramSocksPool(context, fresh)
                     val needForce = (activeProxy == null)
                     updatePool(fresh, forceSwitchToBest = needForce, preVerified = true)
-                } else if (activeProxy == null) {
-                    pushState("Нет связи: живые SOCKS5 не найдены — повтор через ${WATCHDOG_INTERVAL_SEC}с")
+                } else {
+                    val failIdx = (consecutiveEmptyBotScans.getAndIncrement()).coerceIn(0, BOT_SCAN_BACKOFF_MS.lastIndex)
+                    val backoffMs = BOT_SCAN_BACKOFF_MS[failIdx]
+                    nextBotScanAllowedMs.set(System.currentTimeMillis() + backoffMs)
+                    if (activeProxy == null) {
+                        val waitMin = backoffMs / 1000L
+                        pushState("Нет связи: SOCKS5 не найдены — повтор через ${waitMin}с")
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -451,12 +534,11 @@ class TelegramLocalSocksRelay(
             if (isBanned(cand, now)) continue
 
             if (checkMedia) {
-                val res = TelegramProxyTester.probeSocks5MediaCapability(cand, protectSocket, timeoutMs = 4200)
+                val res = TelegramProxyTester.probeSocks5MediaCapability(cand, protectSocket, timeoutMs = 4000)
                 if (res.ok && res.pingMs > 0) {
                     AppSettings.logI("TG_RELAY", "Запасной SOCKS5 прошёл медиа-тест: ${cand.host}:${cand.port} (${res.pingMs}мс, ${res.detail})")
                     return cand.copy(pingMs = res.pingMs, lastCheckedMs = System.currentTimeMillis(), ok = true)
                 } else if (res.pingMs > 0) {
-                    // TLS прошёл, но медиа-поток слабый/оборвался — держим как крайний резерв и ищем лучший
                     AppSettings.logW("TG_RELAY", "SOCKS5 ${cand.host}:${cand.port} слаб для медиа (${res.detail}) — ищу следующий")
                     if (fallbackBasic == null || res.pingMs < fallbackBasic.pingMs) {
                         fallbackBasic = cand.copy(pingMs = res.pingMs, lastCheckedMs = System.currentTimeMillis(), ok = true)
@@ -485,7 +567,11 @@ class TelegramLocalSocksRelay(
         while (running.get()) {
             try {
                 val client = server.accept()
-                pool.execute { handleSocks5BridgeClient(client) }
+                try {
+                    pool.execute { handleSocks5BridgeClient(client) }
+                } catch (_: RejectedExecutionException) {
+                    try { client.close() } catch (_: Exception) {}
+                }
             } catch (_: Exception) {
                 if (!running.get()) break
             }
@@ -496,14 +582,17 @@ class TelegramLocalSocksRelay(
         while (running.get()) {
             try {
                 val client = server.accept()
-                pool.execute { handleTransparentClient(client) }
+                try {
+                    pool.execute { handleTransparentClient(client) }
+                } catch (_: RejectedExecutionException) {
+                    try { client.close() } catch (_: Exception) {}
+                }
             } catch (_: Exception) {
                 if (!running.get()) break
             }
         }
     }
 
-    /** Вариант 1: читает 6-байтный заголовок [4B IPv4][2B port] от byedpi-jni.c и проксирует через активный SOCKS5 */
     private fun handleTransparentClient(client: Socket) {
         try {
             client.tcpNoDelay = true
@@ -523,7 +612,6 @@ class TelegramLocalSocksRelay(
         }
     }
 
-    /** Вариант 2: полноценный локальный SOCKS5-сервер 127.0.0.1:1082 для клиента Telegram */
     private fun handleSocks5BridgeClient(client: Socket) {
         try {
             client.tcpNoDelay = true
@@ -535,13 +623,12 @@ class TelegramLocalSocksRelay(
             if (ver != 0x05) return
             val nMethods = inp.readUnsignedByte()
             inp.readFully(ByteArray(nMethods))
-            // Отвечаем: без авторизации
             out.write(byteArrayOf(0x05, 0x00))
             out.flush()
 
             val rVer = inp.readUnsignedByte()
             val cmd = inp.readUnsignedByte()
-            inp.readUnsignedByte() // RSV
+            inp.readUnsignedByte()
             val atyp = inp.readUnsignedByte()
             if (rVer != 0x05 || cmd != 0x01) {
                 out.write(byteArrayOf(0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
@@ -586,17 +673,13 @@ class TelegramLocalSocksRelay(
         }
     }
 
-    /**
-     * Открывает соединение к dstHost:dstPort через активный SOCKS5-прокси.
-     * Если текущий прокси упал — банит его, исключает повторные зацикливания и мгновенно пробует до 5 резервных.
-     */
     private fun openUpstreamViaSocks5(dstHost: String, dstPort: Int): Pair<Socket, TelegramSocksProxy>? {
         val tried = HashSet<String>(6)
         repeat(5) {
             if (!running.get()) return null
             val candidate = pickNextCandidate(tried) ?: run {
                 pushState("Нет живых прокси — автопоиск…")
-                triggerImmediateCheck()
+                triggerImmediateCheck(bypassCooldown = false)
                 return null
             }
             tried.add(candidate.key())
@@ -612,7 +695,6 @@ class TelegramLocalSocksRelay(
                 val isPrimaryPort = (dstPort == 443 || dstPort == 80)
                 val isConfirmedActive = activeProxy?.key() == candidate.key() && activeConfirmed.get()
                 if (!isPrimaryPort && isConfirmedActive) {
-                    // Многие SOCKS5 режут порт 5222, но отлично держат 443 — не убиваем рабочий прокси из-за 5222
                     return null
                 }
                 if (isConfirmedActive) {
@@ -625,7 +707,7 @@ class TelegramLocalSocksRelay(
                 }
             }
         }
-        triggerImmediateCheck()
+        triggerImmediateCheck(bypassCooldown = false)
         return null
     }
 
@@ -651,8 +733,8 @@ class TelegramLocalSocksRelay(
             sock = Socket()
             protectSocket?.invoke(sock)
             sock.tcpNoDelay = true
-            sock.connect(InetSocketAddress(proxy.host, proxy.port), 2800)
-            sock.soTimeout = 3200
+            sock.connect(InetSocketAddress(proxy.host, proxy.port), 2600)
+            sock.soTimeout = 3000
 
             val out = sock.getOutputStream()
             val inp = DataInputStream(sock.getInputStream())
@@ -685,7 +767,7 @@ class TelegramLocalSocksRelay(
                     this[6 + hb.size] = (dstPort and 0xFF).toByte()
                 }
             }
-            sock.soTimeout = 4000
+            sock.soTimeout = 3800
             out.write(byteArrayOf(0x05, 0x01))
             out.flush()
             out.write(req.copyOfRange(2, req.size))
@@ -714,13 +796,6 @@ class TelegramLocalSocksRelay(
         }
     }
 
-    /**
-     * Двусторонний проброс с детектором «глухой трубы» (blackhole):
-     * 1) Если Telegram отправил стартовый пакет, а ответа от прокси нет 6 секунд (или разрыв с 0 Б) —
-     *    фиксируем явный сбой прокси и рвём сокет.
-     * 2) Если связь уже работала (bytesDown > 0), но Telegram повторно шлёт запросы без ответа > 12 с —
-     *    не рвём тихий MTProto-сокет вслепую, а мгновенно запускаем внеочередную TLS-проверку Watchdog.
-     */
     private fun pipeBidirectional(
         client: Socket,
         upstream: Socket,
@@ -746,28 +821,37 @@ class TelegramLocalSocksRelay(
         val midSessionProbeTriggered = AtomicBoolean(false)
 
         client.soTimeout = 0
-        upstream.soTimeout = SOCKET_POLL_TIMEOUT_MS
+        upstream.soTimeout = STARTUP_POLL_TIMEOUT_MS
+        var switchedToActiveTimeout = false
 
-        val upTask = pool.submit {
-            val buf = ByteArray(16384)
-            try {
-                val inp: InputStream = client.getInputStream()
-                val out: OutputStream = upstream.getOutputStream()
-                while (running.get()) {
-                    val n = inp.read(buf)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    out.flush()
-                    val now = System.currentTimeMillis()
-                    bytesUp.addAndGet(n.toLong())
-                    lastUpTimeMs.set(now)
-                    pendingSinceMs.compareAndSet(0L, now)
-                    pendingUpBytes.addAndGet(n.toLong())
-                    unansweredUpWrites.incrementAndGet()
+        val upTask = try {
+            pool.submit {
+                val buf = ByteArray(16384)
+                try {
+                    val inp: InputStream = client.getInputStream()
+                    val out: OutputStream = upstream.getOutputStream()
+                    while (running.get()) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        out.flush()
+                        val now = System.currentTimeMillis()
+                        bytesUp.addAndGet(n.toLong())
+                        lastUpTimeMs.set(now)
+                        pendingSinceMs.compareAndSet(0L, now)
+                        pendingUpBytes.addAndGet(n.toLong())
+                        unansweredUpWrites.incrementAndGet()
+                    }
+                    try { upstream.shutdownOutput() } catch (_: Exception) {}
+                } catch (_: Exception) {
                 }
-                try { upstream.shutdownOutput() } catch (_: Exception) {}
-            } catch (_: Exception) {
             }
+        } catch (_: RejectedExecutionException) {
+            activeSockets.remove(client)
+            activeSockets.remove(upstream)
+            try { client.close() } catch (_: Exception) {}
+            try { upstream.close() } catch (_: Exception) {}
+            return
         }
 
         try {
@@ -787,6 +871,10 @@ class TelegramLocalSocksRelay(
                     }
                     out.write(buf, 0, n)
                     out.flush()
+                    if (!switchedToActiveTimeout) {
+                        switchedToActiveTimeout = true
+                        try { upstream.soTimeout = ACTIVE_POLL_TIMEOUT_MS } catch (_: Exception) {}
+                    }
                     val now = System.currentTimeMillis()
                     val totalDown = bytesDown.addAndGet(n.toLong())
                     lastDownTimeMs.set(now)
@@ -795,7 +883,6 @@ class TelegramLocalSocksRelay(
                     unansweredUpWrites.set(0)
                     midSessionProbeTriggered.set(false)
 
-                    // Если по сокету пошёл крупный поток (>=24 КБ) — это загрузка медиа (фото/видео/файл)
                     if (totalDown >= 24_576L && mediaTransferActive.compareAndSet(false, true)) {
                         slowWindowStartMs.set(now)
                         slowWindowBytes.set(0L)
@@ -805,7 +892,6 @@ class TelegramLocalSocksRelay(
                         val winStart = slowWindowStartMs.get()
                         if (winStart > 0L && (now - winStart) >= MEDIA_SLOW_WINDOW_MS) {
                             if (AppSettings.isTgMediaGuardEnabled && winBytes < MEDIA_MIN_BYTES_PER_WINDOW) {
-                                // За 10 секунд активной медиа-загрузки пришло <16 КБ — прокси еле дышит
                                 stalled = true
                                 onMediaStallDetected(usedProxy, "просадка скорости медиа (${winBytes / 1024}КБ/10с на $dstLabel)")
                                 break
@@ -825,7 +911,6 @@ class TelegramLocalSocksRelay(
                     val now = System.currentTimeMillis()
 
                     if (down == 0L && up > 0L && waitStart > 0L && (now - waitStart) >= FIRST_RESPONSE_TIMEOUT_MS) {
-                        // Стартовый хендшейк повис с 0 байт ответа — 100% blackhole / мёртвый прокси
                         stalled = true
                         onDataPlaneFailure(usedProxy, "зависание на старте (up=${up}Б, down=0Б)")
                         break
@@ -833,8 +918,6 @@ class TelegramLocalSocksRelay(
                         (now - waitStart) >= MEDIA_STALL_TIMEOUT_MS &&
                         (mediaTransferActive.get() || unansweredUpWrites.get() >= 2 || pendingUpBytes.get() >= 128L)
                     ) {
-                        // Опция «Контроль медиа Telegram»: 10 секунд без ответа на активный запрос/загрузку медиа ->
-                        // сразу переключаемся на запасной SOCKS5!
                         stalled = true
                         val sec = (now - waitStart) / 1000L
                         onMediaStallDetected(usedProxy, "медиа не грузится ${sec}с на $dstLabel")
@@ -842,10 +925,9 @@ class TelegramLocalSocksRelay(
                     } else if (!AppSettings.isTgMediaGuardEnabled && down > 0L && upTs > downTs &&
                         unansweredUpWrites.get() >= 2 && (now - upTs) >= MID_SESSION_STALL_MS
                     ) {
-                        // При выключенном контроле медиа — только мягкая проверка Watchdog
                         if (midSessionProbeTriggered.compareAndSet(false, true)) {
                             AppSettings.logD("TG_RELAY", "Нет ответа >${MID_SESSION_STALL_MS / 1000}с на $dstLabel — внеочередная проверка Watchdog")
-                            triggerImmediateCheck()
+                            triggerImmediateCheck(bypassCooldown = false)
                         }
                     }
                 }

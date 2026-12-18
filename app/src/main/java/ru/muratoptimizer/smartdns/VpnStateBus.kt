@@ -1,5 +1,8 @@
 package ru.muratoptimizer.smartdns
 
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -37,9 +40,20 @@ data class VpnRuntimeSnapshot(
     val logs: List<DnsLogItem>
 )
 
+/**
+ * Шина состояния VPN и журнала DNS-запросов.
+ *
+ * Оптимизации производительности (Пакет 4):
+ * - Коалесинг и троттлинг (400 мс) для частых событий recordEvent(): UI и плитки шторки
+ *   больше не перерисовываются по 30–80 раз в секунду при загрузке тяжёлых страниц.
+ * - Критические смены состояния (setRunning / resetStats) доставляются мгновенно.
+ * - ThreadLocal<SimpleDateFormat> убирает аллокацию парсера/форматтера даты на каждый DNS-пакет.
+ * - Инкрементальный подсчёт суммы задержек (latencySum) и addIfAbsent для подписчиков.
+ */
 object VpnStateBus {
     private const val MAX_JOURNAL_ENTRIES = 3000
     private const val UI_RECENT_LIMIT = 25
+    private const val EVENT_NOTIFY_THROTTLE_MS = 400L
 
     private val runningFlag = AtomicBoolean(false)
     private val dpiActiveFlag = AtomicBoolean(false)
@@ -54,16 +68,36 @@ object VpnStateBus {
 
     private val logsLock = Any()
     private val fullJournal = ArrayDeque<DnsLogItem>(256)
-    private val recentLatencies = ArrayDeque<Int>(40)
+    private val recentLatencies = ArrayDeque<Int>(32)
+    private var recentLatencySum: Long = 0L
     private val recentQueryTimestamps = ArrayDeque<Long>(256)
     private val listeners = CopyOnWriteArrayList<(VpnRuntimeSnapshot) -> Unit>()
+
+    private val timeFmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    }
+
+    private val notifyThread = HandlerThread("VpnStateBusNotify").apply {
+        isDaemon = true
+        start()
+    }
+    private val notifyHandler = Handler(notifyThread.looper)
+    private val notifyScheduled = AtomicBoolean(false)
+    private val lastNotifyUptimeMs = AtomicLong(0L)
+
+    private val dispatchRunnable = Runnable {
+        notifyScheduled.set(false)
+        dispatchNow()
+    }
 
     fun isRunning(): Boolean = runningFlag.get()
 
     fun setRunning(running: Boolean, dpiActive: Boolean = false, banner: String = "", error: String = "") {
         val wasRunning = runningFlag.getAndSet(running)
         dpiActiveFlag.set(running && dpiActive)
-        modeBannerRef.set(if (running) banner.ifBlank { if (dpiActive) "SmartDNS + DPIOff" else "SmartDNS" } else "Выключен")
+        modeBannerRef.set(
+            if (running) banner.ifBlank { if (dpiActive) "SmartDNS + DPIOff" else "SmartDNS" } else "Выключен"
+        )
         if (error.isNotBlank() || running) {
             lastErrorRef.set(error)
         }
@@ -72,7 +106,7 @@ object VpnStateBus {
         } else if (!running) {
             startedAtMs.set(0L)
         }
-        notifyListeners()
+        notifyListenersImmediate()
     }
 
     fun resetStats() {
@@ -84,9 +118,10 @@ object VpnStateBus {
         synchronized(logsLock) {
             fullJournal.clear()
             recentLatencies.clear()
+            recentLatencySum = 0L
             recentQueryTimestamps.clear()
         }
-        notifyListeners()
+        notifyListenersImmediate()
     }
 
     fun recordEvent(
@@ -120,7 +155,7 @@ object VpnStateBus {
             DnsCodec.TYPE_SVCB -> "SVCB"
             else -> "T$qType"
         }
-        val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+        val ts = timeFmt.get()?.format(Date(nowMs)) ?: ""
         val item = DnsLogItem(ts, host, typeStr, route, ip, ms, ok, fromCache)
         synchronized(logsLock) {
             fullJournal.addFirst(item)
@@ -129,7 +164,10 @@ object VpnStateBus {
             }
             if (ok && !fromCache && ms > 0) {
                 recentLatencies.addLast(ms)
-                while (recentLatencies.size > 30) recentLatencies.removeFirst()
+                recentLatencySum += ms
+                while (recentLatencies.size > 30) {
+                    recentLatencySum -= recentLatencies.removeFirst()
+                }
             }
             recentQueryTimestamps.addLast(nowMs)
             val cutoff = nowMs - 60_000L
@@ -137,7 +175,7 @@ object VpnStateBus {
                 recentQueryTimestamps.removeFirst()
             }
         }
-        notifyListeners()
+        notifyListenersThrottled()
     }
 
     fun allJournalEntriesChronological(): List<DnsLogItem> {
@@ -147,14 +185,25 @@ object VpnStateBus {
     fun snapshot(): VpnRuntimeSnapshot {
         val nowMs = System.currentTimeMillis()
         val cutoff = nowMs - 60_000L
-        var recent: List<DnsLogItem>
-        var total: Int
-        var avgLat: Int
-        var qpm: Int
+        val recent: List<DnsLogItem>
+        val total: Int
+        val avgLat: Int
+        val qpm: Int
         synchronized(logsLock) {
-            recent = fullJournal.take(UI_RECENT_LIMIT)
+            val takeCnt = minOf(UI_RECENT_LIMIT, fullJournal.size)
+            recent = if (takeCnt == 0) {
+                emptyList()
+            } else {
+                val list = ArrayList<DnsLogItem>(takeCnt)
+                var i = 0
+                for (entry in fullJournal) {
+                    if (i++ >= takeCnt) break
+                    list.add(entry)
+                }
+                list
+            }
             total = fullJournal.size
-            avgLat = if (recentLatencies.isEmpty()) 0 else (recentLatencies.sum() / recentLatencies.size)
+            avgLat = if (recentLatencies.isEmpty()) 0 else (recentLatencySum / recentLatencies.size).toInt()
             while (recentQueryTimestamps.isNotEmpty() && recentQueryTimestamps.first() < cutoff) {
                 recentQueryTimestamps.removeFirst()
             }
@@ -179,15 +228,39 @@ object VpnStateBus {
     }
 
     fun addListener(cb: (VpnRuntimeSnapshot) -> Unit) {
-        listeners.add(cb)
-        cb(snapshot())
+        listeners.addIfAbsent(cb)
+        try {
+            cb(snapshot())
+        } catch (_: Exception) {
+        }
     }
 
     fun removeListener(cb: (VpnRuntimeSnapshot) -> Unit) {
         listeners.remove(cb)
     }
 
-    private fun notifyListeners() {
+    private fun notifyListenersImmediate() {
+        if (listeners.isEmpty()) return
+        notifyHandler.removeCallbacks(dispatchRunnable)
+        notifyScheduled.set(false)
+        dispatchNow()
+    }
+
+    private fun notifyListenersThrottled() {
+        if (listeners.isEmpty()) return
+        if (!notifyScheduled.compareAndSet(false, true)) return
+        val elapsed = SystemClock.uptimeMillis() - lastNotifyUptimeMs.get()
+        val delay = (EVENT_NOTIFY_THROTTLE_MS - elapsed).coerceAtLeast(0L)
+        if (delay == 0L) {
+            notifyHandler.post(dispatchRunnable)
+        } else {
+            notifyHandler.postDelayed(dispatchRunnable, delay)
+        }
+    }
+
+    private fun dispatchNow() {
+        if (listeners.isEmpty()) return
+        lastNotifyUptimeMs.set(SystemClock.uptimeMillis())
         val snap = snapshot()
         for (l in listeners) {
             try {

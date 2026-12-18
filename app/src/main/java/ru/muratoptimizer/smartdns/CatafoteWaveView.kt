@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.RuntimeShader
 import android.os.Build
@@ -14,6 +15,7 @@ import android.util.AttributeSet
 import android.view.View
 import androidx.annotation.RequiresApi
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
@@ -25,9 +27,18 @@ import kotlin.math.sqrt
 
 /**
  * Гибридный рендерер водных катафотов с эффектом магнита кинескопа,
- * живой градиентной рамкой и реакцией на прикосновение (v2.9.0):
- * - Android 13+ (API 33+): аппаратный GPU-шейдер AGSL (RuntimeShader) — 60 FPS, мелкая сетка 2.8dp, <1% CPU.
- * - Android 7-12 (API 24-32) и фолбэк: оптимизированный Canvas с LUT-512 и ограничением 30 FPS.
+ * живой градиентной рамкой и реакцией на прикосновение.
+ *
+ * Оптимизации производительности (Пакет 4):
+ * - Честная пауза от хоста (`hostAllowsAnimation`): изменение `mode` больше не перезапускает
+ *   анимацию, пока вкладка скрыта или приложение свёрнуто.
+ * - Поддержка `onWindowVisibilityChanged` и проверка реальной видимости на экране
+ *   (`getGlobalVisibleRect`): плитки за пределами экрана или на соседних вкладках не рендерятся.
+ * - Адаптивный лимит FPS:
+ *   - GPU AGSL (Android 13+): 60 FPS во время касания/переключения кнопки, 30 FPS в покое
+ *     для плиток (убирает перегрузку GPU 120 Гц на 11 View одновременно).
+ *   - CPU Canvas (Android 7–12): ~24 FPS для кнопки и ~18 FPS для плиток, оптимизированный
+ *     шаг сетки (~2x меньше вызовов drawCircle/drawLine на Main Thread).
  */
 class CatafoteWaveView @JvmOverloads constructor(
     context: Context,
@@ -62,9 +73,10 @@ class CatafoteWaveView @JvmOverloads constructor(
     }
     private val clipPath = Path()
     private val boundsRect = RectF()
+    private val visibleRect = Rect()
     private val ripples = ArrayList<Ripple>(4)
 
-    // Изолированный GPU-рендерер для Android 13+ (безопасен на API 24-32 — класс не загружается до проверки SDK_INT)
+    // Изолированный GPU-рендерер для Android 13+ (безопасен на API 24-32)
     private var agslRenderer: AgslRenderer? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         try {
             AgslRenderer()
@@ -84,11 +96,7 @@ class CatafoteWaveView @JvmOverloads constructor(
                 field = value
                 if (value == Mode.POWER_ON) targetPowerBlend = 1f
                 else if (value == Mode.POWER_OFF) targetPowerBlend = 0f
-                if (value == Mode.IDLE) {
-                    setAnimating(false)
-                } else if (visibility == VISIBLE && isAttachedToWindow) {
-                    setAnimating(true)
-                }
+                updateAnimState()
                 invalidate()
             }
         }
@@ -99,6 +107,8 @@ class CatafoteWaveView @JvmOverloads constructor(
 
     private var powerBlend: Float = 0f
     private var targetPowerBlend: Float = 0f
+    private var hostAllowsAnimation: Boolean = true
+    private var windowVisible: Boolean = true
     private var animActive: Boolean = false
     private val startMs = SystemClock.uptimeMillis()
 
@@ -106,40 +116,65 @@ class CatafoteWaveView @JvmOverloads constructor(
     private var borderPtsY = FloatArray(0)
 
     private val frameTick = Runnable {
-        if (animActive && isAttachedToWindow && visibility == VISIBLE && mode != Mode.IDLE) {
+        if (animActive && isAttachedToWindow && visibility == VISIBLE && windowVisible && mode != Mode.IDLE) {
             invalidate()
         }
     }
 
     fun triggerRipple(x: Float, y: Float, strength: Float = 1.15f) {
-        if (visibility != VISIBLE) return
+        if (visibility != VISIBLE || !hostAllowsAnimation) return
         if (ripples.size >= 4) ripples.removeAt(0)
         ripples.add(Ripple(x, y, SystemClock.uptimeMillis(), strength))
         invalidate()
     }
 
     fun setAnimating(active: Boolean) {
-        animActive = active
+        hostAllowsAnimation = active
+        updateAnimState()
+    }
+
+    private fun shouldRunAnimation(): Boolean {
+        return hostAllowsAnimation &&
+            windowVisible &&
+            isAttachedToWindow &&
+            visibility == VISIBLE &&
+            mode != Mode.IDLE
+    }
+
+    private fun updateAnimState() {
+        val next = shouldRunAnimation()
+        animActive = next
         removeCallbacks(frameTick)
-        if (active && isAttachedToWindow && visibility == VISIBLE && mode != Mode.IDLE) {
-            scheduleNextFrame()
+        if (next) {
+            scheduleNextFrame(offscreen = false)
         }
     }
 
-    private fun scheduleNextFrame() {
+    private fun scheduleNextFrame(offscreen: Boolean) {
+        removeCallbacks(frameTick)
+        if (!animActive) return
+        if (offscreen) {
+            postOnAnimationDelayed(frameTick, OFFSCREEN_POLL_MS)
+            return
+        }
+        val needsHighFps = ripples.isNotEmpty() || (isPowerButton && abs(targetPowerBlend - powerBlend) > 0.02f)
         if (isGpuShaderActive) {
-            postInvalidateOnAnimation()
+            if (needsHighFps) {
+                postInvalidateOnAnimation()
+            } else {
+                val interval = if (isPowerButton) GPU_POWER_INTERVAL_MS else GPU_TILE_INTERVAL_MS
+                postOnAnimationDelayed(frameTick, interval)
+            }
         } else {
-            removeCallbacks(frameTick)
-            postOnAnimationDelayed(frameTick, FRAME_INTERVAL_MS)
+            val interval = if (isPowerButton) CPU_POWER_INTERVAL_MS else CPU_TILE_INTERVAL_MS
+            postOnAnimationDelayed(frameTick, interval)
         }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        animActive = (visibility == VISIBLE && mode != Mode.IDLE)
-        removeCallbacks(frameTick)
-        if (animActive) scheduleNextFrame()
+        windowVisible = (windowVisibility == VISIBLE)
+        updateAnimState()
     }
 
     override fun onDetachedFromWindow() {
@@ -148,11 +183,15 @@ class CatafoteWaveView @JvmOverloads constructor(
         super.onDetachedFromWindow()
     }
 
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        windowVisible = (visibility == VISIBLE)
+        updateAnimState()
+    }
+
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
-        removeCallbacks(frameTick)
-        animActive = (visibility == VISIBLE && isAttachedToWindow && mode != Mode.IDLE)
-        if (animActive) scheduleNextFrame()
+        updateAnimState()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -172,9 +211,9 @@ class CatafoteWaveView @JvmOverloads constructor(
         val rw = w - bw
         val rh = h - bw
         val rr = min(max(2f, rPx - inset), min(rw / 2f, rh / 2f))
-        val xs = ArrayList<Float>(48)
-        val ys = ArrayList<Float>(48)
-        val straightStep = max(20f, 18f * density)
+        val xs = ArrayList<Float>(36)
+        val ys = ArrayList<Float>(36)
+        val straightStep = max(24f, 24f * density)
 
         fun pushLine(x1: Float, y1: Float, x2: Float, y2: Float) {
             val dist = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()).toFloat()
@@ -186,7 +225,7 @@ class CatafoteWaveView @JvmOverloads constructor(
             }
         }
         fun pushArc(cx: Float, cy: Float, a0: Float, a1: Float) {
-            val segs = 4
+            val segs = 3
             for (i in 0 until segs) {
                 val a = a0 + (a1 - a0) * (i.toFloat() / segs.toFloat())
                 xs.add(inset + cx + cos(a.toDouble()).toFloat() * rr)
@@ -211,13 +250,25 @@ class CatafoteWaveView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w <= 2f || h <= 2f) return
 
+        // Если View полностью скрыта за пределами видимого окна (соседняя вкладка или скролл) — не тратим CPU/GPU
+        val visibleOnScreen = isShown && getGlobalVisibleRect(visibleRect) && visibleRect.width() > 0 && visibleRect.height() > 0
+        if (!visibleOnScreen) {
+            if (animActive && mode != Mode.IDLE) {
+                scheduleNextFrame(offscreen = true)
+            }
+            return
+        }
+
         val nowMs = SystemClock.uptimeMillis()
         val sec = (nowMs - startMs) * 0.001f
         val t = sec * SPEED + phaseOffset
 
         if (isPowerButton) {
-            val blendRate = if (isGpuShaderActive) 0.12f else 0.20f
+            val blendRate = if (isGpuShaderActive) 0.16f else 0.24f
             powerBlend += (targetPowerBlend - powerBlend) * blendRate
+            if (abs(targetPowerBlend - powerBlend) < 0.005f) {
+                powerBlend = targetPowerBlend
+            }
         }
 
         val intensityMul = when (mode) {
@@ -232,7 +283,6 @@ class CatafoteWaveView @JvmOverloads constructor(
             Mode.IDLE -> 0.35f
         }
 
-        // Очищаем истекшие круги от нажатия
         var ri = ripples.size - 1
         while (ri >= 0) {
             if ((nowMs - ripples[ri].t0Ms) > 2100L) {
@@ -241,7 +291,7 @@ class CatafoteWaveView @JvmOverloads constructor(
             ri--
         }
 
-        // 1) Аппаратный GPU-путь (Android 13+ AGSL RuntimeShader — 60 FPS, мелкая сетка 2.8dp)
+        // 1) Аппаратный GPU-путь (Android 13+ AGSL RuntimeShader)
         val gpu = agslRenderer
         if (gpu != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && canvas.isHardwareAccelerated) {
             try {
@@ -260,18 +310,17 @@ class CatafoteWaveView @JvmOverloads constructor(
                     cornerRadiusPx = cornerRadiusDp * density,
                     ripples = ripples
                 )
-                if (animActive && mode != Mode.IDLE && isAttachedToWindow && visibility == VISIBLE) {
-                    postInvalidateOnAnimation()
+                if (animActive && mode != Mode.IDLE) {
+                    scheduleNextFrame(offscreen = false)
                 }
                 return
             } catch (_: Throwable) {
-                // Если драйвер устройства отклонил шейдер — бесшовно откатываемся на CPU LUT Canvas
                 agslRenderer = null
                 rebuildBorderPoints(w, h, cornerRadiusDp * density, max(1f, 1.0f * density))
             }
         }
 
-        // 2) Оптимизированный CPU-путь (Android 7-12 или программный Canvas — 30 FPS, LUT-512)
+        // 2) Оптимизированный CPU-путь (Android 7-12 или программный Canvas)
         val save = canvas.save()
         canvas.clipPath(clipPath)
 
@@ -296,9 +345,8 @@ class CatafoteWaveView @JvmOverloads constructor(
 
         canvas.restoreToCount(save)
 
-        if (animActive && mode != Mode.IDLE && isAttachedToWindow && visibility == VISIBLE) {
-            removeCallbacks(frameTick)
-            postOnAnimationDelayed(frameTick, FRAME_INTERVAL_MS)
+        if (animActive && mode != Mode.IDLE) {
+            scheduleNextFrame(offscreen = false)
         }
     }
 
@@ -359,7 +407,6 @@ class CatafoteWaveView @JvmOverloads constructor(
                 }
             }
 
-            // На GPU возвращаем ту самую мелкую премиальную сетку (2.8dp на кнопке, 2.6dp на плитках)
             val stepPx = max(5.2f, (if (isPower) 2.8f else 2.6f) * density)
             val borderPx = max(1.2f, 1.0f * density)
 
@@ -479,7 +526,6 @@ class CatafoteWaveView @JvmOverloads constructor(
                     float3 outRgb = uDark;
                     float outAlpha = bgAlpha;
 
-                    // Сотовая сетка мелких кружков (O(1) на пиксель, без циклов по всей кнопке)
                     float rowH = uStep * 0.88;
                     float baseRow = floor(fragCoord.y / rowH + 0.5);
 
@@ -503,7 +549,6 @@ class CatafoteWaveView @JvmOverloads constructor(
                         }
                     }
 
-                    // Живая градиентная рамка 1.0dp, подстраивающаяся под цвет ближайших кружков
                     float rClamped = min(uCornerRadius, min(uRes.x, uRes.y) * 0.5);
                     float dEdge = sdRoundedBox(fragCoord - uRes * 0.5, uRes * 0.5, rClamped);
                     float borderMask = (1.0 - smoothstep(-0.5, 0.5, dEdge)) * smoothstep(-uBorderWidth - 0.6, -uBorderWidth + 0.4, dEdge);
@@ -516,7 +561,6 @@ class CatafoteWaveView @JvmOverloads constructor(
                         outAlpha = max(outAlpha, bAlpha);
                     }
 
-                    // Skia ожидает premultiplied alpha
                     return half4(half3(outRgb * outAlpha), half(outAlpha));
                 }
             """
@@ -524,7 +568,12 @@ class CatafoteWaveView @JvmOverloads constructor(
     }
 
     companion object {
-        private const val FRAME_INTERVAL_MS = 33L // ~30 FPS для CPU-фолбэка
+        private const val GPU_POWER_INTERVAL_MS = 25L   // ~40 FPS кнопка питания на GPU
+        private const val GPU_TILE_INTERVAL_MS = 33L    // ~30 FPS плитки на GPU (вместо 60-120 Гц)
+        private const val CPU_POWER_INTERVAL_MS = 42L   // ~24 FPS кнопка питания на CPU
+        private const val CPU_TILE_INTERVAL_MS = 55L    // ~18 FPS плитки на CPU
+        private const val OFFSCREEN_POLL_MS = 250L
+
         private const val LUT_SIZE = 512
         private const val LUT_MASK = LUT_SIZE - 1
         private const val TWO_PI = (PI * 2.0).toFloat()
@@ -659,7 +708,7 @@ class CatafoteWaveView @JvmOverloads constructor(
             )
             canvas.drawRect(0f, 0f, w, h, bgPaint)
 
-            val stepPx = max(12f, (if (isPower) 6.8f else 6.4f) * density)
+            val stepPx = max(14f, (if (isPower) 7.4f else 8.2f) * density)
             val rowH = stepPx * 0.88f
             val invW = 1f / max(w, 120f)
             val invH = 1f / max(h, 60f)
@@ -760,9 +809,6 @@ class CatafoteWaveView @JvmOverloads constructor(
             }
         }
 
-        /**
-         * Рендерит кадр водных катафотов с живой рамкой в Bitmap для виджета рабочего стола.
-         */
         fun renderToBitmap(
             widthPx: Int,
             heightPx: Int,
@@ -786,9 +832,9 @@ class CatafoteWaveView @JvmOverloads constructor(
             val rw = w - bw
             val rh = h - bw
             val rr = min(max(2f, rPx - inset), min(rw / 2f, rh / 2f))
-            val xs = ArrayList<Float>(40)
-            val ys = ArrayList<Float>(40)
-            val stepL = max(18f, 18f * density)
+            val xs = ArrayList<Float>(36)
+            val ys = ArrayList<Float>(36)
+            val stepL = max(22f, 22f * density)
             fun pLine(x1: Float, y1: Float, x2: Float, y2: Float) {
                 val d = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()).toFloat()
                 val s = max(2, ceil((d / stepL).toDouble()).toInt())
@@ -799,8 +845,8 @@ class CatafoteWaveView @JvmOverloads constructor(
                 }
             }
             fun pArc(cx: Float, cy: Float, a0: Float, a1: Float) {
-                for (i in 0 until 4) {
-                    val a = a0 + (a1 - a0) * (i / 4f)
+                for (i in 0 until 3) {
+                    val a = a0 + (a1 - a0) * (i / 3f)
                     xs.add(inset + cx + cos(a.toDouble()).toFloat() * rr)
                     ys.add(inset + cy + sin(a.toDouble()).toFloat() * rr)
                 }

@@ -3,6 +3,7 @@ package ru.muratoptimizer.smartdns.vless
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import ru.muratoptimizer.smartdns.SmartDnsLocalDnsServer
 import java.net.URLDecoder
 
 object VlessCatalog {
@@ -459,12 +460,6 @@ object VlessCatalog {
         return realVerifiedBonus + geminiBonus + dataBonus + ruExitPenalty + coveragePoints + baseTier + opTierDelta + sniBonus + cidrBonus + pingPoints
     }
 
-    /**
-     * Многоуровневая сортировка резерва VLESS:
-     * - BY_COVERAGE (Охват -> Пинг, по умолчанию): ok -> Gemini✓ -> 24КБ✓ -> охват (5/5..1/5) -> самый низкий пинг -> рейтинг.
-     * - BY_RATING (Рейтинг -> Пинг): ok -> Gemini✓ -> 24КБ✓ -> интегральный рейтинг -> самый низкий пинг.
-     * - BY_PING (Пинг -> Охват): ok -> 24КБ✓ (подтверждённые данные) -> самый низкий пинг -> Gemini✓ -> охват.
-     */
     fun sortPool(
         nodes: List<VlessNode>,
         sortMode: VlessSortMode,
@@ -499,7 +494,7 @@ object VlessCatalog {
         }
     }
 
-    private fun isIpv4(s: String): Boolean {
+    fun isIpv4(s: String): Boolean {
         val parts = s.split('.')
         if (parts.size != 4) return false
         return parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
@@ -546,29 +541,28 @@ object VlessCatalog {
         socksPort: Int = LOCAL_VLESS_SOCKS_PORT,
         bypassRuDirect: Boolean = true,
         systemDnsIps: List<String> = emptyList(),
-        localNativeDnsPort: Int = 1053,
+        localNativeDnsPort: Int = SmartDnsLocalDnsServer.activeBoundPort,
         preResolvedHostIp: String = "",
         backupNodes: List<VlessNode> = emptyList(),
         preResolvedMap: Map<String, String> = emptyMap()
     ): String {
         val root = JSONObject()
-        root.put("log", JSONObject().put("loglevel", "info"))
+        // warning вместо info: убирает лишний поток stdout от Xray на каждый сокет и экономит CPU/RAM
+        root.put("log", JSONObject().put("loglevel", "warning"))
 
         val cleanDirectDns = systemDnsIps
             .map { it.trim() }
             .filter { isIpv4(it) && !it.startsWith("127.") && it != "10.215.0.2" && it != "10.215.0.3" }
             .distinct()
 
+        val effectiveLocalDnsPort = if (localNativeDnsPort in 1..65535) localNativeDnsPort else 1053
         val dnsServers = JSONArray()
 
-        // 1. Хост VLESS-сервера + (если включено) российские/белосписочные домены резолвим через
-        //    наш локальный мост 127.0.0.1:1053 (SmartDnsLocalDnsServer -> Android Network.getAllByName),
-        //    который работает напрямую через netd мобильного оператора на IPv4, IPv6-only и 464XLAT!
         val allProxyNodes = buildList {
             add(node)
             val seen = HashSet<String>().apply { add(node.id) }
             for (bn in backupNodes) {
-                if (size >= 5) break
+                if (size >= 3) break
                 if (seen.add(bn.id)) add(bn)
             }
         }
@@ -589,7 +583,7 @@ object VlessCatalog {
             dnsServers.put(
                 JSONObject().apply {
                     put("address", "127.0.0.1")
-                    put("port", localNativeDnsPort)
+                    put("port", effectiveLocalDnsPort)
                     put("domains", directDomainsArr)
                     put("skipFallback", true)
                 }
@@ -606,15 +600,15 @@ object VlessCatalog {
             }
         }
 
-        // 2. Все зарубежные домены — DNS-over-TCP через VLESS-туннель (работает на 100% Reality/XHTTP/WS без UDP:53!)
+        // Все зарубежные домены — DNS-over-TCP через VLESS-туннель (работает на 100% Reality/XHTTP/WS без UDP:53)
         dnsServers.put("tcp://1.1.1.1")
         dnsServers.put("tcp://8.8.8.8")
 
-        // 3. Запасной локальный резолвер (нативный DNS оператора через 127.0.0.1:1053)
+        // Запасной локальный резолвер (нативный DNS оператора через локальный порт)
         dnsServers.put(
             JSONObject().apply {
                 put("address", "127.0.0.1")
-                put("port", localNativeDnsPort)
+                put("port", effectiveLocalDnsPort)
             }
         )
 
@@ -676,7 +670,6 @@ object VlessCatalog {
             JSONObject().apply {
                 put("tag", "dns-out")
                 put("protocol", "dns")
-                // "reject" сразу отвечает NOERROR/NOTIMP на HTTPS(65)/SVCB(64) вместо молчаливого "drop" (убирает зависания Chrome!)
                 put("settings", JSONObject().put("nonIPQuery", "reject"))
             }
         )
@@ -706,7 +699,7 @@ object VlessCatalog {
                 put("outboundTag", "dns-out")
             }
         )
-        // 2. Блокируем QUIC (UDP:443), чтобы Chrome/YouTube мгновенно переходили на TCP:443 (XHTTP/WS не пробрасывают UDP:443!)
+        // 2. Блокируем QUIC (UDP:443), чтобы Chrome/YouTube мгновенно переходили на TCP:443
         rules.put(
             JSONObject().apply {
                 put("type", "field")
@@ -724,7 +717,7 @@ object VlessCatalog {
                 if (useHotStandby) put("balancerTag", "proxy-balancer") else put("outboundTag", "proxy")
             }
         )
-        // 4. Прямой доступ к нашему локальному DNS-мосту 127.0.0.1:1053 и DNS оператора
+        // 4. Прямой доступ к локальному DNS-мосту и DNS оператора
         val directDnsCidrs = JSONArray().put("127.0.0.1/32")
         for (dIp in (cleanDirectDns + listOf("77.88.8.8", "77.88.8.1")).distinct()) {
             directDnsCidrs.put("$dIp/32")
@@ -733,7 +726,7 @@ object VlessCatalog {
             JSONObject().apply {
                 put("type", "field")
                 put("ip", directDnsCidrs)
-                put("port", "53,$localNativeDnsPort")
+                put("port", "53,$effectiveLocalDnsPort")
                 put("outboundTag", "direct")
             }
         )
@@ -752,7 +745,7 @@ object VlessCatalog {
                 put("outboundTag", "direct")
             }
         )
-        // 6. Российские и белосписочные домены напрямую (если включён тумблер .ru напрямую)
+        // 6. Российские и белосписочные домены напрямую
         if (bypassRuDirect) {
             val ruDomainArr = JSONArray()
             for (pat in RU_WHITELIST_DOMAIN_PATTERNS) ruDomainArr.put(pat)
@@ -770,7 +763,7 @@ object VlessCatalog {
                 JSONObject().apply {
                     put("subjectSelector", JSONArray().put("proxy-"))
                     put("probeURL", "https://www.gstatic.com/generate_204")
-                    put("probeInterval", "30s")
+                    put("probeInterval", "60s")
                     put("enableConcurrency", true)
                 }
             )
@@ -806,7 +799,8 @@ object VlessCatalog {
     fun buildBatchTestConfigJson(
         nodes: List<VlessNode>,
         basePort: Int = BATCH_TEST_BASE_PORT,
-        systemDnsIps: List<String> = emptyList()
+        systemDnsIps: List<String> = emptyList(),
+        preResolvedHosts: Map<String, String> = emptyMap()
     ): String {
         val root = JSONObject()
         root.put("log", JSONObject().put("loglevel", "none"))
@@ -816,13 +810,22 @@ object VlessCatalog {
         }
         dnsArr.put("77.88.8.8")
         dnsArr.put("1.1.1.1")
-        root.put(
-            "dns",
-            JSONObject().apply {
-                put("servers", dnsArr)
-                put("queryStrategy", "UseIPv4")
+        val dnsObj = JSONObject().apply {
+            put("servers", dnsArr)
+            put("queryStrategy", "UseIPv4")
+        }
+        if (preResolvedHosts.isNotEmpty()) {
+            val hostsObj = JSONObject()
+            for ((hName, hIp) in preResolvedHosts) {
+                if (!isIpv4(hName) && !hName.contains(':') && isIpv4(hIp)) {
+                    hostsObj.put(hName, hIp)
+                }
             }
-        )
+            if (hostsObj.length() > 0) {
+                dnsObj.put("hosts", hostsObj)
+            }
+        }
+        root.put("dns", dnsObj)
 
         val inbounds = JSONArray()
         val outbounds = JSONArray()

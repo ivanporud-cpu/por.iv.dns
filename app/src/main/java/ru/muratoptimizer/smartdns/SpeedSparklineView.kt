@@ -8,6 +8,7 @@ import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.Shader
 import android.util.AttributeSet
 import android.view.View
@@ -37,6 +38,9 @@ class SpeedSparklineView @JvmOverloads constructor(
     private var lastPushTimeMs = 0L
 
     private var scrollAnimator: ValueAnimator? = null
+    private var hostPaused: Boolean = false
+    private var windowVisible: Boolean = true
+    private val visibleRect = Rect()
 
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#223456")
@@ -87,6 +91,32 @@ class SpeedSparklineView @JvmOverloads constructor(
     private val tmpXs = FloatArray(bufSize)
     private val tmpYs = FloatArray(bufSize)
 
+    fun setPaused(paused: Boolean) {
+        hostPaused = paused
+        if (paused || !canAnimate()) {
+            stopAnimatorAndSnap()
+        } else {
+            invalidate()
+        }
+    }
+
+    private fun canAnimate(): Boolean {
+        return !hostPaused &&
+            windowVisible &&
+            isAttachedToWindow &&
+            isShown &&
+            visibility == VISIBLE &&
+            width > 0 &&
+            height > 0 &&
+            getGlobalVisibleRect(visibleRect)
+    }
+
+    private fun stopAnimatorAndSnap() {
+        scrollAnimator?.cancel()
+        scrollAnimator = null
+        scrollFraction = 1f
+    }
+
     fun pushSample(rxKbps: Float, txKbps: Float) {
         val now = System.currentTimeMillis()
         val sampleIntervalMs = if (lastPushTimeMs > 0L) {
@@ -110,12 +140,23 @@ class SpeedSparklineView @JvmOverloads constructor(
         rxHistory[bufSize - 1] = smoothRx
         txHistory[bufSize - 1] = smoothTx
 
+        if (!canAnimate()) {
+            stopAnimatorAndSnap()
+            return
+        }
+
         scrollAnimator?.cancel()
         scrollFraction = 0f
         scrollAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = sampleIntervalMs
             interpolator = LinearInterpolator()
             addUpdateListener { anim ->
+                if (!canAnimate()) {
+                    anim.cancel()
+                    scrollAnimator = null
+                    scrollFraction = 1f
+                    return@addUpdateListener
+                }
                 scrollFraction = anim.animatedValue as Float
                 invalidate()
             }
@@ -135,9 +176,33 @@ class SpeedSparklineView @JvmOverloads constructor(
         invalidate()
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        windowVisible = (windowVisibility == VISIBLE)
+        if (!windowVisible) {
+            stopAnimatorAndSnap()
+        }
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        windowVisible = (visibility == VISIBLE)
+        if (!windowVisible) {
+            stopAnimatorAndSnap()
+        } else if (!hostPaused && isShown) {
+            invalidate()
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (!isShown) {
+            stopAnimatorAndSnap()
+        }
+    }
+
     override fun onDetachedFromWindow() {
-        scrollAnimator?.cancel()
-        scrollAnimator = null
+        stopAnimatorAndSnap()
         super.onDetachedFromWindow()
     }
 

@@ -93,6 +93,18 @@ class MainActivity : AppCompatActivity() {
         val targetTab: Int,
         val redShimmer: CatafoteWaveView? = null
     )
+    private data class InitialCachesBundle(
+        val aiResults: List<StrategyEvalResult>,
+        val webResults: List<StrategyEvalResult>,
+        val dpiResults: List<DpiStrategyResult>,
+        val tgBots: List<TelegramBotSource>,
+        val tgSocksPool: List<TelegramSocksProxy>,
+        val tgMtprotoPool: List<TelegramMtprotoProxy>,
+        val vlessSources: List<VlessSubSource>,
+        val vlessPool: List<VlessNode>,
+        val remoteServers: List<RemoteVpnServer>,
+        val hostCacheCount: Int
+    )
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val speedHandler = Handler(Looper.getMainLooper())
@@ -318,6 +330,12 @@ class MainActivity : AppCompatActivity() {
     private var plusSubmenuExpanded: Boolean = false
     private var plusFlowsealUpdating: Boolean = false
     private var cachedInstalledRuAppsCount: Int = -1
+    private var cachedHostCacheCount: Int = -1
+    private var hostCacheRefreshInFlight: Boolean = false
+    private var cachedTgWsAvailable: Boolean? = null
+    private var tgWsAvailCheckInFlight: Boolean = false
+    private var remoteServersLoaded: Boolean = false
+    private var pendingTileBurstRunnable: Runnable? = null
 
     private val plusTgWsListener: (TgWsPlusState) -> Unit = { _ ->
         runOnUiThread {
@@ -596,15 +614,8 @@ class MainActivity : AppCompatActivity() {
 
         settings = AppSettings.load(this)
         profiles = AppSettings.loadProfiles(this)
-        aiResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.AI), aiSortMode)
-        webResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.WEB), webSortMode)
-        dpiResults = DpiCatalog.sortDpiResults(AppSettings.loadDpiScanResults(this), dpiSortMode == StrategySortMode.BY_PING)
-        tgBots = AppSettings.loadTelegramBots(this)
-        tgSocksPool = AppSettings.loadTelegramSocksPool(this)
-        tgMtprotoPool = AppSettings.loadTelegramMtprotoPool(this)
-        WhitelistCidrCache.ensureLoaded(this)
-        vlessSources = AppSettings.loadVlessSources(this)
-        vlessPool = VlessCatalog.sortPool(AppSettings.loadVlessPool(this), vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
+        // Тяжёлое чтение кэшей, списков сканов и CIDR-базы вынесено в Dispatchers.IO ниже,
+        // чтобы первичный кадр UI отрисовался без задержек на главном потоке.
 
         AppSettings.logI(
             "APP",
@@ -655,17 +666,67 @@ class MainActivity : AppCompatActivity() {
 
         btnPower.post { btnPower.requestFocus() }
 
-        val firstLaunchNeedsSetup = !AppSettings.isInitialAutoSetupDone(this) &&
-            aiResults.isEmpty() && webResults.isEmpty() && dpiResults.none { it.totalCount > 0 }
-        if (firstLaunchNeedsSetup) {
-            AppSettings.logI("APP", "Первый запуск — автоматический подбор всех стратегий и автоподключение")
-            btnPower.postDelayed({
-                if (!isFinishing && !isDestroyed && !fullAutoSetupRunning) {
-                    startFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = true)
-                }
-            }, 600L)
-        } else {
-            handleAutoStartIntent(intent, allowFromSetting = true)
+        val launchIntentSnap = intent
+        val curSettingsSnap = settings
+        val curAiSort = aiSortMode
+        val curWebSort = webSortMode
+        val curDpiSortByPing = (dpiSortMode == StrategySortMode.BY_PING)
+        val curVlessSort = vlessSortMode
+        uiScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                WhitelistCidrCache.ensureLoaded(this@MainActivity)
+                val effOp = MobileOperatorProfile.resolveEffective(this@MainActivity, curSettingsSnap.vlessOperatorCode)
+                val ai = RouteRanker.sortResults(AppSettings.loadScanResults(this@MainActivity, StrategyScope.AI), curAiSort)
+                val web = RouteRanker.sortResults(AppSettings.loadScanResults(this@MainActivity, StrategyScope.WEB), curWebSort)
+                val dpi = DpiCatalog.sortDpiResults(AppSettings.loadDpiScanResults(this@MainActivity), curDpiSortByPing)
+                val bots = AppSettings.loadTelegramBots(this@MainActivity)
+                val socks = AppSettings.loadTelegramSocksPool(this@MainActivity)
+                val mtp = AppSettings.loadTelegramMtprotoPool(this@MainActivity)
+                val vSources = AppSettings.loadVlessSources(this@MainActivity)
+                val vPool = VlessCatalog.sortPool(
+                    AppSettings.loadVlessPool(this@MainActivity),
+                    curVlessSort,
+                    curSettingsSnap.vlessPreferMobileReality,
+                    effOp
+                )
+                val rServers = AppSettings.loadRemoteServers(this@MainActivity)
+                val hcCnt = PlusBlobAndFlowsealManager.countHostCacheEntries(this@MainActivity)
+                InitialCachesBundle(ai, web, dpi, bots, socks, mtp, vSources, vPool, rServers, hcCnt)
+            }
+            if (isFinishing || isDestroyed) return@launch
+            aiResults = loaded.aiResults
+            webResults = loaded.webResults
+            dpiResults = loaded.dpiResults
+            tgBots = loaded.tgBots
+            tgSocksPool = loaded.tgSocksPool
+            tgMtprotoPool = loaded.tgMtprotoPool
+            vlessSources = loaded.vlessSources
+            vlessPool = loaded.vlessPool
+            remoteServers = loaded.remoteServers
+            remoteServersLoaded = true
+            cachedHostCacheCount = loaded.hostCacheCount
+
+            renderDnsScanTab(StrategyScope.AI, selectActive = true)
+            renderDnsScanTab(StrategyScope.WEB, selectActive = true)
+            renderDpiScanTab(selectActive = true)
+            renderTelegramTab()
+            renderVlessTab(selectActive = true)
+            renderRemoteServersSection()
+            renderPlusSubmenu()
+            updateServiceStatusTiles()
+
+            val firstLaunchNeedsSetup = !AppSettings.isInitialAutoSetupDone(this@MainActivity) &&
+                aiResults.isEmpty() && webResults.isEmpty() && dpiResults.none { it.totalCount > 0 }
+            if (firstLaunchNeedsSetup) {
+                AppSettings.logI("APP", "Первый запуск — автоматический подбор всех стратегий и автоподключение")
+                btnPower.postDelayed({
+                    if (!isFinishing && !isDestroyed && !fullAutoSetupRunning) {
+                        startFullAutoSetup(autoConnectAtEnd = true, bindCurrentWifi = true)
+                    }
+                }, 600L)
+            } else {
+                handleAutoStartIntent(launchIntentSnap, allowFromSetting = true)
+            }
         }
 
         maybeAutoCheckGithubUpdate()
@@ -681,14 +742,22 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         val prevStratId = settings.activeStrategyId
         settings = AppSettings.load(this)
-        val freshAi = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.AI), aiSortMode)
-        if (freshAi.isNotEmpty()) {
-            aiResults = freshAi
-        }
         renderSettings()
         if (settings.activeStrategyId != prevStratId) {
             renderDnsScanTab(StrategyScope.AI, selectActive = true)
             updateServiceStatusTiles()
+        }
+        val sortModeSnap = aiSortMode
+        uiScope.launch {
+            val freshAi = withContext(Dispatchers.IO) {
+                RouteRanker.sortResults(AppSettings.loadScanResults(this@MainActivity, StrategyScope.AI), sortModeSnap)
+            }
+            if (isFinishing || isDestroyed) return@launch
+            if (freshAi.isNotEmpty() && freshAi != aiResults) {
+                aiResults = freshAi
+                renderDnsScanTab(StrategyScope.AI, selectActive = true)
+                updateServiceStatusTiles()
+            }
         }
     }
 
@@ -731,10 +800,7 @@ class MainActivity : AppCompatActivity() {
         lastSampleRx = TrafficStats.getTotalRxBytes()
         lastSampleTx = TrafficStats.getTotalTxBytes()
         lastSampleTimeMs = System.currentTimeMillis()
-        speedHandler.removeCallbacks(speedTickRunnable)
-        speedHandler.postDelayed(speedTickRunnable, 1000L)
-        startTileCarousel()
-        applyCatafoteAnimPreference()
+        syncHomeTabActiveState()
         updatePrivateDnsWarning()
         updateScanWakeLockState()
     }
@@ -742,7 +808,10 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         isActivityVisible = false
+        pendingTileBurstRunnable?.let { speedHandler.removeCallbacks(it) }
+        pendingTileBurstRunnable = null
         stopTileCarousel()
+        if (::speedSparkline.isInitialized) speedSparkline.setPaused(true)
         if (::viewPowerShimmer.isInitialized) viewPowerShimmer.setAnimating(false)
         if (::serviceTiles.isInitialized) {
             for (tv in serviceTiles.values) tv.redShimmer?.setAnimating(false)
@@ -759,6 +828,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         guiCloseHandler.removeCallbacks(autoCloseGuiRunnable)
+        pendingTileBurstRunnable?.let { speedHandler.removeCallbacks(it) }
+        pendingTileBurstRunnable = null
         releaseScanWakeLocks()
         fullAutoSetupCancelFlag.set(true)
         aiCancelFlag.set(true)
@@ -1418,6 +1489,15 @@ class MainActivity : AppCompatActivity() {
         tabSwipePager.onPageSelected = { idx ->
             onPagerPageChanged(idx)
         }
+        tabSwipePager.onPageChanged = { idx ->
+            activeTabIndex = idx.coerceIn(0, 6)
+            syncHomeTabActiveState()
+        }
+        tabSwipePager.onScrollStateChanged = { state ->
+            if (state == TabSwipePager.SCROLL_STATE_IDLE) {
+                syncHomeTabActiveState()
+            }
+        }
         btnSettingsHeader.setOnClickListener {
             if (activeTabIndex == 6) {
                 selectTab(lastNonSettingsTab, animated = true)
@@ -1955,13 +2035,19 @@ class MainActivity : AppCompatActivity() {
         }
         btnPlusApplyMaxStrategy.setOnClickListener { applyRecommendedCiadpiMaxMode() }
         btnPlusClearHostCache.setOnClickListener {
-            val removed = PlusBlobAndFlowsealManager.clearHostCache(this)
-            renderPlusSubmenu()
-            Toast.makeText(
-                this,
-                if (removed > 0) "✓ Кэш автообучения очищен ($removed файл.)" else "Кэш автообучения уже пуст",
-                Toast.LENGTH_SHORT
-            ).show()
+            uiScope.launch {
+                val removed = withContext(Dispatchers.IO) {
+                    PlusBlobAndFlowsealManager.clearHostCache(this@MainActivity)
+                }
+                cachedHostCacheCount = 0
+                if (isFinishing || isDestroyed) return@launch
+                renderPlusSubmenu()
+                Toast.makeText(
+                    this@MainActivity,
+                    if (removed > 0) "✓ Кэш автообучения очищен ($removed файл.)" else "Кэш автообучения уже пуст",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
 
         btnDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false, triggerBtn = btnDownloadJournal, origLabel = "⬇ Журнал DNS") }
@@ -1976,6 +2062,7 @@ class MainActivity : AppCompatActivity() {
         activeTabIndex = target
         updateTabIndicators(target)
         tabSwipePager.setCurrentPage(target, smooth = animated, notify = false)
+        syncHomeTabActiveState()
     }
 
     private fun onPagerPageChanged(idx: Int) {
@@ -1985,6 +2072,29 @@ class MainActivity : AppCompatActivity() {
         }
         activeTabIndex = target
         updateTabIndicators(target)
+        syncHomeTabActiveState()
+    }
+
+    private fun syncHomeTabActiveState() {
+        val homeActive = isActivityVisible && activeTabIndex == 0
+        if (homeActive) {
+            if (::speedSparkline.isInitialized) speedSparkline.setPaused(false)
+            lastSampleRx = TrafficStats.getTotalRxBytes()
+            lastSampleTx = TrafficStats.getTotalTxBytes()
+            lastSampleTimeMs = System.currentTimeMillis()
+            speedHandler.removeCallbacks(speedTickRunnable)
+            speedHandler.postDelayed(speedTickRunnable, 1000L)
+            startTileCarousel()
+            applyCatafoteAnimPreference()
+        } else {
+            if (::speedSparkline.isInitialized) speedSparkline.setPaused(true)
+            speedHandler.removeCallbacks(speedTickRunnable)
+            stopTileCarousel()
+            if (::viewPowerShimmer.isInitialized) viewPowerShimmer.setAnimating(false)
+            if (::serviceTiles.isInitialized) {
+                for (tv in serviceTiles.values) tv.redShimmer?.setAnimating(false)
+            }
+        }
     }
 
     private fun updateTabIndicators(target: Int) {
@@ -2030,8 +2140,10 @@ class MainActivity : AppCompatActivity() {
     // ==================== УДАЛЁННЫЕ VPN-СЕРВЕРЫ (SOCKS5 / HTTP / HTTPS) ====================
 
     private fun renderRemoteServersSection() {
-        if (remoteServers.isEmpty()) {
-            remoteServers = AppSettings.loadRemoteServers(this)
+        if (remoteServers.isEmpty() && remoteServersLoaded) {
+            // уже загружено из IO при старте — не дёргаем диск повторно на пустом списке
+        } else if (remoteServers.isEmpty() && !remoteServersLoaded) {
+            // до завершения первичной загрузки оставляем безопасный пустой вид
         }
         val activeSrv = remoteServers.firstOrNull { it.id == settings.activeRemoteServerId } ?: remoteServers.firstOrNull()
         if (activeSrv != null && settings.activeRemoteServerId != activeSrv.id) {
@@ -2517,6 +2629,7 @@ class MainActivity : AppCompatActivity() {
         tile.sub.text = sub
         val isTvMode = packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK) ||
             resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        val allowAnim = isActivityVisible && activeTabIndex == 0
         tile.redShimmer?.let { sh ->
             if (isTvMode || !settings.catafoteAnimEnabled) {
                 sh.setAnimating(false)
@@ -2529,6 +2642,7 @@ class MainActivity : AppCompatActivity() {
                     2 -> CatafoteWaveView.Mode.LOADING
                     else -> CatafoteWaveView.Mode.IDLE
                 }
+                sh.setAnimating(allowAnim)
             }
         }
         PorivNetWidgetProvider.updateTileStatus(this, key, state, sub)
@@ -2784,63 +2898,58 @@ class MainActivity : AppCompatActivity() {
     private fun onActiveNetworkChanged(netId: ActiveNetworkIdentity, fromUserAction: Boolean) {
         currentNetworkIdentity = netId
 
-        // Если фоновый VPN-сервис уже переключил профиль или БС/VLESS — синхронизируем UI без повторного перезапуска
+        // Источник правды по сети и автопереключению профиля/БС — SmartDnsVpnService.
+        // В MainActivity выполняем только синхронизацию UI с AppSettings / VpnStateBus / VlessStateBus.
         val diskSettings = AppSettings.load(this)
         val bgChangedProfile = diskSettings.activeProfileId != settings.activeProfileId
         val bgChangedVless = diskSettings.vlessEnabled != settings.vlessEnabled
-        if (bgChangedProfile || bgChangedVless) {
+        if (bgChangedProfile || bgChangedVless || diskSettings != settings) {
             settings = diskSettings
             profiles = AppSettings.loadProfiles(this)
             if (bgChangedProfile) {
-                aiResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.AI), aiSortMode)
-                webResults = RouteRanker.sortResults(AppSettings.loadScanResults(this, StrategyScope.WEB), webSortMode)
-                dpiResults = DpiCatalog.sortDpiResults(AppSettings.loadDpiScanResults(this), dpiSortMode == StrategySortMode.BY_PING)
-                tgBots = AppSettings.loadTelegramBots(this)
-                tgSocksPool = AppSettings.loadTelegramSocksPool(this)
-                tgMtprotoPool = AppSettings.loadTelegramMtprotoPool(this)
-                renderProfileSpinner()
-                renderDnsScanTab(StrategyScope.AI, selectActive = true)
-                renderDnsScanTab(StrategyScope.WEB, selectActive = true)
-                renderDpiScanTab(selectActive = true)
-                renderTelegramTab()
-            }
-            renderSettings()
-            renderVlessTab(selectActive = true)
-            updateServiceStatusTiles()
-        }
-        renderWifiStatusLine()
-
-        // Даже если имя Wi-Fi скрыто без разрешения геолокации, авто-переключение БС (Wi-Fi=ВЫКЛ, Мобильная=ВКЛ) и Wi-Fi синк работают!
-        updatePrivateDnsWarning()
-        if (settings.vlessAutoNetworkSwitch && netId.kind != ActiveNetKind.NONE) {
-            if (netId.kind == ActiveNetKind.MOBILE && settings.vlessAutoDetectWhitelist && AppSettings.getVlessManualOverrideTransport(this).isEmpty()) {
+                val aiSortSnap = aiSortMode
+                val webSortSnap = webSortMode
+                val dpiSortByPing = (dpiSortMode == StrategySortMode.BY_PING)
                 uiScope.launch {
-                    val wlRes = withContext(Dispatchers.IO) {
-                        ru.muratoptimizer.smartdns.vless.WhitelistDetector.detectBlocking(this@MainActivity)
+                    val reloaded = withContext(Dispatchers.IO) {
+                        val ai = RouteRanker.sortResults(AppSettings.loadScanResults(this@MainActivity, StrategyScope.AI), aiSortSnap)
+                        val web = RouteRanker.sortResults(AppSettings.loadScanResults(this@MainActivity, StrategyScope.WEB), webSortSnap)
+                        val dpi = DpiCatalog.sortDpiResults(AppSettings.loadDpiScanResults(this@MainActivity), dpiSortByPing)
+                        val bots = AppSettings.loadTelegramBots(this@MainActivity)
+                        val socks = AppSettings.loadTelegramSocksPool(this@MainActivity)
+                        val mtp = AppSettings.loadTelegramMtprotoPool(this@MainActivity)
+                        listOf(ai, web, dpi, bots, socks, mtp)
                     }
-                    val desiredVless = when (wlRes) {
-                        ru.muratoptimizer.smartdns.vless.WhitelistDetector.Result.WHITELIST_DETECTED -> true
-                        ru.muratoptimizer.smartdns.vless.WhitelistDetector.Result.OPEN_INTERNET -> false
-                        ru.muratoptimizer.smartdns.vless.WhitelistDetector.Result.INCONCLUSIVE ->
-                            AppSettings.resolveEffectiveVlessForNetwork(this@MainActivity, settings, netId.kind)
-                    }
-                    if (desiredVless != settings.vlessEnabled) {
-                        AppSettings.logI("BS_DETECT", "LTE авто-детектор ($wlRes) -> БС/VLESS: ${if (desiredVless) "ВКЛ" else "ВЫКЛ"}")
-                        updateSettings(settings.copy(vlessEnabled = desiredVless), reloadVpn = VpnStateBus.isRunning())
-                        renderVlessTab(selectActive = true)
-                        PorivNetBsTileService.requestTileRefresh(this@MainActivity)
-                    }
-                }
-            } else {
-                val desiredVless = AppSettings.resolveEffectiveVlessForNetwork(this, settings, netId.kind)
-                if (desiredVless != settings.vlessEnabled) {
-                    AppSettings.logI("VLESS_AUTO", "Сеть ${netId.displayLabel()} -> авторежим БС/VLESS: ${if (desiredVless) "ВКЛ" else "ВЫКЛ"}")
-                    updateSettings(settings.copy(vlessEnabled = desiredVless), reloadVpn = VpnStateBus.isRunning())
-                    renderVlessTab(selectActive = true)
-                    PorivNetBsTileService.requestTileRefresh(this)
+                    if (isFinishing || isDestroyed) return@launch
+                    @Suppress("UNCHECKED_CAST")
+                    aiResults = reloaded[0] as List<StrategyEvalResult>
+                    @Suppress("UNCHECKED_CAST")
+                    webResults = reloaded[1] as List<StrategyEvalResult>
+                    @Suppress("UNCHECKED_CAST")
+                    dpiResults = reloaded[2] as List<DpiStrategyResult>
+                    @Suppress("UNCHECKED_CAST")
+                    tgBots = reloaded[3] as List<TelegramBotSource>
+                    @Suppress("UNCHECKED_CAST")
+                    tgSocksPool = reloaded[4] as List<TelegramSocksProxy>
+                    @Suppress("UNCHECKED_CAST")
+                    tgMtprotoPool = reloaded[5] as List<TelegramMtprotoProxy>
+                    renderProfileSpinner()
+                    renderDnsScanTab(StrategyScope.AI, selectActive = true)
+                    renderDnsScanTab(StrategyScope.WEB, selectActive = true)
+                    renderDpiScanTab(selectActive = true)
+                    renderTelegramTab()
+                    updateServiceStatusTiles()
                 }
             }
         }
+        renderSettings()
+        renderVlessTab(selectActive = true)
+        renderRuntime(VpnStateBus.snapshot())
+        renderVlessRuntime(VlessStateBus.snapshot)
+        updateServiceStatusTiles()
+        renderWifiStatusLine()
+        updatePrivateDnsWarning()
+
         if (netId.kind == ActiveNetKind.WIFI || netId.kind == ActiveNetKind.ETHERNET) {
             maybeQuietWifiHourlyDownloadInUi()
         }
@@ -2848,20 +2957,11 @@ class MainActivity : AppCompatActivity() {
         val netKey = netId.networkKey()
         if (netKey.isEmpty()) return
 
-        // Если пользователь вручную переключил профиль на текущей сети — оставляем его до смены сети!
-        val autoSwitchBlocked = AppSettings.isAutoSwitchBlockedForNetwork(this, netKey)
-
         if (netId.kind == ActiveNetKind.WIFI && netId.wifiSsid.isNotBlank()) {
             val ssid = netId.wifiSsid
             val matched = AppSettings.findProfileForWifi(this, ssid)
             if (matched != null) {
-                if (!autoSwitchBlocked && matched.id != settings.activeProfileId &&
-                    !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning && !dpiVideoScanRunning
-                ) {
-                    AppSettings.logI("WIFI", "Обнаружен Wi-Fi «$ssid» — автопереключение на профиль «${matched.name}»")
-                    switchToProfile(matched.id, silentToast = true, isManual = false)
-                    showNetSwitchToast("📶 Wi-Fi «$ssid» → профиль «${matched.name}»", Toast.LENGTH_SHORT)
-                } else if (bgChangedProfile && matched.id == settings.activeProfileId) {
+                if (bgChangedProfile && matched.id == settings.activeProfileId) {
                     showNetSwitchToast("📶 Wi-Fi «$ssid» → профиль «${matched.name}»", Toast.LENGTH_SHORT)
                 }
             } else if (!fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning && !dpiVideoScanRunning &&
@@ -2875,13 +2975,7 @@ class MainActivity : AppCompatActivity() {
             }
         } else if (netId.kind == ActiveNetKind.MOBILE) {
             val mob = AppSettings.findMobileProfile(this)
-            if (!autoSwitchBlocked && mob != null && mob.id != settings.activeProfileId &&
-                !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning && !dpiVideoScanRunning
-            ) {
-                AppSettings.logI("WIFI", "Переход на мобильную сеть — автопереключение на профиль «${mob.name}»")
-                switchToProfile(mob.id, silentToast = true, isManual = false)
-                showNetSwitchToast("📱 Мобильная сеть → профиль «${mob.name}»", Toast.LENGTH_SHORT)
-            } else if (bgChangedProfile && mob != null && mob.id == settings.activeProfileId) {
+            if (bgChangedProfile && mob != null && mob.id == settings.activeProfileId) {
                 showNetSwitchToast("📱 Мобильная сеть → профиль «${mob.name}»", Toast.LENGTH_SHORT)
             }
         }
@@ -3064,7 +3158,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 // --- ШАГ 1/4: НЕЙРОСЕТИ (AI DNS) ---
                 val aiReport = withContext(Dispatchers.IO) {
-                    val r = SmartDnsResolver()
+                    val r = createProtectedScanResolver()
                     RouteRanker.runExhaustiveStrategyScan(
                         scope = StrategyScope.AI,
                         resolver = r,
@@ -3094,7 +3188,7 @@ class MainActivity : AppCompatActivity() {
                 if (!fullAutoSetupCancelFlag.get()) {
                     tvAutoSetupSub.text = "Шаг 2/4: Подбор DNS для всего интернета…"
                     val webReport = withContext(Dispatchers.IO) {
-                        val r = SmartDnsResolver()
+                        val r = createProtectedScanResolver()
                         RouteRanker.runExhaustiveStrategyScan(
                             scope = StrategyScope.WEB,
                             resolver = r,
@@ -3225,6 +3319,29 @@ class MainActivity : AppCompatActivity() {
         tv.setTextColor(Color.parseColor(if (enabled) "#34D399" else "#667B9C"))
     }
 
+    private fun createProtectedScanResolver(): SmartDnsResolver {
+        return SmartDnsResolver(
+            protectSocket = { sock -> SmartDnsVpnService.protectSocketIfRunning(sock) },
+            protectDatagram = { dg -> SmartDnsVpnService.protectDatagramIfRunning(dg) }
+        ).apply {
+            setUnderlyingNetworkProvider { WifiProfileMonitor.getActiveUnderlyingNetwork(this@MainActivity) }
+        }
+    }
+
+    private fun scheduleTileProbeBurst(delayMs: Long, requireVlessRunning: Boolean = false) {
+        pendingTileBurstRunnable?.let { speedHandler.removeCallbacks(it) }
+        val task = Runnable {
+            pendingTileBurstRunnable = null
+            if (!isFinishing && !isDestroyed && isActivityVisible && activeTabIndex == 0 &&
+                VpnStateBus.isRunning() && (!requireVlessRunning || VlessStateBus.snapshot.running)
+            ) {
+                probeAllTilesNow(silentToast = true)
+            }
+        }
+        pendingTileBurstRunnable = task
+        speedHandler.postDelayed(task, delayMs)
+    }
+
     private fun applyPowerShimmer(isRunning: Boolean) {
         if (!::viewPowerShimmer.isInitialized) return
         if (!settings.catafoteAnimEnabled) {
@@ -3233,18 +3350,18 @@ class MainActivity : AppCompatActivity() {
         } else {
             viewPowerShimmer.visibility = View.VISIBLE
             viewPowerShimmer.mode = if (isRunning) CatafoteWaveView.Mode.POWER_ON else CatafoteWaveView.Mode.POWER_OFF
-            viewPowerShimmer.setAnimating(true)
+            viewPowerShimmer.setAnimating(isActivityVisible && activeTabIndex == 0)
         }
-        PorivNetWidgetProvider.requestUpdateAll(this)
         PorivNetBsTileService.requestTileRefresh(this)
     }
 
     private fun applyCatafoteAnimPreference() {
         val enabled = settings.catafoteAnimEnabled
+        val allowAnim = enabled && isActivityVisible && activeTabIndex == 0
         if (::viewPowerShimmer.isInitialized) {
             if (enabled) {
                 viewPowerShimmer.visibility = View.VISIBLE
-                viewPowerShimmer.setAnimating(true)
+                viewPowerShimmer.setAnimating(allowAnim)
             } else {
                 viewPowerShimmer.setAnimating(false)
                 viewPowerShimmer.visibility = View.GONE
@@ -3259,7 +3376,7 @@ class MainActivity : AppCompatActivity() {
                     tv.redShimmer?.visibility = View.GONE
                 } else {
                     tv.redShimmer?.visibility = View.VISIBLE
-                    tv.redShimmer?.setAnimating(true)
+                    tv.redShimmer?.setAnimating(allowAnim)
                 }
             }
         }
@@ -3295,11 +3412,7 @@ class MainActivity : AppCompatActivity() {
                 speedHandler.postDelayed({
                     if (!isFinishing && !isDestroyed) maybeAutoCheckGithubUpdate()
                 }, 3000L)
-                speedHandler.postDelayed({
-                    if (!isFinishing && !isDestroyed && VpnStateBus.isRunning()) {
-                        probeAllTilesNow(silentToast = true)
-                    }
-                }, 900L)
+                scheduleTileProbeBurst(if (settings.vlessEnabled) 2500L else 1200L)
             }
             if (pendingAutoMinimize) {
                 pendingAutoMinimize = false
@@ -3453,7 +3566,7 @@ class MainActivity : AppCompatActivity() {
 
         uiScope.launch {
             val report = withContext(Dispatchers.IO) {
-                val r = SmartDnsResolver()
+                val r = createProtectedScanResolver()
                 RouteRanker.runExhaustiveStrategyScan(
                     scope = scope,
                     resolver = r,
@@ -5399,7 +5512,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggleVlessMode() {
         val next = !settings.vlessEnabled
-        val cachedCnt = AppSettings.loadVlessDownloadedCache(this).size
+        val cachedCnt = AppSettings.getVlessDownloadedCacheCount(this)
         if (next && vlessPool.isEmpty() && cachedCnt == 0) {
             AlertDialog.Builder(this, R.style.TvDarkDialog)
                 .setTitle("Списки БС/VLESS ещё не загружены")
@@ -5570,7 +5683,7 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Дождитесь завершения загрузки списков", Toast.LENGTH_SHORT).show()
             return
         }
-        val cachedCnt = AppSettings.loadVlessDownloadedCache(this).size
+        val cachedCnt = AppSettings.getVlessDownloadedCacheCount(this)
         if (cachedCnt == 0 && vlessPool.isEmpty()) {
             AlertDialog.Builder(this, R.style.TvDarkDialog)
                 .setTitle("Локальный кэш списков пуст")
@@ -5697,11 +5810,7 @@ class MainActivity : AppCompatActivity() {
             clearLiveTileProbes()
             updateServiceStatusTiles()
             if (snap.running && isActivityVisible) {
-                speedHandler.postDelayed({
-                    if (!isFinishing && !isDestroyed && VlessStateBus.snapshot.running) {
-                        probeAllTilesNow(silentToast = true)
-                    }
-                }, 700L)
+                scheduleTileProbeBurst(2500L, requireVlessRunning = true)
             }
         }
     }
@@ -5714,7 +5823,6 @@ class MainActivity : AppCompatActivity() {
         btnHomeVlessToggle.setBackgroundResource(
             if (settings.vlessEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle
         )
-        PorivNetWidgetProvider.requestUpdateAll(this)
         btnHomeVlessToggle.text = if (settings.vlessEnabled) {
             "🛡 БС/VLESS: ВКЛ$autoTag"
         } else {
@@ -5756,7 +5864,7 @@ class MainActivity : AppCompatActivity() {
                 "БС/VLESS выкл. (Wi-Fi) · Резерв: $totalReserve узлов ($topName) · Открыть →"
             }
             else -> {
-                val cacheCnt = AppSettings.loadVlessDownloadedCache(this).size
+                val cacheCnt = AppSettings.getVlessDownloadedCacheCount(this)
                 if (cacheCnt > 0) {
                     "БС/VLESS выкл. · В офлайн-кэше $cacheCnt узлов · Проверить пинг →"
                 } else {
@@ -5829,7 +5937,7 @@ class MainActivity : AppCompatActivity() {
 
         val enSrc = opSources.size
         val custSrc = vlessSources.count { it.isCustom }
-        val cacheCnt = AppSettings.loadVlessDownloadedCache(this).size
+        val cacheCnt = AppSettings.getVlessDownloadedCacheCount(this)
         val lastMs = AppSettings.getVlessLastSyncMs(this)
         val syncTimeStr = if (lastMs > 0L) {
             java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(lastMs))
@@ -5960,25 +6068,42 @@ class MainActivity : AppCompatActivity() {
                     raw.startsWith("vmess://", ignoreCase = true)
 
                 if (isDirectKey) {
-                    val parsed = VlessCatalog.parseSubscriptionText(raw, etName.text.toString().trim().ifEmpty { "Свой ключ" })
-                    if (parsed.isEmpty()) {
-                        Toast.makeText(this, "Не удалось распознать VLESS/Trojan/SS ключ", Toast.LENGTH_LONG).show()
-                        return@setPositiveButton
+                    val customName = etName.text.toString().trim().ifEmpty { "Свой ключ" }
+                    val curPoolSnap = vlessPool
+                    val curSortMode = vlessSortMode
+                    val preferReality = settings.vlessPreferMobileReality
+                    val opCode = settings.vlessOperatorCode
+                    uiScope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                            val parsed = VlessCatalog.parseSubscriptionText(raw, customName)
+                            if (parsed.isEmpty()) {
+                                return@withContext null
+                            }
+                            val marked = parsed.map { it.copy(ok = true, targetDetails = "Добавлен вручную") }
+                            val merged = LinkedHashMap<String, VlessNode>()
+                            for (n in marked) merged[n.id] = n
+                            for (n in curPoolSnap) merged.putIfAbsent(n.id, n)
+                            val effOp = MobileOperatorProfile.resolveEffective(this@MainActivity, opCode)
+                            val sorted = VlessCatalog.sortPool(merged.values.toList(), curSortMode, preferReality, effOp)
+                            AppSettings.saveVlessPool(this@MainActivity, sorted)
+                            AppSettings.mergeDownloadedIntoCacheAndReserve(this@MainActivity, marked, preferReality)
+                            marked to sorted
+                        }
+                        if (isFinishing || isDestroyed) return@launch
+                        if (res == null) {
+                            Toast.makeText(this@MainActivity, "Не удалось распознать VLESS/Trojan/SS ключ", Toast.LENGTH_LONG).show()
+                            return@launch
+                        }
+                        val (marked, sorted) = res
+                        vlessPool = sorted
+                        val first = marked.first()
+                        if (settings.vlessActiveNodeId.isBlank()) {
+                            updateSettings(settings.copy(vlessActiveNodeId = first.id), reloadVpn = false)
+                        }
+                        SmartDnsVpnService.notifyVlessPoolUpdated(this@MainActivity)
+                        renderVlessTab(selectActive = true)
+                        Toast.makeText(this@MainActivity, "✓ Добавлено ключей: ${marked.size} (${first.tier.badge})", Toast.LENGTH_LONG).show()
                     }
-                    val marked = parsed.map { it.copy(ok = true, targetDetails = "Добавлен вручную") }
-                    val merged = LinkedHashMap<String, VlessNode>()
-                    for (n in marked) merged[n.id] = n
-                    for (n in vlessPool) merged.putIfAbsent(n.id, n)
-                    vlessPool = VlessCatalog.sortPool(merged.values.toList(), vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
-                    AppSettings.saveVlessPool(this, vlessPool)
-                    AppSettings.mergeDownloadedIntoCacheAndReserve(this, marked, settings.vlessPreferMobileReality)
-                    val first = marked.first()
-                    if (settings.vlessActiveNodeId.isBlank()) {
-                        updateSettings(settings.copy(vlessActiveNodeId = first.id), reloadVpn = false)
-                    }
-                    SmartDnsVpnService.notifyVlessPoolUpdated(this)
-                    renderVlessTab(selectActive = true)
-                    Toast.makeText(this, "✓ Добавлено ключей: ${marked.size} (${first.tier.badge})", Toast.LENGTH_LONG).show()
                     return@setPositiveButton
                 }
 
@@ -6038,6 +6163,42 @@ class MainActivity : AppCompatActivity() {
 
     // ==================== ПОДМЕНЮ «✨ ДОП. ФУНКЦИИ (PLUS)» В НАСТРОЙКАХ ====================
 
+    private fun refreshHostCacheCountAsync() {
+        if (hostCacheRefreshInFlight) return
+        hostCacheRefreshInFlight = true
+        uiScope.launch {
+            val cnt = try {
+                withContext(Dispatchers.IO) {
+                    PlusBlobAndFlowsealManager.countHostCacheEntries(this@MainActivity)
+                }
+            } finally {
+                hostCacheRefreshInFlight = false
+            }
+            cachedHostCacheCount = cnt
+            if (!isFinishing && !isDestroyed) {
+                renderPlusSubmenu()
+            }
+        }
+    }
+
+    private fun ensureTgWsAvailabilityAsync() {
+        if (tgWsAvailCheckInFlight || cachedTgWsAvailable != null) return
+        tgWsAvailCheckInFlight = true
+        uiScope.launch {
+            val avail = try {
+                withContext(Dispatchers.IO) {
+                    TgWsPlusManager.isAvailable()
+                }
+            } finally {
+                tgWsAvailCheckInFlight = false
+            }
+            cachedTgWsAvailable = avail
+            if (!isFinishing && !isDestroyed) {
+                renderPlusSubmenu()
+            }
+        }
+    }
+
     private fun renderPlusSubmenu() {
         if (!::tvPlusSubmenuBadge.isInitialized) return
 
@@ -6079,7 +6240,10 @@ class MainActivity : AppCompatActivity() {
                 "$foundStr · Сбер, Т-Банк, Альфа, ВТБ, Ozon, WB, Госуслуги напрямую"
         }
 
-        val tgAvail = TgWsPlusManager.isAvailable()
+        val tgAvail = cachedTgWsAvailable ?: Build.SUPPORTED_ABIS.any { it.startsWith("arm", ignoreCase = true) }
+        if (plusSubmenuExpanded && cachedTgWsAvailable == null) {
+            ensureTgWsAvailabilityAsync()
+        }
         if (!tgAvail) {
             tvPlusTgWsState.text = "НЕТ ABI"
             tvPlusTgWsState.setTextColor(Color.parseColor("#FBBF24"))
@@ -6107,11 +6271,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         setToggleLabel(tvPlusHostAutolearnState, settings.plusHostAutolearnEnabled)
-        val hcCnt = PlusBlobAndFlowsealManager.countHostCacheEntries(this)
+        if (plusSubmenuExpanded && cachedHostCacheCount < 0) {
+            refreshHostCacheCountAsync()
+        }
+        val hcTxt = if (cachedHostCacheCount >= 0) cachedHostCacheCount.toString() else "…"
         tvPlusHostAutolearnSub.text = if (settings.plusHostAutolearnEnabled) {
-            "Активно: --host-cache-file (обучено доменов: $hcCnt · привязано к текущей стратегии)"
+            "Активно: --host-cache-file (обучено доменов: $hcTxt · привязано к текущей стратегии)"
         } else {
-            "Ядро ciadpi 17.3-max · Запоминает рабочую группу по SNI/домену (в кэше: $hcCnt)"
+            "Ядро ciadpi 17.3-max · Запоминает рабочую группу по SNI/домену (в кэше: $hcTxt)"
         }
     }
 
@@ -6209,7 +6376,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun togglePlusTgWsProxy() {
-        if (!TgWsPlusManager.isAvailable()) {
+        val knownAvail = cachedTgWsAvailable
+        if (knownAvail == null) {
+            tvPlusTgWsState.text = "ПРОВЕРКА…"
+            tvPlusTgWsState.setTextColor(Color.parseColor("#38BDF8"))
+            uiScope.launch {
+                val avail = withContext(Dispatchers.IO) { TgWsPlusManager.isAvailable() }
+                cachedTgWsAvailable = avail
+                if (!isFinishing && !isDestroyed) {
+                    togglePlusTgWsProxy()
+                }
+            }
+            return
+        }
+        if (!knownAvail) {
             Toast.makeText(this, "libtgwsproxy.so поддерживается только на ARM / ARM64 устройствах", Toast.LENGTH_LONG).show()
             return
         }

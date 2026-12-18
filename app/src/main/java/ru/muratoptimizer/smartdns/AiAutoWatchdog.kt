@@ -8,16 +8,25 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 
 /**
- * Минутный автомониторинг связи с нейронками (Gemini), проверка проброса трафика через TUN/порт,
- * автопереключение на рабочий SmartDNS и догрузка свежих списков из интернета при исчерпании кэша.
+ * Автомониторинг связи с нейронками (Gemini), проверка проброса трафика через локальный SmartDNS/резолвер,
+ * автопереключение на рабочий SmartDNS и догрузка свежих списков из интернета с защитой от шторма.
+ *
+ * Исправления стабильности:
+ * - Убран ложный вызов InetAddress.getAllByName() (само приложение исключено из VPN через
+ *   addDisallowedApplication, поэтому системный DNS всегда отдавал прямой IP Google и вызывал
+ *   бесконечные перезапуски туннеля / пересканы каждые 60 секунд).
+ * - Добавлена проверка наличия физической сети перед переключением/догрузкой.
+ * - Добавлен cooldown 15 мин на массовую догрузку с GitHub и полный перескан.
  */
 class AiAutoWatchdog {
 
     companion object {
         private const val COOLDOWN_MS = 15L * 60_000L
+        private const val REFETCH_COOLDOWN_MS = 15L * 60_000L
         private val GEMINI_TARGET = ProbeTarget(
             host = "gemini.google.com",
             label = "Gemini Web",
@@ -62,6 +71,7 @@ class AiAutoWatchdog {
     private val opLock = ReentrantLock()
     private val cancelled = AtomicBoolean(false)
     private val cooldownUntil = ConcurrentHashMap<String, Long>()
+    private val lastExhaustiveRefetchMs = AtomicLong(0L)
 
     fun cancel() {
         cancelled.set(true)
@@ -70,12 +80,37 @@ class AiAutoWatchdog {
     fun reset() {
         cancelled.set(false)
         cooldownUntil.clear()
+        lastExhaustiveRefetchMs.set(0L)
+    }
+
+    private fun resolveViaLivePipeline(
+        isDpiMode: Boolean,
+        localDnsPort: Int,
+        resolver: SmartDnsResolver?,
+        settings: SettingsSnapshot?
+    ): String {
+        if (isDpiMode) {
+            return queryLocalDnsA(localDnsPort, GEMINI_TARGET.host, 1800)
+        }
+        if (resolver != null && settings != null) {
+            return try {
+                val q = DnsCodec.buildQueryPacket(GEMINI_TARGET.host, DnsCodec.TYPE_A)
+                val resp = resolver.resolvePacket(q, settings)
+                val ips = DnsCodec.parseAnswerIpv4s(resp)
+                ips.firstOrNull { !it.startsWith("0.") && !it.startsWith("127.") && !it.startsWith("10.") } ?: ""
+            } catch (_: Exception) {
+                ""
+            }
+        }
+        return ""
     }
 
     fun checkTrafficInterception(
         isDpiMode: Boolean,
         healthCheck: () -> Pair<Boolean, String>,
-        localDnsPort: Int = DpiProtocol.LOCAL_SMARTDNS_PORT
+        localDnsPort: Int = DpiProtocol.LOCAL_SMARTDNS_PORT,
+        resolver: SmartDnsResolver? = null,
+        settings: SettingsSnapshot? = null
     ): Triple<Boolean, String, String> {
         val (healthy, reason) = healthCheck()
         if (!healthy) {
@@ -90,38 +125,27 @@ class AiAutoWatchdog {
             if (SmartDnsResolver.isKnownDirectGeoBlockedIp(GEMINI_TARGET.host, localIp)) {
                 return Triple(false, "LOCAL_GEOBLOCK", "SmartDNS вернул прямой IP $localIp (геоблок)")
             }
-            val sysIps = resolveSystemIpv4(GEMINI_TARGET.host)
-            val directHit = sysIps.firstOrNull { SmartDnsResolver.isKnownDirectGeoBlockedIp(GEMINI_TARGET.host, it) }
-            if (directHit != null) {
-                return Triple(
-                    false,
-                    "BYPASS_DIRECT_IP",
-                    "Трафик ПК/устройства идёт мимо SmartDNS (система получила $directHit вместо $localIp)"
-                )
-            }
             return Triple(true, "OK", "Проброс :$localDnsPort OK ($localIp)")
         } else {
-            val sysIps = resolveSystemIpv4(GEMINI_TARGET.host)
-            if (sysIps.isEmpty()) {
-                return Triple(false, "PORT_DOWN", "TUN DNS не вернул адрес для ${GEMINI_TARGET.host}")
+            // Само приложение исключено из VPN, поэтому проверяем живой SmartDnsResolver (тот же тракт, что и TUN UDP:53)
+            val resolvedIp = resolveViaLivePipeline(false, localDnsPort, resolver, settings)
+            if (resolvedIp.isEmpty()) {
+                return Triple(false, "LOCAL_GEOBLOCK", "SmartDNS не вернул адрес для ${GEMINI_TARGET.host}")
             }
-            val goodIp = sysIps.firstOrNull { !SmartDnsResolver.isKnownDirectGeoBlockedIp(GEMINI_TARGET.host, it) }
-            if (goodIp == null) {
-                return Triple(false, "LOCAL_GEOBLOCK", "TUN DNS отдал прямой IP ${sysIps.first()} (геоблок)")
+            if (SmartDnsResolver.isKnownDirectGeoBlockedIp(GEMINI_TARGET.host, resolvedIp)) {
+                return Triple(false, "LOCAL_GEOBLOCK", "SmartDNS отдал прямой IP $resolvedIp (геоблок)")
             }
-            return Triple(true, "OK", "Проброс TUN DNS OK ($goodIp)")
+            return Triple(true, "OK", "Проброс TUN DNS OK ($resolvedIp)")
         }
     }
 
     fun checkRealGeminiConnectivity(
         isDpiMode: Boolean,
-        localDnsPort: Int = DpiProtocol.LOCAL_SMARTDNS_PORT
+        localDnsPort: Int = DpiProtocol.LOCAL_SMARTDNS_PORT,
+        resolver: SmartDnsResolver? = null,
+        settings: SettingsSnapshot? = null
     ): Triple<Boolean, Int, String> {
-        val ip = if (isDpiMode) {
-            queryLocalDnsA(localDnsPort, GEMINI_TARGET.host, 1800)
-        } else {
-            resolveSystemIpv4(GEMINI_TARGET.host).firstOrNull().orEmpty()
-        }
+        val ip = resolveViaLivePipeline(isDpiMode, localDnsPort, resolver, settings)
         if (ip.isEmpty()) {
             return Triple(false, 0, "DNS не ответил для ${GEMINI_TARGET.host}")
         }
@@ -150,6 +174,10 @@ class AiAutoWatchdog {
         if (cancelled.get() || !VpnStateBus.isRunning()) return
         val cfg = AppSettings.load(context)
         if (!cfg.dnsEnabled || cfg.vlessEnabled) return
+        if (!AutoStartHelper.hasActiveNetwork(context)) {
+            if (manual) onNotify("Нет сети", "Отсутствует активное сетевое подключение")
+            return
+        }
 
         val acquired = if (manual) {
             opLock.lock()
@@ -162,24 +190,31 @@ class AiAutoWatchdog {
         try {
             if (cancelled.get() || !VpnStateBus.isRunning()) return
 
-            val (okInt, code, detail) = checkTrafficInterception(isDpiMode, healthCheck, localDnsPort)
+            val (okInt, code, detail) = checkTrafficInterception(
+                isDpiMode = isDpiMode,
+                healthCheck = healthCheck,
+                localDnsPort = localDnsPort,
+                resolver = resolver,
+                settings = cfg
+            )
             if (!okInt) {
                 AppSettings.logW("AI_WD", "Проверка проброса: $code — $detail")
                 when (code) {
-                    "BYPASS_DIRECT_IP" -> {
-                        resolver.resetConnections()
-                        try { Thread.sleep(600L) } catch (_: InterruptedException) { return }
-                        val (okInt2, _, detail2) = checkTrafficInterception(isDpiMode, healthCheck, localDnsPort)
-                        if (!okInt2) {
-                            AppSettings.logW("AI_WD", "Перехват не восстановился ($detail2) — перезапуск туннеля")
-                            onNotify("Перезапуск туннеля", "Обнаружен обход SmartDNS — перезапускаю перехват…")
-                            onRestartTunnel()
-                            return
-                        }
-                    }
                     "TUN_DOWN", "PORT_DOWN" -> {
-                        onNotify("Восстановление туннеля", "Локальный DNS/туннель не отвечает ($detail) — перезапускаю…")
-                        onRestartTunnel()
+                        // Перепроверяем через 1.2 сек, чтобы не перезапускать на кратковременной загрузке
+                        try { Thread.sleep(1200L) } catch (_: InterruptedException) { return }
+                        if (cancelled.get() || !VpnStateBus.isRunning()) return
+                        val (okRetry, _, detailRetry) = checkTrafficInterception(
+                            isDpiMode = isDpiMode,
+                            healthCheck = healthCheck,
+                            localDnsPort = localDnsPort,
+                            resolver = resolver,
+                            settings = cfg
+                        )
+                        if (!okRetry) {
+                            onNotify("Восстановление туннеля", "Локальный DNS/туннель не отвечает ($detailRetry) — перезапускаю…")
+                            onRestartTunnel()
+                        }
                         return
                     }
                     "LOCAL_GEOBLOCK" -> {
@@ -189,14 +224,15 @@ class AiAutoWatchdog {
                             resolver = resolver,
                             onStrategyApplied = onStrategyApplied,
                             onNotify = onNotify,
-                            autoRefetchIfExhausted = true
+                            autoRefetchIfExhausted = true,
+                            manual = manual
                         )
                         return
                     }
                 }
             }
 
-            val (okAi, msAi, detAi) = checkRealGeminiConnectivity(isDpiMode, localDnsPort)
+            val (okAi, msAi, detAi) = checkRealGeminiConnectivity(isDpiMode, localDnsPort, resolver, cfg)
             if (okAi) {
                 if (manual) {
                     onNotify("Связь с Gemini OK", "Проброс и доступ к Gemini работают ($msAi мс)")
@@ -206,9 +242,9 @@ class AiAutoWatchdog {
 
             // Повторная проверка через 2с, чтобы исключить кратковременный сбой
             try { Thread.sleep(2000L) } catch (_: InterruptedException) { return }
-            if (cancelled.get() || !VpnStateBus.isRunning()) return
+            if (cancelled.get() || !VpnStateBus.isRunning() || !AutoStartHelper.hasActiveNetwork(context)) return
 
-            val (okAi2, msAi2, detAi2) = checkRealGeminiConnectivity(isDpiMode, localDnsPort)
+            val (okAi2, msAi2, detAi2) = checkRealGeminiConnectivity(isDpiMode, localDnsPort, resolver, cfg)
             if (okAi2) {
                 if (manual) {
                     onNotify("Связь с Gemini OK", "Проброс и доступ к Gemini работают ($msAi2 мс)")
@@ -223,7 +259,8 @@ class AiAutoWatchdog {
                 resolver = resolver,
                 onStrategyApplied = onStrategyApplied,
                 onNotify = onNotify,
-                autoRefetchIfExhausted = true
+                autoRefetchIfExhausted = true,
+                manual = manual
             )
         } finally {
             opLock.unlock()
@@ -246,7 +283,8 @@ class AiAutoWatchdog {
                 resolver = resolver,
                 onStrategyApplied = onStrategyApplied,
                 onNotify = onNotify,
-                autoRefetchIfExhausted = autoRefetchIfExhausted
+                autoRefetchIfExhausted = autoRefetchIfExhausted,
+                manual = true
             )
         } finally {
             opLock.unlock()
@@ -259,7 +297,8 @@ class AiAutoWatchdog {
         resolver: SmartDnsResolver,
         onStrategyApplied: (StrategyEvalResult, String) -> Unit,
         onNotify: (title: String, message: String) -> Unit,
-        autoRefetchIfExhausted: Boolean
+        autoRefetchIfExhausted: Boolean,
+        manual: Boolean
     ): Boolean {
         if (cancelled.get()) return false
         val cfg = AppSettings.load(context)
@@ -303,7 +342,7 @@ class AiAutoWatchdog {
                 )
         }
 
-        for (ev in cands.take(14)) {
+        for (ev in cands.take(10)) {
             if (cancelled.get()) return false
             val (ok, ms, _) = probeCandidateForGemini(resolver, ev.strategy)
             if (ok) {
@@ -320,13 +359,21 @@ class AiAutoWatchdog {
         }
 
         if (!autoRefetchIfExhausted) {
-            onNotify("Резервные DNS не ответили", "Запускаю поиск свежих списков в интернете…")
-        } else {
-            onNotify(
-                "Поиск новых SmartDNS",
-                "Серверы не открыли Gemini ($reason) — подтягиваю свежие списки с GitHub…"
-            )
+            return false
         }
+
+        // Защита от шторма: полный перескан и загрузка с GitHub в фоне не чаще раза в 15 минут
+        val sinceLastRefetch = System.currentTimeMillis() - lastExhaustiveRefetchMs.get()
+        if (!manual && sinceLastRefetch < REFETCH_COOLDOWN_MS) {
+            AppSettings.logD("AI_WD", "Пропуск массовой догрузки DNS (cooldown ${(REFETCH_COOLDOWN_MS - sinceLastRefetch) / 1000}с)")
+            return false
+        }
+        lastExhaustiveRefetchMs.set(System.currentTimeMillis())
+
+        onNotify(
+            "Поиск новых SmartDNS",
+            "Серверы не открыли Gemini ($reason) — подтягиваю свежие списки с GitHub…"
+        )
 
         val dnsSync = OnlineBotUpdater.downloadSmartDnsStrategies()
         val effectiveDns = if (dnsSync.strategies.size < 10 && !cancelled.get()) {

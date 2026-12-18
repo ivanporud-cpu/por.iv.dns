@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <jni.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -180,6 +181,11 @@ static int is_telegram_ipv4_bytes(const uint8_t *b) {
     return 0;
 }
 
+/*
+ * Неблокирующее подключение к локальному Telegram-релею 127.0.0.1:relay_port
+ * с жёстким лимитом poll() <= 150 мс: исключает зависание всего однопоточного
+ * event-loop ciadpi при перегрузке или перезапуске локального релея.
+ */
 static int try_connect_via_tg_relay(int fd, const struct sockaddr *addr, socklen_t addr_len) {
     int relay_port = g_tg_relay_port;
     if (relay_port <= 0 || !addr) return -2;
@@ -233,11 +239,34 @@ static int try_connect_via_tg_relay(int fd, const struct sockaddr *addr, socklen
     }
 
     int old_flags = fcntl(fd, F_GETFL, 0);
-    if (old_flags >= 0 && (old_flags & O_NONBLOCK)) {
-        fcntl(fd, F_SETFL, old_flags & ~O_NONBLOCK);
+    int added_nonblock = 0;
+    if (old_flags >= 0 && !(old_flags & O_NONBLOCK)) {
+        fcntl(fd, F_SETFL, old_flags | O_NONBLOCK);
+        added_nonblock = 1;
     }
 
     int rc = __real_connect(fd, (const struct sockaddr *) &lo, lo_len);
+    if (rc < 0 && errno == EINPROGRESS) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 150);
+        if (pr > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP))) {
+            int so_err = 0;
+            socklen_t so_len = (socklen_t) sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err == 0) {
+                rc = 0;
+            } else {
+                errno = so_err ? so_err : ECONNREFUSED;
+                rc = -1;
+            }
+        } else {
+            errno = ETIMEDOUT;
+            rc = -1;
+        }
+    }
+
     if (rc == 0) {
         uint8_t hdr[6];
         hdr[0] = orig_ip[0];
@@ -246,14 +275,31 @@ static int try_connect_via_tg_relay(int fd, const struct sockaddr *addr, socklen
         hdr[3] = orig_ip[3];
         hdr[4] = (uint8_t) ((orig_port >> 8) & 0xFF);
         hdr[5] = (uint8_t) (orig_port & 0xFF);
-        ssize_t sent = __real_sendto(fd, hdr, 6, MSG_NOSIGNAL, NULL, 0);
-        if (sent != 6) {
-            rc = -1;
-            errno = ECONNRESET;
+
+        size_t total_sent = 0;
+        while (total_sent < 6) {
+            ssize_t s = __real_sendto(fd, hdr + total_sent, 6 - total_sent, MSG_NOSIGNAL | MSG_DONTWAIT, NULL, 0);
+            if (s > 0) {
+                total_sent += (size_t) s;
+            } else if (s < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                pfd.revents = 0;
+                if (poll(&pfd, 1, 100) <= 0) {
+                    rc = -1;
+                    errno = ECONNRESET;
+                    break;
+                }
+            } else {
+                rc = -1;
+                errno = ECONNRESET;
+                break;
+            }
         }
     }
 
-    if (old_flags >= 0 && (old_flags & O_NONBLOCK)) {
+    if (added_nonblock && old_flags >= 0) {
         int saved_err = errno;
         fcntl(fd, F_SETFL, old_flags);
         errno = saved_err;

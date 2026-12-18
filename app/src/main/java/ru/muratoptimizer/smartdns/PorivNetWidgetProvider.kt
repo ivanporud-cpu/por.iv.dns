@@ -6,23 +6,43 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.VpnService
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
 import android.view.View
 import android.widget.RemoteViews
 import ru.muratoptimizer.smartdns.vless.VlessStateBus
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Живой масштабируемый виджет рабочего стола PorivNet (от 2x1 до 5x4):
- * - Большая кнопка PORIVNET (ВКЛ/ВЫКЛ) с катафотным фоном и живой рамкой
- * - Основные кнопки управления БС/VLESS, ⏭ Резерв и ⟳ Обновить
- * - Живые плитки сервисов (YouTube, Telegram, Gemini, ChatGPT, Claude, Grok) без ✓/✖
+ * Живой масштабируемый виджет рабочего стола PorivNet (от 2x1 до 5x4).
+ *
+ * Оптимизации производительности (Пакет 4):
+ * - Весь рендер Bitmap и IPC с AppWidgetManager перенесены на выделенный фоновый HandlerThread
+ *   (нулевая нагрузка на главный UI-поток).
+ * - Добавлен coalescing-debounce (900 мс для массовых обновлений плиток/статусов и 0 мс для кликов):
+ *   вместо 12–200 полных перерисовок виджета подряд выполняется 1 итоговое обновление.
+ * - Кэширование отрендеренных катафотных Bitmap по (w, h, mode, cornerRadius, density):
+ *   каждый вариант кнопки/плитки рисуется 1 раз и переиспользуется без аллокаций и нагрузки на CPU.
+ * - Кнопка БС в виджете теперь фиксирует ручное удержание (setVlessManualOverrideForTransport),
+ *   чтобы автопереключение сети не откатывало выбор пользователя обратно.
  */
 class PorivNetWidgetProvider : AppWidgetProvider() {
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        for (id in appWidgetIds) {
-            updateSingleWidget(context, appWidgetManager, id)
+        val appCtx = context.applicationContext
+        val idsCopy = appWidgetIds.copyOf()
+        workerHandler.post {
+            val mgr = AppWidgetManager.getInstance(appCtx) ?: return@post
+            for (id in idsCopy) {
+                try {
+                    updateSingleWidget(appCtx, mgr, id)
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 
@@ -32,45 +52,64 @@ class PorivNetWidgetProvider : AppWidgetProvider() {
         appWidgetId: Int,
         newOptions: Bundle
     ) {
-        updateSingleWidget(context, appWidgetManager, appWidgetId)
+        val appCtx = context.applicationContext
+        workerHandler.post {
+            val mgr = AppWidgetManager.getInstance(appCtx) ?: return@post
+            try {
+                updateSingleWidget(appCtx, mgr, appWidgetId)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
+        val appCtx = context.applicationContext
         when (intent.action) {
             ACTION_TOGGLE_VPN -> {
                 if (VpnStateBus.isRunning()) {
-                    SmartDnsVpnService.stopService(context)
+                    SmartDnsVpnService.stopService(appCtx)
                 } else {
-                    val prep = VpnService.prepare(context)
+                    val prep = try { VpnService.prepare(appCtx) } catch (_: Exception) { null }
                     if (prep == null) {
-                        SmartDnsVpnService.startService(context)
+                        SmartDnsVpnService.startService(appCtx)
                     } else {
-                        val open = Intent(context, MainActivity::class.java).apply {
+                        val open = Intent(appCtx, MainActivity::class.java).apply {
                             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            putExtra("auto_start_vpn", true)
                         }
-                        context.startActivity(open)
+                        try { appCtx.startActivity(open) } catch (_: Exception) {}
                     }
                 }
-                requestUpdateAll(context)
+                requestUpdateAll(appCtx, immediate = true)
             }
             ACTION_TOGGLE_VLESS -> {
-                val cur = AppSettings.load(context)
-                val next = cur.copy(vlessEnabled = !cur.vlessEnabled)
-                AppSettings.save(context, next)
-                if (VpnStateBus.isRunning()) {
-                    SmartDnsVpnService.reloadConfig(context)
+                val cur = AppSettings.load(appCtx)
+                val nextVless = !cur.vlessEnabled
+                val tKey = WifiProfileMonitor.queryCurrentNetwork(appCtx).transportKey()
+                if (tKey.isNotEmpty()) {
+                    AppSettings.setVlessManualOverrideForTransport(appCtx, tKey)
                 }
-                requestUpdateAll(context)
+                AppSettings.save(appCtx, cur.copy(vlessEnabled = nextVless))
+                if (VpnStateBus.isRunning()) {
+                    SmartDnsVpnService.reloadConfig(appCtx)
+                } else if (nextVless) {
+                    val prep = try { VpnService.prepare(appCtx) } catch (_: Exception) { null }
+                    if (prep == null) {
+                        SmartDnsVpnService.startService(appCtx)
+                    }
+                }
+                PorivNetBsTileService.requestTileRefresh(appCtx)
+                requestUpdateAll(appCtx, immediate = true)
             }
             ACTION_NEXT_VLESS -> {
                 if (VpnStateBus.isRunning()) {
-                    SmartDnsVpnService.switchVlessNextReserve(context)
+                    SmartDnsVpnService.switchVlessNextReserve(appCtx)
                 }
-                requestUpdateAll(context)
+                requestUpdateAll(appCtx, immediate = true)
             }
             ACTION_REFRESH_WIDGET -> {
-                requestUpdateAll(context)
+                requestUpdateAll(appCtx, immediate = true)
             }
         }
     }
@@ -81,27 +120,94 @@ class PorivNetWidgetProvider : AppWidgetProvider() {
         const val ACTION_NEXT_VLESS = "ru.muratoptimizer.smartdns.WIDGET_NEXT_VLESS"
         const val ACTION_REFRESH_WIDGET = "ru.muratoptimizer.smartdns.WIDGET_REFRESH"
 
+        private const val DEBOUNCE_UPDATE_MS = 900L
+        private const val MAX_BITMAP_CACHE_SIZE = 32
+
+        private val workerThread = HandlerThread("PorivNetWidgetWorker").apply {
+            isDaemon = true
+            start()
+        }
+        private val workerHandler = Handler(workerThread.looper)
+        private val pendingUpdateRunnable = AtomicReference<Runnable?>(null)
+        private val bitmapCache = ConcurrentHashMap<String, Bitmap>()
+
         // Живой кэш статусов плиток для отображения в виджете (state: 1=OK, -1=FAIL, 2=LOADING, 0=IDLE)
         @Volatile
         var tileStates: Map<String, Pair<Int, String>> = emptyMap()
 
+        private val tileLock = Any()
+
         fun updateTileStatus(context: Context, key: String, state: Int, sub: String) {
-            val next = HashMap(tileStates)
-            next[key] = state to sub
-            tileStates = next
-            requestUpdateAll(context)
+            val newVal = state to sub
+            val changed = synchronized(tileLock) {
+                val cur = tileStates[key]
+                if (cur == newVal) {
+                    false
+                } else {
+                    val next = HashMap(tileStates)
+                    next[key] = newVal
+                    tileStates = next
+                    true
+                }
+            }
+            if (changed) {
+                requestUpdateAll(context, immediate = false)
+            }
         }
 
-        fun requestUpdateAll(context: Context) {
-            try {
-                val mgr = AppWidgetManager.getInstance(context) ?: return
-                val ids = mgr.getAppWidgetIds(ComponentName(context, PorivNetWidgetProvider::class.java))
-                if (ids.isEmpty()) return
-                for (id in ids) {
-                    updateSingleWidget(context, mgr, id)
+        @JvmOverloads
+        fun requestUpdateAll(context: Context, immediate: Boolean = false) {
+            val appCtx = context.applicationContext
+            val task = Runnable {
+                pendingUpdateRunnable.set(null)
+                try {
+                    val mgr = AppWidgetManager.getInstance(appCtx) ?: return@Runnable
+                    val ids = mgr.getAppWidgetIds(ComponentName(appCtx, PorivNetWidgetProvider::class.java))
+                    if (ids.isEmpty()) return@Runnable
+                    for (id in ids) {
+                        updateSingleWidget(appCtx, mgr, id)
+                    }
+                } catch (_: Throwable) {
                 }
-            } catch (_: Throwable) {
             }
+            val prev = pendingUpdateRunnable.getAndSet(task)
+            if (prev != null) {
+                workerHandler.removeCallbacks(prev)
+            }
+            if (immediate) {
+                workerHandler.post(task)
+            } else {
+                workerHandler.postDelayed(task, DEBOUNCE_UPDATE_MS)
+            }
+        }
+
+        private fun getCachedCatafoteBitmap(
+            widthPx: Int,
+            heightPx: Int,
+            density: Float,
+            mode: CatafoteWaveView.Mode,
+            cornerRadiusDp: Float,
+            phaseSec: Float
+        ): Bitmap {
+            val dBucket = (density.coerceAtMost(2f) * 10f).toInt()
+            val pBucket = (phaseSec * 10f).toInt()
+            val cacheKey = "${widthPx}x${heightPx}_${dBucket}_${mode.name}_${cornerRadiusDp.toInt()}_$pBucket"
+            bitmapCache[cacheKey]?.let { bmp ->
+                if (!bmp.isRecycled) return bmp
+            }
+            if (bitmapCache.size >= MAX_BITMAP_CACHE_SIZE) {
+                bitmapCache.clear()
+            }
+            val created = CatafoteWaveView.renderToBitmap(
+                widthPx = widthPx,
+                heightPx = heightPx,
+                density = density.coerceAtMost(2f),
+                mode = mode,
+                cornerRadiusDp = cornerRadiusDp,
+                phaseSec = phaseSec
+            )
+            bitmapCache[cacheKey] = created
+            return created
         }
 
         private fun actionPendingIntent(context: Context, action: String, reqCode: Int): PendingIntent {
@@ -128,21 +234,19 @@ class PorivNetWidgetProvider : AppWidgetProvider() {
 
         fun updateSingleWidget(context: Context, mgr: AppWidgetManager, widgetId: Int) {
             val opts = mgr.getAppWidgetOptions(widgetId)
-            val minW = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 250)
             val minH = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 110)
 
             val views = RemoteViews(context.packageName, R.layout.widget_porivnet)
             val density = context.resources.displayMetrics.density
-            val phaseSec = (System.currentTimeMillis() % 60000L) / 1000f
 
             val settings = AppSettings.load(context)
             val vpnSnap = VpnStateBus.snapshot()
             val vlessSnap = VlessStateBus.snapshot
             val running = vpnSnap.running
 
-            // 1. Большая кнопка PORIVNET (катафотный Bitmap)
+            // 1. Большая кнопка PORIVNET (кэшированный катафотный Bitmap)
             val pwrMode = if (running) CatafoteWaveView.Mode.POWER_ON else CatafoteWaveView.Mode.POWER_OFF
-            val pwrBmp = CatafoteWaveView.renderToBitmap(360, 108, density.coerceAtMost(2f), pwrMode, 16f, phaseSec)
+            val pwrBmp = getCachedCatafoteBitmap(360, 108, density, pwrMode, 16f, 1.2f)
             views.setImageViewBitmap(R.id.wPowerBg, pwrBmp)
             views.setTextViewText(R.id.wPowerTitle, if (settings.vlessEnabled) "PORIVNET · БС" else "PORIVNET")
 
@@ -166,18 +270,18 @@ class PorivNetWidgetProvider : AppWidgetProvider() {
             views.setViewVisibility(R.id.wControlsRow, if (showControls) View.VISIBLE else View.GONE)
             if (showControls) {
                 val vlessMode = if (settings.vlessEnabled) CatafoteWaveView.Mode.OK else CatafoteWaveView.Mode.IDLE
-                val vlessBmp = CatafoteWaveView.renderToBitmap(210, 64, density.coerceAtMost(2f), vlessMode, 11f, phaseSec + 0.7f)
+                val vlessBmp = getCachedCatafoteBitmap(210, 64, density, vlessMode, 11f, 0.7f)
                 views.setImageViewBitmap(R.id.wBtnVlessBg, vlessBmp)
                 views.setTextViewText(R.id.wBtnVlessText, if (settings.vlessEnabled) "🛡 БС: ВКЛ" else "🛡 БС: ВЫКЛ")
 
-                val nextBmp = CatafoteWaveView.renderToBitmap(130, 64, density.coerceAtMost(2f), CatafoteWaveView.Mode.AMBER, 11f, phaseSec + 1.4f)
+                val nextBmp = getCachedCatafoteBitmap(130, 64, density, CatafoteWaveView.Mode.AMBER, 11f, 1.4f)
                 views.setImageViewBitmap(R.id.wBtnNextBg, nextBmp)
 
-                val refBmp = CatafoteWaveView.renderToBitmap(72, 64, density.coerceAtMost(2f), CatafoteWaveView.Mode.LOADING, 11f, phaseSec + 2.1f)
+                val refBmp = getCachedCatafoteBitmap(72, 64, density, CatafoteWaveView.Mode.LOADING, 11f, 2.1f)
                 views.setImageViewBitmap(R.id.wBtnRefreshBg, refBmp)
             }
 
-            // 3. Живые плитки сервисов (показываем при высоте >= 165dp, и второй ряд при >= 225dp)
+            // 3. Живые плитки сервисов
             val showRow1 = minH >= 165
             val showRow2 = minH >= 225
             val showRow3 = minH >= 285
@@ -185,6 +289,7 @@ class PorivNetWidgetProvider : AppWidgetProvider() {
             views.setViewVisibility(R.id.wTilesRow2, if (showRow2) View.VISIBLE else View.GONE)
             views.setViewVisibility(R.id.wTilesRow3, if (showRow3) View.VISIBLE else View.GONE)
 
+            val snapTiles = tileStates
             val tileBindings = listOf(
                 Triple("youtube", R.id.wTileYtBg, R.id.wTileYtSub),
                 Triple("telegram", R.id.wTileTgBg, R.id.wTileTgSub),
@@ -196,7 +301,7 @@ class PorivNetWidgetProvider : AppWidgetProvider() {
             tileBindings.forEachIndexed { idx, (key, bgId, subId) ->
                 val need = (idx < 2 && showRow1) || (idx in 2..3 && showRow2) || (idx >= 4 && showRow3)
                 if (need) {
-                    val info = tileStates[key]
+                    val info = snapTiles[key]
                     val st = info?.first ?: if (running) 1 else 0
                     val sub = info?.second ?: if (running) "активен" else "выкл"
                     val tMode = when (st) {
@@ -205,13 +310,13 @@ class PorivNetWidgetProvider : AppWidgetProvider() {
                         2 -> CatafoteWaveView.Mode.LOADING
                         else -> CatafoteWaveView.Mode.IDLE
                     }
-                    val bmp = CatafoteWaveView.renderToBitmap(170, 68, density.coerceAtMost(2f), tMode, 11f, phaseSec + idx * 0.9f)
+                    // Используем 1 общий фазовый вариант на режим для компактности кэша Bitmap
+                    val bmp = getCachedCatafoteBitmap(170, 68, density, tMode, 11f, 0.9f)
                     views.setImageViewBitmap(bgId, bmp)
                     views.setTextViewText(subId, sub)
                 }
             }
 
-            // Клики
             views.setOnClickPendingIntent(R.id.wPowerBox, actionPendingIntent(context, ACTION_TOGGLE_VPN, 901))
             views.setOnClickPendingIntent(R.id.wBtnVlessBox, actionPendingIntent(context, ACTION_TOGGLE_VLESS, 902))
             views.setOnClickPendingIntent(R.id.wBtnNextBox, actionPendingIntent(context, ACTION_NEXT_VLESS, 903))

@@ -7,8 +7,8 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
-import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.ParcelFileDescriptor
@@ -19,14 +19,23 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
+/**
+ * IPC-клиент для изолированных нативных процессов (:native и :native_test).
+ *
+ * Исправления стабильности:
+ * - replyMessenger перенесён с Looper.getMainLooper() на выделенный фоновый HandlerThread,
+ *   исключая дедлоки и ложные таймауты при загруженном UI-потоке.
+ * - Добавлен мгновенный cancelPendingStart() для немедленной отмены старта при смене сети/стопе.
+ * - onUnexpectedExit всегда вызывается на фоновом IPC-потоке, никогда не блокируя UI.
+ */
 class DpiNativeClient(
     context: Context,
     private val serviceClass: Class<out DpiNativeService>,
     private val processSuffix: String
 ) {
     private val appCtx = context.applicationContext
-    private var helloLatch = CountDownLatch(1)
-    private var startLatch = CountDownLatch(1)
+    @Volatile private var helloLatch = CountDownLatch(1)
+    @Volatile private var startLatch = CountDownLatch(1)
     private val closed = AtomicBoolean(false)
     private val starting = AtomicBoolean(false)
     private val errorRef = AtomicReference<String?>(null)
@@ -40,7 +49,7 @@ class DpiNativeClient(
 
     var onUnexpectedExit: ((String) -> Unit)? = null
 
-    private val replyMessenger = Messenger(Handler(Looper.getMainLooper()) { msg ->
+    private val replyMessenger = Messenger(Handler(ipcLooper) { msg ->
         when (msg.what) {
             DpiProtocol.MSG_HELLO_ACK -> {
                 remotePid = msg.data.getInt(DpiProtocol.KEY_PID, 0)
@@ -71,12 +80,22 @@ class DpiNativeClient(
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            remote = Messenger(binder)
-            try {
-                sendMsg(DpiProtocol.MSG_HELLO)
-            } catch (e: Exception) {
-                errorRef.set(e.message ?: "IPC hello error")
+            if (closed.get()) {
+                try { appCtx.unbindService(this) } catch (_: Exception) {}
+                bound = false
                 helloLatch.countDown()
+                startLatch.countDown()
+                return
+            }
+            remote = Messenger(binder)
+            ipcHandler.post {
+                if (closed.get()) return@post
+                try {
+                    sendMsg(DpiProtocol.MSG_HELLO)
+                } catch (e: Exception) {
+                    errorRef.set(e.message ?: "IPC hello error")
+                    helloLatch.countDown()
+                }
             }
         }
 
@@ -88,10 +107,24 @@ class DpiNativeClient(
                 helloLatch.countDown()
                 startLatch.countDown()
                 if (!starting.get()) {
-                    onUnexpectedExit?.invoke(err)
+                    ipcHandler.post {
+                        if (!closed.get()) {
+                            onUnexpectedExit?.invoke(err)
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /**
+     * Мгновенно прерывает ожидающий startBlocking() без блокировки вызывающего потока.
+     */
+    fun cancelPendingStart() {
+        closed.set(true)
+        errorRef.compareAndSet(null, "Отменено")
+        helloLatch.countDown()
+        startLatch.countDown()
     }
 
     fun startBlocking(
@@ -120,7 +153,7 @@ class DpiNativeClient(
                 tunMtu = tunMtu,
                 timeoutMs = timeoutMs
             )
-            if (firstRes.first) return firstRes
+            if (firstRes.first || closed.get()) return firstRes
 
             val err = firstRes.second
             val isStaleProcessErr = err.contains("уже был использован", ignoreCase = true) ||
@@ -130,7 +163,9 @@ class DpiNativeClient(
             if (!isStaleProcessErr) return firstRes
 
             DiagLogger.w("DPI", "Повторный запуск $processSuffix после сбоя: $err")
-            try { Thread.sleep(350L) } catch (_: InterruptedException) {}
+            try { Thread.sleep(200L) } catch (_: InterruptedException) { return false to "Отменено" }
+            if (closed.get()) return false to "Отменено"
+
             return startAttempt(
                 args = args,
                 host = host,
@@ -168,8 +203,11 @@ class DpiNativeClient(
         remotePid = 0
         bound = false
 
-        killOrphanProcess(appCtx, processSuffix)
-        waitForProcessGone(appCtx, processSuffix, maxWaitMs = 1200L)
+        if (isProcessRunning(appCtx, processSuffix)) {
+            killOrphanProcess(appCtx, processSuffix)
+            waitForProcessGone(appCtx, processSuffix, maxWaitMs = 900L)
+        }
+        if (closed.get()) return false to "Отменено"
 
         val intent = Intent(appCtx, serviceClass)
         val okBind = try {
@@ -182,9 +220,13 @@ class DpiNativeClient(
         }
         bound = true
 
-        if (!helloLatch.await(5000L, TimeUnit.MILLISECONDS)) {
+        if (!helloLatch.await(4500L, TimeUnit.MILLISECONDS)) {
             stopBlocking()
             return false to (errorRef.get() ?: "Таймаут запуска процесса $processSuffix")
+        }
+        if (closed.get()) {
+            stopBlocking()
+            return false to "Отменено"
         }
         errorRef.get()?.let {
             stopBlocking()
@@ -217,6 +259,10 @@ class DpiNativeClient(
             return false to (errorRef.get() ?: "Таймаут инициализации DPIOff (${timeoutMs}мс)")
         }
 
+        if (closed.get()) {
+            stopBlocking()
+            return false to "Отменено"
+        }
         val err = errorRef.get()
         if (err != null) {
             stopBlocking()
@@ -227,6 +273,8 @@ class DpiNativeClient(
 
     fun stopBlocking() {
         closed.set(true)
+        helloLatch.countDown()
+        startLatch.countDown()
         try {
             if (remote != null) {
                 sendMsg(DpiProtocol.MSG_STOP)
@@ -242,11 +290,13 @@ class DpiNativeClient(
         }
         val pid = remotePid
         if (pid > 0 && pid != Process.myPid()) {
-            try { Thread.sleep(100) } catch (_: InterruptedException) {}
+            try { Thread.sleep(60L) } catch (_: InterruptedException) {}
             try { Process.killProcess(pid) } catch (_: Exception) {}
         }
-        killOrphanProcess(appCtx, processSuffix)
-        waitForProcessGone(appCtx, processSuffix, maxWaitMs = 600L)
+        if (isProcessRunning(appCtx, processSuffix)) {
+            killOrphanProcess(appCtx, processSuffix)
+            waitForProcessGone(appCtx, processSuffix, maxWaitMs = 500L)
+        }
         remote = null
         remotePid = 0
     }
@@ -259,6 +309,13 @@ class DpiNativeClient(
     }
 
     companion object {
+        private val ipcThread = HandlerThread("DpiIpcCallbackThread").apply {
+            isDaemon = true
+            start()
+        }
+        private val ipcLooper = ipcThread.looper
+        private val ipcHandler = Handler(ipcLooper)
+
         private fun isProcessRunning(context: Context, processSuffix: String): Boolean {
             return try {
                 val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
@@ -276,7 +333,7 @@ class DpiNativeClient(
         fun waitForProcessGone(context: Context, processSuffix: String, maxWaitMs: Long = 1000L) {
             val deadline = System.currentTimeMillis() + maxWaitMs
             while (System.currentTimeMillis() < deadline && isProcessRunning(context, processSuffix)) {
-                try { Thread.sleep(50L) } catch (_: InterruptedException) { break }
+                try { Thread.sleep(25L) } catch (_: InterruptedException) { break }
             }
         }
 

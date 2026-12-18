@@ -24,9 +24,24 @@ class TabSwipePager @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : ViewGroup(context, attrs, defStyleAttr) {
 
+    companion object {
+        const val SCROLL_STATE_IDLE = 0
+        const val SCROLL_STATE_DRAGGING = 1
+        const val SCROLL_STATE_SETTLING = 2
+    }
+
     var onPageSelected: ((Int) -> Unit)? = null
+    var onPageChanged: ((Int) -> Unit)? = null
+    var onScrollStateChanged: ((Int) -> Unit)? = null
 
     private var currentPage: Int = 0
+    private var scrollState: Int = SCROLL_STATE_IDLE
+    private var lastMeasuredWidth: Int = -1
+    private var lastMeasuredHeight: Int = -1
+    private var lastLayoutWidth: Int = -1
+    private var lastLayoutHeight: Int = -1
+    private var lastFocusPage: Int = -1
+    private var lastFocusChildCount: Int = -1
     private val touchSlop: Int
     private val minFlingVelocity: Int
     private val maxFlingVelocity: Int
@@ -54,12 +69,21 @@ class TabSwipePager @JvmOverloads constructor(
 
     fun getCurrentPage(): Int = currentPage
 
+    private fun setScrollState(newState: Int) {
+        if (scrollState != newState) {
+            scrollState = newState
+            onScrollStateChanged?.invoke(newState)
+        }
+    }
+
     fun setCurrentPage(index: Int, smooth: Boolean = true, notify: Boolean = true) {
         if (childCount == 0) return
         val clamped = index.coerceIn(0, childCount - 1)
         val changed = clamped != currentPage
         currentPage = clamped
-        updateFocusabilityForCurrentPage()
+        if (changed || lastFocusPage != clamped || lastFocusChildCount != childCount) {
+            updateFocusabilityForCurrentPage()
+        }
 
         val targetX = clamped * width
         if (width > 0) {
@@ -71,10 +95,19 @@ class TabSwipePager @JvmOverloads constructor(
                 val pagesDelta = (abs(dx).toFloat() / width.toFloat()).coerceIn(0.3f, 2.5f)
                 val duration = (220f + pagesDelta * 90f).roundToInt().coerceIn(220, 420)
                 scroller.startScroll(scrollX, 0, dx, 0, duration)
+                setScrollState(SCROLL_STATE_SETTLING)
                 postInvalidateOnAnimation()
             } else {
-                scrollTo(targetX, 0)
+                if (scrollX != targetX) {
+                    scrollTo(targetX, 0)
+                }
+                setScrollState(SCROLL_STATE_IDLE)
             }
+        } else {
+            setScrollState(SCROLL_STATE_IDLE)
+        }
+        if (changed) {
+            onPageChanged?.invoke(clamped)
         }
         if (notify && changed) {
             onPageSelected?.invoke(clamped)
@@ -82,6 +115,7 @@ class TabSwipePager @JvmOverloads constructor(
     }
 
     private fun updateFocusabilityForCurrentPage() {
+        if (lastFocusPage == currentPage && lastFocusChildCount == childCount) return
         for (i in 0 until childCount) {
             val child = getChildAt(i)
             if (child is ViewGroup) {
@@ -92,6 +126,8 @@ class TabSwipePager @JvmOverloads constructor(
                 }
             }
         }
+        lastFocusPage = currentPage
+        lastFocusChildCount = childCount
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -99,28 +135,41 @@ class TabSwipePager @JvmOverloads constructor(
         val h = MeasureSpec.getSize(heightMeasureSpec)
         setMeasuredDimension(w, h)
 
+        val sizeChanged = (w != lastMeasuredWidth || h != lastMeasuredHeight)
         val childWSpec = MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY)
         val childHSpec = MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
         for (i in 0 until childCount) {
-            getChildAt(i).measure(childWSpec, childHSpec)
+            val child = getChildAt(i)
+            if (sizeChanged || child.isLayoutRequested || child.measuredWidth != w || child.measuredHeight != h) {
+                child.measure(childWSpec, childHSpec)
+            }
         }
+        lastMeasuredWidth = w
+        lastMeasuredHeight = h
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         val w = r - l
         val h = b - t
+        val sizeChanged = changed || w != lastLayoutWidth || h != lastLayoutHeight
         for (i in 0 until childCount) {
             val child = getChildAt(i)
             val left = i * w
-            child.layout(left, 0, left + w, h)
+            if (sizeChanged || child.isLayoutRequested || child.left != left || child.right != left + w || child.top != 0 || child.bottom != h) {
+                child.layout(left, 0, left + w, h)
+            }
         }
         updateFocusabilityForCurrentPage()
         if (w > 0 && !isDragging && scroller.isFinished) {
             val expectedX = currentPage * w
-            if (scrollX != expectedX) {
-                scrollTo(expectedX, 0)
+            if (sizeChanged || scrollX != expectedX) {
+                if (scrollX != expectedX) {
+                    scrollTo(expectedX, 0)
+                }
             }
         }
+        lastLayoutWidth = w
+        lastLayoutHeight = h
     }
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
@@ -146,6 +195,7 @@ class TabSwipePager @JvmOverloads constructor(
                 isDragging = !scroller.isFinished
                 if (isDragging) {
                     scroller.abortAnimation()
+                    setScrollState(SCROLL_STATE_DRAGGING)
                 }
                 initVelocityTrackerIfNeeded()
                 velocityTracker?.addMovement(ev)
@@ -161,6 +211,7 @@ class TabSwipePager @JvmOverloads constructor(
 
                 if (abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.2f) {
                     isDragging = true
+                    setScrollState(SCROLL_STATE_DRAGGING)
                     lastTouchX = x
                     parent?.requestDisallowInterceptTouchEvent(true)
                     initVelocityTrackerIfNeeded()
@@ -202,6 +253,7 @@ class TabSwipePager @JvmOverloads constructor(
 
                 if (!isDragging && abs(x - downX) > touchSlop) {
                     isDragging = true
+                    setScrollState(SCROLL_STATE_DRAGGING)
                     parent?.requestDisallowInterceptTouchEvent(true)
                 }
 
@@ -236,6 +288,7 @@ class TabSwipePager @JvmOverloads constructor(
                     setCurrentPage(targetPage, smooth = true, notify = true)
                 } else {
                     resetTouch()
+                    setScrollState(SCROLL_STATE_IDLE)
                 }
             }
         }
@@ -260,6 +313,8 @@ class TabSwipePager @JvmOverloads constructor(
         if (scroller.computeScrollOffset()) {
             scrollTo(scroller.currX, 0)
             postInvalidateOnAnimation()
+        } else if (!isDragging && scrollState == SCROLL_STATE_SETTLING) {
+            setScrollState(SCROLL_STATE_IDLE)
         }
     }
 

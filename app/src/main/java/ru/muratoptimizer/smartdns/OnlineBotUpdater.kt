@@ -1,18 +1,28 @@
 package ru.muratoptimizer.smartdns
 
-import android.content.Context
 import android.util.Base64
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import ru.muratoptimizer.smartdns.dpi.DpiCatalog
+import ru.muratoptimizer.smartdns.dpi.DpiProtocol
 import ru.muratoptimizer.smartdns.dpi.YoutubeVideoProber
+import ru.muratoptimizer.smartdns.vless.VlessCatalog
+import ru.muratoptimizer.smartdns.vless.VlessStateBus
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URI
 import java.net.URLEncoder
+import java.util.Collections
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 data class BotFeedSource(
     val id: String,
@@ -46,8 +56,13 @@ data class FullBotSyncResult(
 )
 
 /**
- * Онлайн-загрузчик актуальных доменов (Gemini Android/Web, Antigravity, OpenAI, Claude)
- * и свежих SmartDNS / DoH / ByeDPI стратегий с поддерживаемых GitHub-репозиториев и пользовательских URL.
+ * Параллельный онлайн-загрузчик актуальных доменов (Gemini, Antigravity, OpenAI, Claude)
+ * и свежих SmartDNS / DoH / DPIOff стратегий с GitHub.
+ *
+ * Исправления производительности:
+ * - Параллельная загрузка всех источников (6–8 потоков, общий лимит 15–18с вместо 2–5 минут).
+ * - Автоматический фолбэк через активный локальный SOCKS5 (VLESS :1095 / DPIOff :1080)
+ *   при замедлении/блокировке GitHub провайдером, с переиспользованием общего OkHttp Dispatcher.
  */
 object OnlineBotUpdater {
 
@@ -55,49 +70,37 @@ object OnlineBotUpdater {
         BotFeedSource(
             id = "v2fly_google_deepmind",
             title = "v2fly: Google Gemini / DeepMind (Android + Web)",
-            urls = listOf(
-                "https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/google-deepmind"
-            ),
+            urls = listOf("https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/google-deepmind"),
             description = "Актуальные домены Gemini, Antigravity, NotebookLM, AI Studio"
         ),
         BotFeedSource(
             id = "itdog_google_ai",
             title = "itdoginfo: Google AI (под РФ + Android Gemini)",
-            urls = listOf(
-                "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/google_ai.lst"
-            ),
+            urls = listOf("https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Services/google_ai.lst"),
             description = "Проверенный РФ-список для приложения Gemini на Android (вкл. geller-pa, speechs3proto2)"
         ),
         BotFeedSource(
             id = "vezlin1_antigravity",
             title = "vezlin1: Antigravity / Cloud Code (под РФ)",
-            urls = listOf(
-                "https://raw.githubusercontent.com/vezlin1/antigravity-bypass-russia/main/configs/xray_routing_rules.json"
-            ),
+            urls = listOf("https://raw.githubusercontent.com/vezlin1/antigravity-bypass-russia/main/configs/xray_routing_rules.json"),
             description = "Актуальные домены Antigravity IDE, Cloud Code и новых эндпоинтов Google AI"
         ),
         BotFeedSource(
             id = "geohide_google_ai",
             title = "GeoHideDNS: Google AI / Gemini / Antigravity",
-            urls = listOf(
-                "https://raw.githubusercontent.com/Internet-Helper/GeoHideDNS/main/lists/domains-google.txt"
-            ),
+            urls = listOf("https://raw.githubusercontent.com/Internet-Helper/GeoHideDNS/main/lists/domains-google.txt"),
             description = "Ежедневно обновляемый список доменов Google AI / Gemini / Antigravity"
         ),
         BotFeedSource(
             id = "v2fly_openai",
             title = "v2fly: OpenAI / ChatGPT / LiveKit",
-            urls = listOf(
-                "https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/openai"
-            ),
+            urls = listOf("https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/openai"),
             description = "Домены ChatGPT, OpenAI API, Sora и голосового режима"
         ),
         BotFeedSource(
             id = "v2fly_anthropic",
             title = "v2fly: Anthropic / Claude",
-            urls = listOf(
-                "https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/anthropic"
-            ),
+            urls = listOf("https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/anthropic"),
             description = "Актуальные домены Claude AI и Anthropic"
         ),
         BotFeedSource(
@@ -211,19 +214,30 @@ object OnlineBotUpdater {
         BotFeedSource(
             id = "hb_ai_xbox",
             title = "HB AI / Xbox SmartDNS (GitHub)",
-            urls = listOf(
-                "https://raw.githubusercontent.com/neiroseti-ai/hb-ai-xbox-dns/main/README.md"
-            ),
+            urls = listOf("https://raw.githubusercontent.com/neiroseti-ai/hb-ai-xbox-dns/main/README.md"),
             description = "Свежие SmartDNS IP и DoH для Gemini, ChatGPT, Claude, Antigravity"
         )
     )
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(7, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .writeTimeout(6, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(7, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
             .followRedirects(true)
+            .connectionPool(ConnectionPool(8, 25, TimeUnit.SECONDS))
+            .build()
+    }
+
+    private val dpiFallbackClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress(DpiProtocol.VPN_PROXY_HOST, DpiProtocol.VPN_PROXY_PORT)))
+            .build()
+    }
+
+    private val vlessFallbackClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", VlessCatalog.LOCAL_VLESS_SOCKS_PORT)))
             .build()
     }
 
@@ -251,28 +265,33 @@ object OnlineBotUpdater {
         if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
             return null
         }
-        return try {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", "PorivNet/2.4")
-                .header("Accept", "text/plain, text/markdown, */*")
-                .get()
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val txt = resp.body?.string().orEmpty()
-                if (txt.isBlank() || txt.trimStart().startsWith("<!DOCTYPE", ignoreCase = true)) null else txt
-            }
-        } catch (e: Exception) {
-            AppSettings.logW("BOT_SYNC", "Ошибка загрузки $url: ${e.message}")
-            null
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "PorivNet/2.10")
+            .header("Accept", "text/plain, text/markdown, application/json, */*")
+            .get()
+            .build()
+
+        val clients = buildList {
+            add(client)
+            if (VlessStateBus.snapshot.running) add(vlessFallbackClient)
+            if (VpnStateBus.isRunning()) add(dpiFallbackClient)
         }
+        for (cli in clients) {
+            try {
+                cli.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val txt = resp.body?.string().orEmpty()
+                    if (txt.isNotBlank() && !txt.trimStart().startsWith("<!DOCTYPE", ignoreCase = true)) {
+                        return txt
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
     }
 
-    /**
-     * Парсит домены из списков v2fly (full:/domain:/regexp:), Clash (DOMAIN-SUFFIX,),
-     * AdGuard (||domain^) и обычных .lst/.txt списков.
-     */
     fun parseDomainsText(raw: String): Set<String> {
         val out = LinkedHashSet<String>()
         for (rawLine in raw.lines()) {
@@ -281,24 +300,19 @@ object OnlineBotUpdater {
             if (line.startsWith("include:", ignoreCase = true) || line.startsWith("regexp:", ignoreCase = true) || line.startsWith("keyword:", ignoreCase = true)) {
                 continue
             }
-            // Убираем inline-комментарии и v2fly-атрибуты (@cn, @ads), а также JSON-обёртки ("domain:...")
             line = line.substringBefore('#').substringBefore(" @").trim()
             line = line.trim('[', ']', '{', '}', ',', '"', '\'', ' ')
             if (line.isEmpty()) continue
 
-            // Clash / Surge формат: DOMAIN-SUFFIX,gemini.google.com
             if (line.contains(',')) {
                 val parts = line.split(',')
                 if (parts.size >= 2 && parts[0].trim().startsWith("DOMAIN", ignoreCase = true)) {
                     line = parts[1].trim()
                 }
             }
-            // v2fly / xray префиксы: full: / domain:
             if (line.startsWith("full:", ignoreCase = true)) line = line.substring(5).trim()
             if (line.startsWith("domain:", ignoreCase = true)) line = line.substring(7).trim()
-            // AdGuard формат: ||example.com^
             if (line.startsWith("||")) line = line.substring(2).substringBefore('^').trim()
-            // DNSmasq / hosts формат: address=/example.com/... или 0.0.0.0 example.com
             if (line.startsWith("address=/", ignoreCase = true)) {
                 line = line.substring(9).substringBefore('/').trim()
             } else if (line.contains(' ') || line.contains('\t')) {
@@ -312,7 +326,6 @@ object OnlineBotUpdater {
 
             val norm = SettingsSnapshot.normalizeDomain(line)
             if (norm.length in 4..120 && domainTokenRegex.matches(norm) && norm !in skippedHosts) {
-                // Не включаем чрезмерно широкие корневые домены и auth-эндпоинты Google (чтобы не ловить лишние /sorry/ на общих релеях)
                 if (norm in setOf(
                         "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com",
                         "clients.google.com", "clients6.google.com", "withgoogle.com",
@@ -359,7 +372,7 @@ object OnlineBotUpdater {
             val b64 = stamp.substringAfter("sdns://").trim()
             val raw = Base64.decode(b64, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
             if (raw.size < 12 || raw[0].toInt() != 0x02) return null
-            var pos = 9 // 1 proto + 8 props
+            var pos = 9
 
             fun readLp(): String {
                 if (pos >= raw.size) return ""
@@ -399,10 +412,6 @@ object OnlineBotUpdater {
         }
     }
 
-    /**
-     * Извлекает рабочие DoH / UDP:53 / Relay IP стратегии из JSON-профилей (QuickDNS),
-     * DNSCrypt (sdns://), списков хостов/hosts, README и пользовательских URL.
-     */
     fun parseSmartDnsStrategiesText(
         raw: String,
         sourceTag: String = "Bot",
@@ -412,7 +421,6 @@ object OnlineBotUpdater {
         val existingDohUrls = DnsCatalog.ALL_PROVIDERS.mapNotNull { it.dohUrl.lowercase().ifEmpty { null } }.toHashSet()
         val trimmed = raw.trimStart()
 
-        // 0. JSON-форматы: объекты ({profiles/providers/servers}) и массивы ([...])
         fun addProviderEntry(
             name: String,
             dohUrls: List<String>,
@@ -550,7 +558,6 @@ object OnlineBotUpdater {
             }
         }
 
-        // 0a. Специальные текстовые форматы: chai_catalog, ai_hosts_health, dnsswitch_presets
         if (sourceTag == "chai_catalog") {
             for (rawLine in raw.lines()) {
                 val ln = rawLine.substringBefore('#').trim()
@@ -599,7 +606,6 @@ object OnlineBotUpdater {
             if (out.isNotEmpty()) return out.values.toList()
         }
 
-        // 0b. DNSCrypt v3 stamps (sdns://)
         if (raw.take(4000).contains("sdns://")) {
             var count = 0
             for (m in sdnsStampRegex.findAll(raw)) {
@@ -628,7 +634,6 @@ object OnlineBotUpdater {
             if (out.isNotEmpty()) return out.values.toList()
         }
 
-        // 1. Построчный разбор: https://...|bootstrap, udp://ip, relay://ip, 0.0.0.0 host, bare host
         var genericCount = 0
         for (rawLine in raw.lines()) {
             val line = rawLine.trim()
@@ -693,7 +698,6 @@ object OnlineBotUpdater {
                 continue
             }
 
-            // Hosts-формат (oneoffdallas: "0.0.0.0 dns.host") или голый домен DoH (crypt0rr: "dns.host")
             val toks = line.split(Regex("\\s+")).filter { it.isNotBlank() }
             var candToken = toks.firstOrNull().orEmpty()
             if ((candToken == "0.0.0.0" || candToken == "127.0.0.1") && toks.size >= 2) {
@@ -723,7 +727,6 @@ object OnlineBotUpdater {
             }
         }
 
-        // 2. Автоизвлечение DoH URL и публичных SmartDNS IPv4 из markdown / README (например hb-ai-xbox-dns)
         for (m in dohUrlRegex.findAll(raw)) {
             val cleanUrl = m.value.trim().trimEnd('.', ',', ';', ')', ']', '`', '"', '\'')
             val host = try { URI(cleanUrl).host?.lowercase() ?: "" } catch (_: Exception) { "" }
@@ -772,9 +775,6 @@ object OnlineBotUpdater {
         sources: List<BotFeedSource> = DOMAIN_BOT_SOURCES,
         customUrl: String? = null
     ): DomainBotSyncResult {
-        val merged = LinkedHashSet<String>()
-        var okCount = 0
-
         if (!customUrl.isNullOrBlank()) {
             val txt = fetchUrlText(customUrl)
                 ?: return DomainBotSyncResult(false, emptySet(), customUrl, 0, "Не удалось скачать список доменов по ссылке")
@@ -785,21 +785,32 @@ object OnlineBotUpdater {
             return DomainBotSyncResult(true, parsed, "URL (${parsed.size} дом.)", 1)
         }
 
-        for (src in sources) {
-            for (u in src.urls) {
-                val txt = fetchUrlText(u) ?: continue
-                val parsed = parseDomainsText(txt)
-                if (parsed.isNotEmpty()) {
-                    merged.addAll(parsed)
-                    okCount++
-                    AppSettings.logI("BOT_SYNC", "Домены [${src.id}]: загружено ${parsed.size}")
-                    break
+        val merged = Collections.synchronizedSet(LinkedHashSet<String>())
+        val okCount = AtomicInteger(0)
+        val pool = Executors.newFixedThreadPool(minOf(6, maxOf(1, sources.size)))
+        try {
+            val tasks = sources.map { src ->
+                Callable {
+                    for (u in src.urls) {
+                        val txt = fetchUrlText(u) ?: continue
+                        val parsed = parseDomainsText(txt)
+                        if (parsed.isNotEmpty()) {
+                            merged.addAll(parsed)
+                            okCount.incrementAndGet()
+                            AppSettings.logI("BOT_SYNC", "Домены [${src.id}]: загружено ${parsed.size}")
+                            break
+                        }
+                    }
                 }
             }
+            pool.invokeAll(tasks, 14, TimeUnit.SECONDS)
+        } finally {
+            pool.shutdownNow()
         }
 
-        return if (merged.isNotEmpty()) {
-            DomainBotSyncResult(true, merged, "Боты ИИ ($okCount ист. · ${merged.size} дом.)", okCount)
+        val snapshot = LinkedHashSet(merged)
+        return if (snapshot.isNotEmpty()) {
+            DomainBotSyncResult(true, snapshot, "Боты ИИ (${okCount.get()} ист. · ${snapshot.size} дом.)", okCount.get())
         } else {
             DomainBotSyncResult(false, emptySet(), "", 0, "Не удалось загрузить домены с GitHub (проверьте интернет)")
         }
@@ -809,9 +820,6 @@ object OnlineBotUpdater {
         sources: List<BotFeedSource> = SMARTDNS_BOT_SOURCES,
         customUrl: String? = null
     ): DnsBotSyncResult {
-        val merged = LinkedHashMap<String, StrategyCandidate>()
-        var okCount = 0
-
         if (!customUrl.isNullOrBlank()) {
             val txt = fetchUrlText(customUrl)
                 ?: return DnsBotSyncResult(false, emptyList(), customUrl, 0, "Не удалось скачать DNS-стратегии по ссылке")
@@ -822,74 +830,117 @@ object OnlineBotUpdater {
             return DnsBotSyncResult(true, parsed, "URL (${parsed.size} DNS)", 1)
         }
 
-        for (src in sources) {
-            for (u in src.urls) {
-                val txt = fetchUrlText(u) ?: continue
-                val parsed = parseSmartDnsStrategiesText(txt, src.id)
-                if (parsed.isNotEmpty()) {
-                    for (cand in parsed) merged.putIfAbsent(cand.id, cand)
-                    okCount++
-                    AppSettings.logI("BOT_SYNC", "SmartDNS [${src.id}]: найдено ${parsed.size} новых DoH")
-                    break
+        val merged = ConcurrentHashMap<String, StrategyCandidate>()
+        val okCount = AtomicInteger(0)
+        val pool = Executors.newFixedThreadPool(minOf(6, maxOf(1, sources.size)))
+        try {
+            val tasks = sources.map { src ->
+                Callable {
+                    for (u in src.urls) {
+                        val txt = fetchUrlText(u) ?: continue
+                        val parsed = parseSmartDnsStrategiesText(txt, src.id)
+                        if (parsed.isNotEmpty()) {
+                            for (cand in parsed) merged.putIfAbsent(cand.id, cand)
+                            okCount.incrementAndGet()
+                            AppSettings.logI("BOT_SYNC", "SmartDNS [${src.id}]: найдено ${parsed.size} новых DoH")
+                            break
+                        }
+                    }
                 }
             }
+            pool.invokeAll(tasks, 15, TimeUnit.SECONDS)
+        } finally {
+            pool.shutdownNow()
         }
 
-        return if (merged.isNotEmpty()) {
-            DnsBotSyncResult(true, merged.values.toList(), "Боты DNS ($okCount ист. · +${merged.size} DoH)", okCount)
+        val list = merged.values.toList()
+        return if (list.isNotEmpty()) {
+            DnsBotSyncResult(true, list, "Боты DNS (${okCount.get()} ист. · +${list.size} DoH)", okCount.get())
         } else {
             DnsBotSyncResult(false, emptyList(), "", 0, "Новых SmartDNS-стратегий не найдено или GitHub недоступен")
         }
     }
 
     fun discoverNewDnsBotSources(): DnsBotSyncResult {
-        val merged = LinkedHashMap<String, StrategyCandidate>()
-        var reposChecked = 0
+        val merged = ConcurrentHashMap<String, StrategyCandidate>()
+        val reposChecked = AtomicInteger(0)
         val queries = listOf("smartdns doh list", "public-doh-servers", "xbox-dns smartdns")
         val candidateFiles = listOf("res/default_profiles.json", "default_profiles.json", "dns.list", "list.txt", "doh.txt")
 
-        for (q in queries) {
-            try {
-                val enc = URLEncoder.encode(q, "UTF-8")
-                val apiUrl = "https://api.github.com/search/repositories?q=$enc&sort=updated&per_page=4"
-                val jsonTxt = fetchUrlText(apiUrl) ?: continue
-                val items = JSONObject(jsonTxt).optJSONArray("items") ?: continue
-                for (i in 0 until items.length()) {
-                    val item = items.optJSONObject(i) ?: continue
-                    val fullName = item.optString("full_name").trim()
-                    val branch = item.optString("default_branch").ifBlank { "main" }
-                    if (fullName.isEmpty()) continue
+        val pool = Executors.newFixedThreadPool(6)
+        try {
+            val repoPairs = Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+            val searchTasks = queries.map { q ->
+                Callable {
+                    try {
+                        val enc = URLEncoder.encode(q, "UTF-8")
+                        val apiUrl = "https://api.github.com/search/repositories?q=$enc&sort=updated&per_page=4"
+                        val jsonTxt = fetchUrlText(apiUrl) ?: return@Callable
+                        val items = JSONObject(jsonTxt).optJSONArray("items") ?: return@Callable
+                        for (i in 0 until items.length()) {
+                            val item = items.optJSONObject(i) ?: continue
+                            val fullName = item.optString("full_name").trim()
+                            val branch = item.optString("default_branch").ifBlank { "main" }
+                            if (fullName.isNotEmpty()) repoPairs.add(fullName to branch)
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            pool.invokeAll(searchTasks, 8, TimeUnit.SECONDS)
+
+            val uniqueRepos = repoPairs.distinctBy { it.first.lowercase() }.take(10)
+            val fetchTasks = uniqueRepos.map { (fullName, branch) ->
+                Callable {
                     for (fn in candidateFiles) {
                         val rawUrl = "https://raw.githubusercontent.com/$fullName/$branch/$fn"
                         val txt = fetchUrlText(rawUrl) ?: continue
                         val parsed = parseSmartDnsStrategiesText(txt, fullName.substringAfter('/'), maxGeneric = 15)
                         if (parsed.isNotEmpty()) {
-                            reposChecked++
+                            reposChecked.incrementAndGet()
                             for (cand in parsed) merged.putIfAbsent(cand.id, cand)
                             break
                         }
                     }
                 }
-            } catch (_: Exception) {
             }
+            if (fetchTasks.isNotEmpty()) {
+                pool.invokeAll(fetchTasks, 12, TimeUnit.SECONDS)
+            }
+        } finally {
+            pool.shutdownNow()
         }
-        return if (merged.isNotEmpty()) {
-            DnsBotSyncResult(true, merged.values.toList(), "GitHub поиск ($reposChecked реп. · +${merged.size} DNS)", reposChecked)
+
+        val list = merged.values.toList()
+        return if (list.isNotEmpty()) {
+            DnsBotSyncResult(true, list, "GitHub поиск (${reposChecked.get()} реп. · +${list.size} DNS)", reposChecked.get())
         } else {
             DnsBotSyncResult(false, emptyList(), "", 0, "Новых DNS-репозиториев на GitHub не найдено")
         }
     }
 
     fun downloadAllFromBots(): FullBotSyncResult {
-        val domRes = downloadAiDomains(DOMAIN_BOT_SOURCES, null)
-        val dnsRes = downloadSmartDnsStrategies(SMARTDNS_BOT_SOURCES, null)
-        val dpiRes = YoutubeVideoProber.downloadStrategiesFromGithub(DpiCatalog.GITHUB_STRATEGY_SOURCES, null)
-        return FullBotSyncResult(
-            domainsResult = domRes,
-            dnsResult = dnsRes,
-            dpiStrategies = if (dpiRes.ok) dpiRes.strategies else emptyList(),
-            dpiSourceLabel = dpiRes.sourceLabel,
-            dpiError = if (dpiRes.ok) "" else dpiRes.error
-        )
+        val pool = Executors.newFixedThreadPool(3)
+        return try {
+            val fDom = pool.submit(Callable { downloadAiDomains(DOMAIN_BOT_SOURCES, null) })
+            val fDns = pool.submit(Callable { downloadSmartDnsStrategies(SMARTDNS_BOT_SOURCES, null) })
+            val fDpi = pool.submit(Callable { YoutubeVideoProber.downloadStrategiesFromGithub(DpiCatalog.GITHUB_STRATEGY_SOURCES, null) })
+
+            val domRes = try { fDom.get(18, TimeUnit.SECONDS) } catch (_: Exception) { DomainBotSyncResult(false, emptySet(), "", 0, "таймаут") }
+            val dnsRes = try { fDns.get(18, TimeUnit.SECONDS) } catch (_: Exception) { DnsBotSyncResult(false, emptyList(), "", 0, "таймаут") }
+            val dpiRes = try { fDpi.get(18, TimeUnit.SECONDS) } catch (_: Exception) {
+                ru.muratoptimizer.smartdns.dpi.GithubStrategiesDownloadResult(false, emptyList(), 0, "", "таймаут")
+            }
+
+            FullBotSyncResult(
+                domainsResult = domRes,
+                dnsResult = dnsRes,
+                dpiStrategies = if (dpiRes.ok) dpiRes.strategies else emptyList(),
+                dpiSourceLabel = dpiRes.sourceLabel,
+                dpiError = if (dpiRes.ok) "" else dpiRes.error
+            )
+        } finally {
+            pool.shutdownNow()
+        }
     }
 }

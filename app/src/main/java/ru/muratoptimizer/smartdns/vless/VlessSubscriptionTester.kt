@@ -1,16 +1,23 @@
 package ru.muratoptimizer.smartdns.vless
 
 import android.content.Context
+import android.os.Build
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import ru.muratoptimizer.smartdns.AppSettings
+import ru.muratoptimizer.smartdns.VpnStateBus
 import ru.muratoptimizer.smartdns.WifiProfileMonitor
+import ru.muratoptimizer.smartdns.dpi.DpiProtocol
 import java.io.DataInputStream
 import java.io.File
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -39,22 +46,40 @@ data class VlessScanSummary(
     val elapsedMs: Long
 )
 
+/**
+ * Быстрый и устойчивый загрузчик/тестер подписок БС/VLESS.
+ *
+ * Исправления производительности и точности сканирования:
+ * - Параллельная загрузка CIDR/SNI hxehex вместе с подписками + авто-фолбэк через
+ *   локальный SOCKS5 (DPIOff :1080 / Xray :1095) если GitHub зарезан провайдером.
+ * - Оптимальный пул TCP-пинга (24 потока вместо 48) + предварительный резолв
+ *   доменов узлов через Android Network (работает на IPv6-only / 464XLAT LTE!).
+ * - Батчи Xray по 16 узлов (вместо 24) с общим окном 18с — меньше ложных таймаутов,
+ *   синхронное завершение временного Xray без зомби-процессов на портах 11100+.
+ */
 object VlessSubscriptionTester {
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(7, TimeUnit.SECONDS)
-            .readTimeout(11, TimeUnit.SECONDS)
-            .writeTimeout(6, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(9, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
     }
 
-    /**
-     * ТОЛЬКО загрузка свежих списков из интернета (подходит для Wi-Fi / открытой сети).
-     * Сохраняет все узлы в офлайн-кэш и мягко дописывает новые в хвост резерва
-     * БЕЗ переключения текущего активного узла.
-     */
+    private val dpiSocksHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress(DpiProtocol.VPN_PROXY_HOST, DpiProtocol.VPN_PROXY_PORT)))
+            .build()
+    }
+
+    private val vlessSocksHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", VlessCatalog.LOCAL_VLESS_SOCKS_PORT)))
+            .build()
+    }
+
     fun downloadListsOnly(
         context: Context,
         sources: List<VlessSubSource>,
@@ -69,22 +94,34 @@ object VlessSubscriptionTester {
         val filteredSources = VlessCatalog.sourcesForOperator(sources, operator)
         val enabledCnt = filteredSources.size
 
-        // Параллельно подтягиваем актуальную базу белых CIDR-подсетей и SNI от hxehex (если доступен GitHub)
-        try {
-            val cidrTxt = fetchSingleSource(WhitelistCidrCache.HXEHEX_CIDR_URL)
-            val sniTxt = fetchSingleSource(WhitelistCidrCache.HXEHEX_SNI_URL)
-            if (!cidrTxt.isNullOrBlank() || !sniTxt.isNullOrBlank()) {
-                WhitelistCidrCache.updateFromRaw(context, cidrTxt, sniTxt)
+        // Параллельно обновляем базу белых CIDR и SNI от hxehex, не тормозя старт загрузки подписок
+        val auxPool = Executors.newFixedThreadPool(2)
+        val cidrFuture = auxPool.submit(Callable {
+            if (cancelFlag.get()) null else fetchSingleSource(WhitelistCidrCache.HXEHEX_CIDR_URL)
+        })
+        val sniFuture = auxPool.submit(Callable {
+            if (cancelFlag.get()) null else fetchSingleSource(WhitelistCidrCache.HXEHEX_SNI_URL)
+        })
+
+        val (deduped, rawCount, okSources) = try {
+            fetchAllSubscriptions(
+                sources = filteredSources,
+                excludeRuNodes = excludeRuNodes,
+                cancelFlag = cancelFlag,
+                onProgress = onProgress
+            )
+        } finally {
+            try {
+                val cidrTxt = try { cidrFuture.get(2, TimeUnit.SECONDS) } catch (_: Exception) { null }
+                val sniTxt = try { sniFuture.get(2, TimeUnit.SECONDS) } catch (_: Exception) { null }
+                if (!cidrTxt.isNullOrBlank() || !sniTxt.isNullOrBlank()) {
+                    WhitelistCidrCache.updateFromRaw(context, cidrTxt, sniTxt)
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
+            auxPool.shutdownNow()
         }
 
-        val (deduped, rawCount, okSources) = fetchAllSubscriptions(
-            sources = filteredSources,
-            excludeRuNodes = excludeRuNodes,
-            cancelFlag = cancelFlag,
-            onProgress = onProgress
-        )
         if (deduped.isEmpty() || cancelFlag.get()) {
             return VlessDownloadSummary(
                 downloadedRaw = rawCount,
@@ -120,11 +157,6 @@ object VlessSubscriptionTester {
         )
     }
 
-    /**
-     * ТОЛЬКО проверка пинга и реальный тест Xray по локально сохранённым спискам
-     * (НЕ обращается к GitHub — полноценно работает на мобильной сети с белыми списками!).
-     * Возвращает ВСЕ пингующие/рабочие узлы в порядке убывания рейтинга (или пинга).
-     */
     fun testLocalNodesOnly(
         context: Context,
         preferMobileReality: Boolean,
@@ -153,31 +185,39 @@ object VlessSubscriptionTester {
             return VlessScanSummary(0, 0, 0, emptyList(), false, 0, 0, System.currentTimeMillis() - tStart)
         }
 
-        val orderedCandidates = prioritizeCandidatesForScan(deduped, preferMobileReality, operator, maxPerEndpoint = 4, maxTotal = 1200)
+        val orderedCandidates = prioritizeCandidatesForScan(
+            nodes = deduped,
+            preferMobileReality = preferMobileReality,
+            operator = operator,
+            maxPerEndpoint = 3,
+            maxTotal = 800
+        )
 
-        // Этап 1: Быстрый параллельный TCP-пинг (48 потоков) — прямо на текущей мобильной сети!
+        // Этап 1: Параллельный TCP-пинг (24 потока, ранний стоп при наборе 240 живых)
         val tcpWorking = Collections.synchronizedList(mutableListOf<VlessNode>())
         val tcpDone = AtomicInteger(0)
         val tcpTotal = orderedCandidates.size
+        val earlyTcpLimit = 240
         onProgress?.invoke(3, 100, "Этап 1/2: TCP-пинг $tcpTotal узлов из локального кэша…")
 
-        val tcpPool = Executors.newFixedThreadPool(48)
+        val underNet = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
+        val tcpPool = Executors.newFixedThreadPool(24)
         try {
             val tasks = orderedCandidates.map { cand ->
                 Callable {
-                    if (cancelFlag.get()) return@Callable
-                    val tcpMs = probeTcpPing(cand.host, cand.port, timeoutMs = 1700)
+                    if (cancelFlag.get() || tcpWorking.size >= earlyTcpLimit) return@Callable
+                    val tcpMs = probeTcpPing(underNet, cand.host, cand.port, timeoutMs = 1300)
                     if (tcpMs > 0) {
                         tcpWorking.add(cand.copy(tcpPingMs = tcpMs, lastCheckedMs = System.currentTimeMillis()))
                     }
                     val d = tcpDone.incrementAndGet()
-                    if (d % 15 == 0 || d == tcpTotal) {
-                        val pct = 3 + (d * 42 / maxOf(1, tcpTotal))
-                        onProgress?.invoke(pct, 100, "TCP-пинг: $d/$tcpTotal · откликнулось: ${tcpWorking.size}")
+                    if (d % 16 == 0 || d == tcpTotal || tcpWorking.size >= earlyTcpLimit) {
+                        val pct = 3 + (d * 40 / maxOf(1, tcpTotal))
+                        onProgress?.invoke(pct.coerceAtMost(44), 100, "TCP-пинг: $d/$tcpTotal · откликнулось: ${tcpWorking.size}")
                     }
                 }
             }
-            tcpPool.invokeAll(tasks, 45, TimeUnit.SECONDS)
+            tcpPool.invokeAll(tasks, 32, TimeUnit.SECONDS)
         } finally {
             tcpPool.shutdownNow()
         }
@@ -195,21 +235,21 @@ object VlessSubscriptionTester {
         if (xrayBin == null) {
             val fallbackList = tcpSorted.map { n ->
                 val okNode = n.copy(ok = true, targetDetails = "TCP ${n.tcpPingMs}мс (без Xray)")
-                okNode.copy(score = VlessCatalog.computeScore(okNode, preferMobileReality))
+                okNode.copy(score = VlessCatalog.computeScore(okNode, preferMobileReality, operator))
             }
             val finalSorted = VlessCatalog.sortPool(fallbackList, sortMode, preferMobileReality, operator)
             onProgress?.invoke(100, 100, "Готово (TCP): ${finalSorted.size} пингующих узлов (libxray.so не найдено)")
             return VlessScanSummary(deduped.size, deduped.size, tcpSorted.size, finalSorted, false, 0, 0, System.currentTimeMillis() - tStart)
         }
 
-        // Этап 2: Реальный пакетный Xray-тест по 24 узла (Web + YouTube + Gemini + Telegram)
+        // Этап 2: Реальный пакетный Xray-тест по 16 узлов (Web + 24КБ + Gemini + YouTube + Telegram)
         val realWorking = Collections.synchronizedList(mutableListOf<VlessNode>())
-        val toVerify = tcpSorted.take(480)
-        val batchSize = 24
+        val toVerify = tcpSorted.take(240)
+        val batchSize = 16
         val verifiedDone = AtomicInteger(0)
         val totalToVerify = toVerify.size
 
-        onProgress?.invoke(46, 100, "Этап 2/2: Реальный тест Xray ($totalToVerify узлов: Web + YT + Gemini + TG)…")
+        onProgress?.invoke(46, 100, "Этап 2/2: Реальный тест Xray ($totalToVerify узлов: Web + 24КБ + Gemini + YT + TG)…")
 
         var offset = 0
         while (offset < totalToVerify && !cancelFlag.get()) {
@@ -229,14 +269,12 @@ object VlessSubscriptionTester {
             offset = end
         }
 
-        // Собираем полный резерв: сначала все Xray-проверенные узлы, а если сеть отрезала тест,
-        // оставляем TCP-пингующие как резервный список (чтобы Watchdog мог их пробовать).
         val resultPool: List<VlessNode> = if (realWorking.isNotEmpty()) {
             VlessCatalog.sortPool(realWorking, sortMode, preferMobileReality, operator)
         } else {
             val tcpFallback = tcpSorted.map { n ->
                 val okNode = n.copy(ok = true, targetDetails = "TCP ${n.tcpPingMs}мс (fallback)")
-                okNode.copy(score = VlessCatalog.computeScore(okNode, preferMobileReality))
+                okNode.copy(score = VlessCatalog.computeScore(okNode, preferMobileReality, operator))
             }
             VlessCatalog.sortPool(tcpFallback, sortMode, preferMobileReality, operator)
         }
@@ -325,21 +363,31 @@ object VlessSubscriptionTester {
         ) {
             return url
         }
-        return try {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", "v2rayNG/1.9.16 (PorivNet)")
-                .header("Accept", "*/*")
-                .get()
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val body = resp.body?.string().orEmpty()
-                if (body.isBlank() || body.trimStart().startsWith("<!DOCTYPE", ignoreCase = true)) null else body
-            }
-        } catch (_: Exception) {
-            null
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "v2rayNG/1.9.16 (PorivNet)")
+            .header("Accept", "*/*")
+            .get()
+            .build()
+
+        val clients = buildList {
+            add(httpClient)
+            if (VlessStateBus.snapshot.running) add(vlessSocksHttpClient)
+            if (VpnStateBus.isRunning()) add(dpiSocksHttpClient)
         }
+        for (cli in clients) {
+            try {
+                cli.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val body = resp.body?.string().orEmpty()
+                    if (body.isNotBlank() && !body.trimStart().startsWith("<!DOCTYPE", ignoreCase = true)) {
+                        return body
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
     }
 
     private fun prioritizeCandidatesForScan(
@@ -374,6 +422,33 @@ object VlessSubscriptionTester {
         return selected
     }
 
+    private fun preResolveBatchHosts(context: Context, batch: List<VlessNode>): Map<String, String> {
+        val domains = batch.map { it.host.trim() }
+            .filter { it.isNotEmpty() && !VlessCatalog.isIpv4(it) && !it.contains(':') }
+            .distinct()
+        if (domains.isEmpty()) return emptyMap()
+
+        val net = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
+        val resolved = ConcurrentHashMap<String, String>()
+        val ex = Executors.newFixedThreadPool(minOf(8, domains.size))
+        try {
+            val tasks = domains.map { dom ->
+                Callable {
+                    try {
+                        val addrs = if (net != null) net.getAllByName(dom) else InetAddress.getAllByName(dom)
+                        val ip = addrs.filterIsInstance<Inet4Address>().firstOrNull()?.hostAddress.orEmpty()
+                        if (ip.isNotEmpty()) resolved[dom] = ip
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            ex.invokeAll(tasks, 2500L, TimeUnit.MILLISECONDS)
+        } finally {
+            ex.shutdownNow()
+        }
+        return resolved
+    }
+
     private fun testBatchWithXray(
         context: Context,
         xrayBin: File,
@@ -387,7 +462,16 @@ object VlessSubscriptionTester {
         val cfgFile = File(context.cacheDir, "xray_batch_test.json")
         var proc: Process? = null
         try {
-            cfgFile.writeText(VlessCatalog.buildBatchTestConfigJson(batch, VlessCatalog.BATCH_TEST_BASE_PORT, WifiProfileMonitor.getUnderlyingIpv4DnsServers(context)))
+            val sysDns = WifiProfileMonitor.getUnderlyingIpv4DnsServers(context)
+            val preResolved = preResolveBatchHosts(context, batch)
+            cfgFile.writeText(
+                VlessCatalog.buildBatchTestConfigJson(
+                    nodes = batch,
+                    basePort = VlessCatalog.BATCH_TEST_BASE_PORT,
+                    systemDnsIps = sysDns,
+                    preResolvedHosts = preResolved
+                )
+            )
             val pb = ProcessBuilder(xrayBin.absolutePath, "run", "-c", cfgFile.absolutePath)
             pb.directory(context.cacheDir)
             pb.redirectErrorStream(true)
@@ -415,12 +499,12 @@ object VlessSubscriptionTester {
                 } catch (_: Exception) {
                 }
                 if (ready) break
-                try { Thread.sleep(50L) } catch (_: InterruptedException) { break }
+                try { Thread.sleep(45L) } catch (_: InterruptedException) { break }
             }
             if (!ready || cancelFlag.get()) return emptyList()
 
             val results = Collections.synchronizedList(mutableListOf<VlessNode>())
-            val ex = Executors.newFixedThreadPool(minOf(24, batch.size))
+            val ex = Executors.newFixedThreadPool(minOf(16, batch.size))
             try {
                 val tasks = batch.mapIndexed { idx, node ->
                     Callable {
@@ -430,7 +514,7 @@ object VlessSubscriptionTester {
                         if (tested.ok) results.add(tested)
                     }
                 }
-                ex.invokeAll(tasks, 15, TimeUnit.SECONDS)
+                ex.invokeAll(tasks, 18, TimeUnit.SECONDS)
             } finally {
                 ex.shutdownNow()
             }
@@ -442,8 +526,11 @@ object VlessSubscriptionTester {
             if (proc != null) {
                 try { proc.destroy() } catch (_: Exception) {}
                 try {
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O && proc.isAlive) {
-                        proc.destroyForcibly()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        if (!proc.waitFor(300L, TimeUnit.MILLISECONDS) && proc.isAlive) {
+                            proc.destroyForcibly()
+                            proc.waitFor(300L, TimeUnit.MILLISECONDS)
+                        }
                     }
                 } catch (_: Exception) {}
             }
@@ -457,12 +544,12 @@ object VlessSubscriptionTester {
         excludeRuNodes: Boolean,
         operator: MobileOperatorProfile
     ): VlessNode {
-        // 1. Базовая проверка реального HTTP + определение страны выхода через cloudflare.com/cdn-cgi/trace
-        val (tracePing, exitCc) = probeCloudflareTraceViaSocks5(localSocksPort, timeoutMs = 3200)
+        // 1. Базовая проверка HTTP + страна выхода через cloudflare.com/cdn-cgi/trace
+        val (tracePing, exitCc) = probeCloudflareTraceViaSocks5(localSocksPort, timeoutMs = 2600)
         val webPing = if (tracePing > 0) {
             tracePing
         } else {
-            httpsProbeViaSocks5(localSocksPort, "www.gstatic.com", "/generate_204", timeoutMs = 3000, checkGeoblock = false)
+            httpsProbeViaSocks5(localSocksPort, "www.gstatic.com", "/generate_204", timeoutMs = 2500, checkGeoblock = false)
         }
         if (webPing <= 0) {
             return node.copy(ok = false, realPingMs = 9999, passedTargets = 0, totalTargets = 5)
@@ -472,24 +559,24 @@ object VlessSubscriptionTester {
             return node.copy(ok = false, realPingMs = 9999, passedTargets = 0, totalTargets = 5, exitCountry = exitCc)
         }
 
-        // 2. Реальная передача данных > 16 КБ (отсеивает зависания после TLS-рукопожатия и 16КБ-троттлинг!)
-        val dataBytes = probeRealPayloadViaSocks5(localSocksPort, timeoutMs = 3600)
+        // 2. Реальная передача данных > 16 КБ (отсекает 16КБ-троттлинг ТСПУ)
+        val dataBytes = probeRealPayloadViaSocks5(localSocksPort, timeoutMs = 3000)
         val dataOk = dataBytes >= 18_000
 
-        // 3. Проверка Gemini (реальный HTTP GET + проверка геоблока; если выход RU/BY — сразу false!)
+        // 3. Проверка Gemini (реальный HTTP GET + геоблок)
         val gemPing = if (!isRuExit) {
-            httpsProbeViaSocks5(localSocksPort, "gemini.google.com", "/app", timeoutMs = 3400, checkGeoblock = true)
+            httpsProbeViaSocks5(localSocksPort, "gemini.google.com", "/app", timeoutMs = 2800, checkGeoblock = true)
         } else -1
         val geminiOk = gemPing > 0
 
         // 4. YouTube (реальный HTTP 204/200)
-        val ytPing = httpsProbeViaSocks5(localSocksPort, "www.youtube.com", "/generate_204", timeoutMs = 2800, checkGeoblock = false)
+        val ytPing = httpsProbeViaSocks5(localSocksPort, "www.youtube.com", "/generate_204", timeoutMs = 2200, checkGeoblock = false)
 
-        // 5. Telegram (реальный HTTP GET на telegram.org или fallback DC4 TLS)
-        val tgHttp = httpsProbeViaSocks5(localSocksPort, "telegram.org", "/", timeoutMs = 2600, checkGeoblock = false)
-        val tgPing = if (tgHttp > 0) tgHttp else tlsOnlyProbeViaSocks5(localSocksPort, "149.154.167.99", 443, sniHost = "web.telegram.org", timeoutMs = 2400)
+        // 5. Telegram (HTTP GET на telegram.org или fallback DC4 TLS)
+        val tgHttp = httpsProbeViaSocks5(localSocksPort, "telegram.org", "/", timeoutMs = 2200, checkGeoblock = false)
+        val tgPing = if (tgHttp > 0) tgHttp else tlsOnlyProbeViaSocks5(localSocksPort, "149.154.167.99", 443, sniHost = "web.telegram.org", timeoutMs = 2000)
 
-        var passed = 1 // Web HTTP OK
+        var passed = 1
         val details = buildList {
             val ccTag = if (exitCc.isNotEmpty()) "[$exitCc] " else ""
             add("${ccTag}Web✓(${webPing}мс)")
@@ -513,11 +600,17 @@ object VlessSubscriptionTester {
         return updated.copy(score = VlessCatalog.computeScore(updated, preferMobileReality, operator))
     }
 
-    private fun probeTcpPing(host: String, port: Int, timeoutMs: Int): Int {
+    private fun probeTcpPing(net: android.net.Network?, host: String, port: Int, timeoutMs: Int): Int {
         val t0 = System.nanoTime()
         return try {
-            Socket().use { s ->
-                s.connect(InetSocketAddress(host, port), timeoutMs)
+            val addr = if (net != null && !VlessCatalog.isIpv4(host) && !host.contains(':')) {
+                net.getAllByName(host).firstOrNull { it is Inet4Address } ?: InetAddress.getByName(host)
+            } else {
+                InetAddress.getByName(host)
+            }
+            val sock = if (net != null) net.socketFactory.createSocket() else Socket()
+            sock.use { s ->
+                s.connect(InetSocketAddress(addr, port), timeoutMs)
                 maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
             }
         } catch (_: Exception) {
@@ -525,10 +618,6 @@ object VlessSubscriptionTester {
         }
     }
 
-    /**
-     * Запрос https://cloudflare.com/cdn-cgi/trace:
-     * подтверждает реальный HTTP-обмен телом ответа и возвращает (rttMs, countryCode например "DE"/"NL"/"RU").
-     */
     private fun probeCloudflareTraceViaSocks5(socksPort: Int, timeoutMs: Int): Pair<Int, String> {
         val t0 = System.nanoTime()
         var raw: Socket? = null
@@ -574,11 +663,6 @@ object VlessSubscriptionTester {
         }
     }
 
-    /**
-     * Реальная закачка 24 КБ тела HTTP-ответа (speed.cloudflare.com/__down?bytes=24576,
-     * запасной вариант — www.google.com/robots.txt / www.youtube.com/robots.txt).
-     * Пробивает 16 КБ-порог DPI и гарантирует, что соединение не висит после TLS-рукопожатия.
-     */
     private fun probeRealPayloadViaSocks5(socksPort: Int, timeoutMs: Int): Int {
         val cfBytes = downloadHttpBodyBytesViaSocks5(
             socksPort = socksPort,
@@ -588,15 +672,14 @@ object VlessSubscriptionTester {
             timeoutMs = timeoutMs
         )
         if (cfBytes >= 18_000) return cfBytes
-        // Фолбэк если speed.cloudflare.com заблокирован на стороне выхода: читаем реальный HTML/robots
         val ytBytes = downloadHttpBodyBytesViaSocks5(
             socksPort = socksPort,
             targetHost = "www.youtube.com",
             path = "/robots.txt",
             minNeededBytes = 1024,
-            timeoutMs = minOf(timeoutMs, 2600)
+            timeoutMs = minOf(timeoutMs, 2200)
         )
-        if (ytBytes >= 512) return 18_500 // подтверждённый реальный HTTP-контент
+        if (ytBytes >= 512) return 18_500
         return maxOf(cfBytes, ytBytes)
     }
 
@@ -748,7 +831,7 @@ object VlessSubscriptionTester {
         val s = Socket()
         return try {
             s.tcpNoDelay = true
-            s.connect(InetSocketAddress("127.0.0.1", socksPort), minOf(1500, timeoutMs))
+            s.connect(InetSocketAddress("127.0.0.1", socksPort), minOf(1200, timeoutMs))
             s.soTimeout = timeoutMs
             val out = s.getOutputStream()
             val inp = DataInputStream(s.getInputStream())

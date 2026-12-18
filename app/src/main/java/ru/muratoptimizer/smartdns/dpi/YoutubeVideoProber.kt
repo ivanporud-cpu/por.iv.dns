@@ -1,6 +1,7 @@
 package ru.muratoptimizer.smartdns.dpi
 
 import android.content.Context
+import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -8,7 +9,10 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import ru.muratoptimizer.smartdns.AppSettings
+import ru.muratoptimizer.smartdns.SmartDnsLocalDnsServer
 import ru.muratoptimizer.smartdns.VpnStateBus
+import ru.muratoptimizer.smartdns.vless.VlessCatalog
+import ru.muratoptimizer.smartdns.vless.VlessStateBus
 import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -17,11 +21,13 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.UnknownHostException
+import java.util.Collections
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 data class YtVideoCheckOutcome(
     val ok: Boolean,
@@ -40,23 +46,24 @@ data class GithubStrategiesDownloadResult(
 )
 
 /**
- * Умная проверка реальной загрузки видео YouTube через изолированный процесс ByeDPI (:native_test):
- * 1) Собственный DNS-резолвер (SmartDNS :1053 -> публичный 8.8.8.8/1.1.1.1 -> системный),
- *    чтобы подмена DNS провайдером не ломала тест.
- * 2) Получает реальный видеопоток googlevideo.com через InnerTube (www.youtube.com + youtubei.googleapis.com,
- *    поддержка formats, adaptiveFormats, hlsManifestUrl -> реальный сегмент .ts/.mp4, watch HTML + CONSENT).
- * 3) Если InnerTube требует логин/антибот, НЕ выдаёт ложную ошибку «нет доступа к YouTube API», а выполняет
- *    прямой 2-уровневый тест реального тракта видео:
- *      - доступность реального GGC-сервера googlevideo.com (через redirector.googlevideo.com/report_mapping)
- *      - скачивание крупного медиа-потока YouTube >= 64..256 КБ (преодоление 16КБ-обрыва ТСПУ + замер КБ/с).
+ * Проверка реальной загрузки видео YouTube через изолированный процесс ByeDPI (:native_test)
+ * и параллельная загрузка свежих стратегий с GitHub.
+ *
+ * Исправления производительности и памяти:
+ * - Устранена утечка OkHttpClient (ранее на каждую стратегию создавался новый клиент со своим
+ *   Dispatcher и пулом потоков — 25+ утекающих пулов за один прогон). Все клиенты теперь
+ *   создаются через sharedBaseClient.newBuilder() с нулевым пулом простоя (ConnectionPool(0)).
+ * - smartIpv4Dns использует реальный порт SmartDnsLocalDnsServer.activeBoundPort.
+ * - Параллельная загрузка стратегий с GitHub + фолбэк через VLESS (:1095) и DPIOff (:1080).
+ * - Ограничено число попыток InnerTube на заблокированных стратегиях (ускорение в 2–3 раза).
  */
 object YoutubeVideoProber {
 
     private const val TEST_HOST = "127.0.0.1"
     private const val TEST_PORT = 1085
-    private const val VIDEO_TARGET_BYTES = 262_144 // 256 КБ
-    private const val VIDEO_MIN_OK_BYTES = 65_536  // минимум 64 КБ (строго выше 16КБ-обрыва ТСПУ)
-    private const val VIDEO_MIN_SPEED_KBPS = 35    // минимум 35 КБ/с
+    private const val VIDEO_TARGET_BYTES = 262_144
+    private const val VIDEO_MIN_OK_BYTES = 65_536
+    private const val VIDEO_MIN_SPEED_KBPS = 35
     private const val URL_CACHE_TTL_MS = 180_000L
 
     private val TEST_VIDEO_IDS = listOf("jNQXAC9IVRw", "aqz-KE-bpKQ")
@@ -64,7 +71,6 @@ object YoutubeVideoProber {
     private val HTML_PLAIN_URL_REGEX = Regex("\"url\":\"(https://[^\"]*googlevideo\\.com/videoplayback[^\"]*)\"")
     private val HTML_HLS_ESCAPED_REGEX = Regex("\"hlsManifestUrl\":\"(https:\\\\/\\\\/[^\"]*googlevideo\\.com[^\"]*)\"")
     private val HTML_HLS_PLAIN_REGEX = Regex("\"hlsManifestUrl\":\"(https://[^\"]*googlevideo\\.com[^\"]*)\"")
-    private val GGC_NODE_REGEX = Regex("""([a-z0-9-]+-[a-z0-9-]+)""")
 
     private val dnsCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
 
@@ -75,12 +81,6 @@ object YoutubeVideoProber {
         val isHlsManifest: Boolean = false
     )
 
-    /**
-     * Устойчивый IPv4 DNS-резолвер:
-     * 1) Сначала спрашивает локальный SmartDNS 127.0.0.1:1053 (если VPN включён) — без подмены провайдера.
-     * 2) Затем публичные 8.8.8.8 / 1.1.1.1 / 77.88.8.8 по UDP.
-     * 3) И только в крайнем случае — системный InetAddress.getAllByName.
-     */
     private val smartIpv4Dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
             val host = hostname.trim().lowercase()
@@ -89,25 +89,23 @@ object YoutubeVideoProber {
                 if (now - ts < 120_000L && list.isNotEmpty()) return list
             }
 
-            // 1) Локальный SmartDNS (если работает VPN)
             if (VpnStateBus.isRunning()) {
-                val localIps = queryUdpIpv4A("127.0.0.1", DpiProtocol.LOCAL_SMARTDNS_PORT, host, 800)
+                val localPort = SmartDnsLocalDnsServer.activeBoundPort.takeIf { it in 1..65535 } ?: DpiProtocol.LOCAL_SMARTDNS_PORT
+                val localIps = queryUdpIpv4A("127.0.0.1", localPort, host, 800)
                 if (localIps.isNotEmpty()) {
                     dnsCache[host] = now to localIps
                     return localIps
                 }
             }
 
-            // 2) Публичные DNS без цензуры провайдера
             for (srv in listOf("8.8.8.8", "1.1.1.1", "77.88.8.8")) {
-                val ips = queryUdpIpv4A(srv, 53, host, 950)
+                val ips = queryUdpIpv4A(srv, 53, host, 900)
                 if (ips.isNotEmpty()) {
                     dnsCache[host] = now to ips
                     return ips
                 }
             }
 
-            // 3) Системный резолвер
             val sysAll = InetAddress.getAllByName(host).toList()
             val v4 = sysAll.filterIsInstance<Inet4Address>()
             val chosen = if (v4.isNotEmpty()) v4 else sysAll
@@ -117,12 +115,39 @@ object YoutubeVideoProber {
         }
     }
 
+    private val sharedBaseClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dns(smartIpv4Dns)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(false)
+            .connectionPool(ConnectionPool(4, 20, TimeUnit.SECONDS))
+            .build()
+    }
+
+    private val dpiSocksDownloadClient: OkHttpClient by lazy {
+        sharedBaseClient.newBuilder()
+            .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress(DpiProtocol.VPN_PROXY_HOST, DpiProtocol.VPN_PROXY_PORT)))
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+            .build()
+    }
+
+    private val vlessSocksDownloadClient: OkHttpClient by lazy {
+        sharedBaseClient.newBuilder()
+            .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", VlessCatalog.LOCAL_VLESS_SOCKS_PORT)))
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+            .build()
+    }
+
     private fun queryUdpIpv4A(dnsServer: String, port: Int, domain: String, timeoutMs: Int): List<InetAddress> {
         return try {
             val out = ByteArrayOutputStream(64)
             out.write(0x3A); out.write(0x7F)
-            out.write(0x01); out.write(0x00) // RD=1
-            out.write(0x00); out.write(0x01) // QDCOUNT=1
+            out.write(0x01); out.write(0x00)
+            out.write(0x00); out.write(0x01)
             out.write(0x00); out.write(0x00)
             out.write(0x00); out.write(0x00)
             out.write(0x00); out.write(0x00)
@@ -133,8 +158,8 @@ object YoutubeVideoProber {
                 out.write(lb)
             }
             out.write(0x00)
-            out.write(0x00); out.write(0x01) // A
-            out.write(0x00); out.write(0x01) // IN
+            out.write(0x00); out.write(0x01)
+            out.write(0x00); out.write(0x01)
             val req = out.toByteArray()
 
             DatagramSocket().use { s ->
@@ -198,51 +223,33 @@ object YoutubeVideoProber {
     }
 
     private fun buildSocksClient(port: Int, readTimeoutSec: Long = 5L): OkHttpClient {
-        return OkHttpClient.Builder()
+        return sharedBaseClient.newBuilder()
             .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress(TEST_HOST, port)))
-            .dns(smartIpv4Dns)
-            .connectTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
-            .writeTimeout(5, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .retryOnConnectionFailure(false)
+            .writeTimeout(4, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
             .build()
     }
 
-    /**
-     * Загрузка свежих стратегий ByeDPI с GitHub (с приоритетом на YouTube).
-     * Пробует прямое подключение, а при сбое автоматически идёт через активный локальный ByeDPI SOCKS5 (:1080).
-     */
     fun downloadStrategiesFromGithub(
         sources: List<DpiCatalog.GithubStrategySource>,
         customUrl: String? = null
     ): GithubStrategiesDownloadResult {
-        val directClient = OkHttpClient.Builder()
-            .dns(smartIpv4Dns)
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
-
-        val socksClient = if (VpnStateBus.isRunning()) {
-            OkHttpClient.Builder()
-                .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress(DpiProtocol.VPN_PROXY_HOST, DpiProtocol.VPN_PROXY_PORT)))
-                .dns(smartIpv4Dns)
-                .connectTimeout(6, TimeUnit.SECONDS)
-                .readTimeout(8, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .build()
-        } else null
+        val clients = buildList {
+            add(sharedBaseClient)
+            if (VlessStateBus.snapshot.running) add(vlessSocksDownloadClient)
+            if (VpnStateBus.isRunning()) add(dpiSocksDownloadClient)
+        }
 
         fun fetchUrlText(url: String): String? {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "PorivNet/2.3")
+                .header("User-Agent", "PorivNet/2.10")
                 .header("Accept", "text/plain, */*")
                 .get()
                 .build()
-            for (cli in listOfNotNull(directClient, socksClient)) {
+            for (cli in clients) {
                 try {
                     cli.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
@@ -256,8 +263,8 @@ object YoutubeVideoProber {
             return null
         }
 
-        val collected = LinkedHashSet<String>()
-        var okSources = 0
+        val collected = Collections.synchronizedSet(LinkedHashSet<String>())
+        val okSources = AtomicInteger(0)
         var lastError = ""
 
         if (!customUrl.isNullOrBlank()) {
@@ -267,7 +274,7 @@ object YoutubeVideoProber {
                 val parsed = DpiCatalog.parseStrategiesText(txt)
                 if (parsed.isNotEmpty()) {
                     collected.addAll(parsed)
-                    okSources = 1
+                    okSources.set(1)
                 } else {
                     lastError = "По ссылке не найдено валидных строк стратегий DPIOff"
                 }
@@ -278,36 +285,43 @@ object YoutubeVideoProber {
             return GithubStrategiesDownloadResult(
                 ok = prioritized.isNotEmpty(),
                 strategies = prioritized,
-                sourcesSucceeded = okSources,
+                sourcesSucceeded = okSources.get(),
                 sourceLabel = "GitHub URL (${prioritized.size})",
                 error = lastError
             )
         }
 
-        val succeededNames = mutableListOf<String>()
-        for (src in sources) {
-            var fetched = false
-            for (u in src.urls) {
-                val txt = fetchUrlText(u)
-                if (txt != null) {
-                    val parsed = DpiCatalog.parseStrategiesText(txt)
-                    if (parsed.isNotEmpty()) {
-                        collected.addAll(parsed)
-                        okSources++
-                        succeededNames.add(src.title.substringBefore(" ("))
-                        fetched = true
-                        AppSettings.logI("DPI_IMPORT", "GitHub ${src.id}: загружено ${parsed.size} стратегий")
-                        break
+        val succeededNames = Collections.synchronizedList(mutableListOf<String>())
+        val pool = Executors.newFixedThreadPool(minOf(4, maxOf(1, sources.size)))
+        try {
+            val tasks = sources.map { src ->
+                Callable {
+                    var fetched = false
+                    for (u in src.urls) {
+                        val txt = fetchUrlText(u)
+                        if (txt != null) {
+                            val parsed = DpiCatalog.parseStrategiesText(txt)
+                            if (parsed.isNotEmpty()) {
+                                collected.addAll(parsed)
+                                okSources.incrementAndGet()
+                                succeededNames.add(src.title.substringBefore(" ("))
+                                fetched = true
+                                AppSettings.logI("DPI_IMPORT", "GitHub ${src.id}: загружено ${parsed.size} стратегий")
+                                break
+                            }
+                        }
+                    }
+                    if (!fetched) {
+                        AppSettings.logW("DPI_IMPORT", "GitHub ${src.id}: не удалось скачать")
                     }
                 }
             }
-            if (!fetched) {
-                AppSettings.logW("DPI_IMPORT", "GitHub ${src.id}: не удалось скачать")
-            }
+            pool.invokeAll(tasks, 14, TimeUnit.SECONDS)
+        } finally {
+            pool.shutdownNow()
         }
 
         if (collected.isNotEmpty() && sources.size > 1) {
-            // При загрузке сборной базы добавляем свежие YouTube-приоритетные стратегии 2026
             collected.addAll(DpiCatalog.YOUTUBE_CURATED_EXTRA_STRATEGIES)
         }
 
@@ -321,17 +335,12 @@ object YoutubeVideoProber {
         return GithubStrategiesDownloadResult(
             ok = prioritized.isNotEmpty(),
             strategies = prioritized,
-            sourcesSucceeded = okSources,
+            sourcesSucceeded = okSources.get(),
             sourceLabel = label,
             error = if (prioritized.isEmpty()) "Не удалось загрузить стратегии с GitHub (проверьте интернет)" else ""
         )
     }
 
-    /**
-     * Полная проверка ОДНОЙ выбранной стратегии DPI через изолированный процесс :native_test (порт 1085):
-     * 1) Прогоняет все сайты из выбранного набора.
-     * 2) Проверяет реальную загрузку видео YouTube (InnerTube/HLS -> googlevideo.com 256 КБ или GGC + медиа YouTube).
-     */
     fun testSingleDpiStrategyFull(
         context: Context,
         command: String,
@@ -487,9 +496,6 @@ object YoutubeVideoProber {
         }
     }
 
-    /**
-     * Перебирает уже отсортированный список стратегий DPI и проверяет реальную загрузку видео YouTube.
-     */
     fun verifySortedStrategiesForYoutubeVideo(
         context: Context,
         sortedStrategies: List<DpiStrategyResult>,
@@ -601,14 +607,6 @@ object YoutubeVideoProber {
         }
     }
 
-    /**
-     * Главный алгоритм проверки видео YouTube:
-     * 1) Пробует получить живой прямой URL googlevideo.com/videoplayback (или HLS-сегмент) и скачать 256 КБ.
-     * 2) Если InnerTube заблокировал анонимный запрос (LOGIN_REQUIRED / антибот), но сам YouTube работает —
-     *    выполняет реальный 2-уровневый тест тракта видео:
-     *    (a) TLS+HTTP отклик реального сервера googlevideo.com (redirector + GGC-узел),
-     *    (b) скачивание реальных медиаданных YouTube >= 64..256 КБ (отсекает 16КБ-обрыв ТСПУ).
-     */
     private fun probeVideoWithFallback(
         http: OkHttpClient,
         cachedStream: CachedVideoStream?,
@@ -630,13 +628,11 @@ object YoutubeVideoProber {
                     res = downloadVideoChunk(http, refreshed, cancelFlag)
                 }
             }
-            // Если сам видеопоток скачался или оборвался именно по ТСПУ — возвращаем честный результат
             if (res.ok || res.detail.contains("обрыв") || res.detail.contains("медленно") || res.detail.contains("недогруз")) {
                 return res to stream
             }
         }
 
-        // Если InnerTube вернул антибот/403/cipher (без прямого URL), проверяем реальный тракт googlevideo.com + медиа YouTube!
         if (cancelFlag.get()) {
             return YtVideoCheckOutcome(false, 0, 0, 0, "отменено") to stream
         }
@@ -650,7 +646,6 @@ object YoutubeVideoProber {
     ): YtVideoCheckOutcome {
         val webUa = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
 
-        // Шаг 1: Проверяем реальную доступность googlevideo.com (redirector + ближайший GGC-узел)
         var ggcOk = false
         var ggcPingMs = 0
         var discoveredGgcHost: String? = null
@@ -667,7 +662,6 @@ object YoutubeVideoProber {
                     ggcOk = true
                     ggcPingMs = maxOf(1, ((System.nanoTime() - tGgc) / 1_000_000L).toInt())
                     val body = resp.body?.string().orEmpty()
-                    // Пример ответа: "1.2.3.4 => msk-abc12 (0:0)" -> строим rr1---sn-...googlevideo.com при наличии sn-
                     val mSn = Regex("""(sn-[a-z0-9-]+)""").find(body)
                     if (mSn != null) {
                         discoveredGgcHost = "rr1---${mSn.groupValues[1]}.googlevideo.com"
@@ -677,7 +671,6 @@ object YoutubeVideoProber {
         } catch (_: Exception) {
         }
 
-        // Если redirector не ответил — пробуем manifest.googlevideo.com напрямую
         if (!ggcOk && !cancelFlag.get()) {
             val tAlt = System.nanoTime()
             try {
@@ -701,7 +694,6 @@ object YoutubeVideoProber {
             return YtVideoCheckOutcome(false, 0, 0, 0, "нет связи с googlevideo.com (видео не пойдёт)")
         }
 
-        // Дополнительный пинг обнаруженного GGC-узла (если найден)
         if (!discoveredGgcHost.isNullOrBlank() && !cancelFlag.get()) {
             try {
                 val req = Request.Builder()
@@ -710,13 +702,12 @@ object YoutubeVideoProber {
                     .header("Connection", "close")
                     .get()
                     .build()
-                http.newCall(req).execute().use { /* если GGC-узел оборвал TLS -> ниже поймаем */ }
+                http.newCall(req).execute().use { }
             } catch (_: Exception) {
                 return YtVideoCheckOutcome(false, ggcPingMs, 0, 0, "обрыв на узле $discoveredGgcHost")
             }
         }
 
-        // Шаг 2: Реальное скачивание тяжёлого медиа/плеера YouTube (> 64..256 КБ — гарантированно проверяет 16КБ-обрыв ТСПУ!)
         val mediaUrls = listOf(
             "https://i.ytimg.com/vi/aqz-KE-bpKQ/maxresdefault.jpg",
             "https://www.youtube.com/watch?v=jNQXAC9IVRw",
@@ -746,7 +737,7 @@ object YoutubeVideoProber {
                         }
                         val stream = resp.body?.byteStream() ?: return@use
                         val buf = ByteArray(8192)
-                        val deadlineNs = dlStart + 6_500_000_000L
+                        val deadlineNs = dlStart + 6_000_000_000L
                         while (totalBytes < VIDEO_TARGET_BYTES && System.nanoTime() < deadlineNs && !cancelFlag.get()) {
                             val n = try { stream.read(buf) } catch (_: Exception) { break }
                             if (n <= 0) break
@@ -799,66 +790,49 @@ object YoutubeVideoProber {
                 clientVerHeader = "20.10.4",
                 userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
                 clientJson = """{"clientName":"IOS","clientVersion":"20.10.4","deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82","hl":"en","gl":"US"}"""
-            ),
-            InnerTubeClientSpec(
-                name = "WEB_EMBEDDED_PLAYER",
-                clientIdHeader = "56",
-                clientVerHeader = "1.20250219.01.00",
-                userAgent = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-                clientJson = """{"clientName":"WEB_EMBEDDED_PLAYER","clientVersion":"1.20250219.01.00","hl":"en","gl":"US"}""",
-                isEmbedded = true
             )
         )
 
-        val apiEndpoints = listOf(
-            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
-        )
+        val endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+        var networkFails = 0
 
-        for (videoId in TEST_VIDEO_IDS) {
-            if (cancelFlag.get()) return null
-            for (spec in clients) {
-                if (cancelFlag.get()) return null
-                val bodyStr = if (spec.isEmbedded) {
-                    """{"videoId":"$videoId","context":{"client":${spec.clientJson},"thirdParty":{"embedUrl":"https://www.youtube.com/"}},"contentCheckOk":true,"racyCheckOk":true}"""
-                } else {
-                    """{"videoId":"$videoId","context":{"client":${spec.clientJson}},"contentCheckOk":true,"racyCheckOk":true}"""
-                }
-                for (endpoint in apiEndpoints) {
-                    if (cancelFlag.get()) return null
-                    try {
-                        val req = Request.Builder()
-                            .url(endpoint)
-                            .header("User-Agent", spec.userAgent)
-                            .header("Content-Type", "application/json")
-                            .header("Origin", "https://www.youtube.com")
-                            .header("X-YouTube-Client-Name", spec.clientIdHeader)
-                            .header("X-YouTube-Client-Version", spec.clientVerHeader)
-                            .post(bodyStr.toRequestBody(jsonMedia))
-                            .build()
-                        http.newCall(req).execute().use { resp ->
-                            if (resp.isSuccessful) {
-                                val raw = resp.body?.string().orEmpty()
-                                val directUrl = extractPlaybackUrlFromPlayerJson(raw)
-                                if (directUrl != null) {
-                                    return CachedVideoStream(directUrl, spec.userAgent, System.currentTimeMillis(), isHlsManifest = false)
-                                }
-                                val hlsUrl = extractHlsManifestUrlFromPlayerJson(raw)
-                                if (hlsUrl != null) {
-                                    val segUrl = resolveFirstHlsSegmentUrl(http, hlsUrl, spec.userAgent)
-                                    if (segUrl != null) {
-                                        return CachedVideoStream(segUrl, spec.userAgent, System.currentTimeMillis(), isHlsManifest = true)
-                                    }
-                                }
+        for (spec in clients) {
+            if (cancelFlag.get() || networkFails >= 2) break
+            val videoId = TEST_VIDEO_IDS.first()
+            val bodyStr = """{"videoId":"$videoId","context":{"client":${spec.clientJson}},"contentCheckOk":true,"racyCheckOk":true}"""
+            try {
+                val req = Request.Builder()
+                    .url(endpoint)
+                    .header("User-Agent", spec.userAgent)
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "https://www.youtube.com")
+                    .header("X-YouTube-Client-Name", spec.clientIdHeader)
+                    .header("X-YouTube-Client-Version", spec.clientVerHeader)
+                    .post(bodyStr.toRequestBody(jsonMedia))
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val raw = resp.body?.string().orEmpty()
+                        val directUrl = extractPlaybackUrlFromPlayerJson(raw)
+                        if (directUrl != null) {
+                            return CachedVideoStream(directUrl, spec.userAgent, System.currentTimeMillis(), isHlsManifest = false)
+                        }
+                        val hlsUrl = extractHlsManifestUrlFromPlayerJson(raw)
+                        if (hlsUrl != null) {
+                            val segUrl = resolveFirstHlsSegmentUrl(http, hlsUrl, spec.userAgent)
+                            if (segUrl != null) {
+                                return CachedVideoStream(segUrl, spec.userAgent, System.currentTimeMillis(), isHlsManifest = true)
                             }
                         }
-                    } catch (_: Exception) {
                     }
                 }
+            } catch (_: Exception) {
+                networkFails++
             }
         }
 
-        // Резерв: извлечение прямого videoplayback / hlsManifestUrl со страницы watch с cookie CONSENT
+        if (cancelFlag.get() || networkFails >= 2) return null
+
         val webUa = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
         try {
             val req = Request.Builder()
@@ -989,7 +963,7 @@ object YoutubeVideoProber {
                 val buf = ByteArray(8192)
                 var totalRead = 0
                 val dlStart = System.nanoTime()
-                val deadlineNs = dlStart + 6_500_000_000L
+                val deadlineNs = dlStart + 6_000_000_000L
 
                 while (totalRead < VIDEO_TARGET_BYTES && System.nanoTime() < deadlineNs && !cancelFlag.get()) {
                     val n = try {

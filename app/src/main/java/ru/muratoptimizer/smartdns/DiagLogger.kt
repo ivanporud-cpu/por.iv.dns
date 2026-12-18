@@ -6,14 +6,17 @@ import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.PowerManager
+import android.os.SystemClock
 import android.telephony.TelephonyManager
 import android.util.Log
 import ru.muratoptimizer.smartdns.dpi.ByeDpiProxy
 import ru.muratoptimizer.smartdns.dpi.DpiProtocol
-import ru.muratoptimizer.smartdns.plus.PlusBlobAndFlowsealManager
 import ru.muratoptimizer.smartdns.dpi.DpiScanReport
 import ru.muratoptimizer.smartdns.dpi.DpiStrategyResult
+import ru.muratoptimizer.smartdns.plus.PlusBlobAndFlowsealManager
 import ru.muratoptimizer.smartdns.plus.TgWsPlusManager
 import ru.muratoptimizer.smartdns.telegram.TelegramProxyCatalog
 import ru.muratoptimizer.smartdns.telegram.TelegramStateBus
@@ -27,7 +30,6 @@ import java.io.DataInputStream
 import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -39,16 +41,51 @@ import java.util.concurrent.Callable
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
+/**
+ * Диагностический кольцевой логгер и генератор полного дампа для отладки.
+ *
+ * Оптимизации производительности (Пакет 4):
+ * - ThreadLocal<SimpleDateFormat> вместо создания нового SimpleDateFormat на каждую строку лога.
+ * - Троттлинг/коалесинг уведомлений подписчиков (400 мс) на фоновом HandlerThread:
+ *   при активном сканировании или потоке событий UI больше не заваливается сотнями перерисовок.
+ * - Не копирует хвост очереди внутри append(), если подписчиков нет или уведомление отложено.
+ * - В живых пробах используется реальный порт локального DNS (SmartDnsLocalDnsServer.activeBoundPort).
+ * - В секции VLESS используется O(1) счётчик кэша (getVlessDownloadedCacheCount) вместо парсинга 3500 узлов.
+ */
 object DiagLogger {
     private const val MAX_LOG_LINES = 5000
     private const val UI_TAIL_LIMIT = 20
+    private const val NOTIFY_THROTTLE_MS = 400L
 
     private val lock = Any()
     private val lines = ArrayDeque<String>(256)
     private val listeners = CopyOnWriteArrayList<(List<String>, Int) -> Unit>()
+
+    private val timeFmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    }
+
+    private val fullTimeFmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US)
+    }
+
+    private val notifyThread = HandlerThread("DiagLoggerNotify").apply {
+        isDaemon = true
+        start()
+    }
+    private val notifyHandler = Handler(notifyThread.looper)
+    private val notifyScheduled = AtomicBoolean(false)
+    private val lastNotifyUptimeMs = AtomicLong(0L)
+
+    private val dispatchRunnable = Runnable {
+        notifyScheduled.set(false)
+        dispatchNow()
+    }
 
     @Volatile
     private var lastAiScanReport: FullStrategyScanReport? = null
@@ -76,7 +113,7 @@ object DiagLogger {
     fun e(tag: String, msg: String) = append("E", tag, msg)
 
     private fun append(level: String, tag: String, msg: String) {
-        val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+        val ts = timeFmt.get()?.format(Date()) ?: ""
         val clean = msg.replace('\r', ' ').replace('\n', ' ')
         val line = "$ts [$level/$tag] $clean"
         when (level) {
@@ -85,37 +122,75 @@ object DiagLogger {
             "I" -> Log.i("PorivNet-$tag", clean)
             else -> Log.d("PorivNet-$tag", clean)
         }
-        val (tail, total) = synchronized(lock) {
+        synchronized(lock) {
             lines.addLast(line)
             while (lines.size > MAX_LOG_LINES) lines.removeFirst()
-            lines.takeLast(UI_TAIL_LIMIT) to lines.size
         }
-        for (cb in listeners) {
-            try { cb(tail, total) } catch (_: Exception) {}
+        if (listeners.isNotEmpty()) {
+            scheduleNotifyThrottled()
         }
     }
 
     fun clear() {
         synchronized(lock) { lines.clear() }
+        notifyHandler.removeCallbacks(dispatchRunnable)
+        notifyScheduled.set(false)
+        lastNotifyUptimeMs.set(SystemClock.uptimeMillis())
         for (cb in listeners) {
             try { cb(emptyList(), 0) } catch (_: Exception) {}
         }
     }
 
     fun recentLines(limit: Int = UI_TAIL_LIMIT): Pair<List<String>, Int> {
-        return synchronized(lock) { lines.takeLast(limit) to lines.size }
+        return synchronized(lock) {
+            val total = lines.size
+            val takeCnt = minOf(limit, total)
+            if (takeCnt <= 0) {
+                emptyList<String>() to total
+            } else {
+                val out = ArrayList<String>(takeCnt)
+                val startIdx = total - takeCnt
+                for (i in startIdx until total) {
+                    out.add(lines[i])
+                }
+                out to total
+            }
+        }
     }
 
     fun allLines(): List<String> = synchronized(lock) { lines.toList() }
 
     fun addListener(cb: (List<String>, Int) -> Unit) {
-        listeners.add(cb)
+        listeners.addIfAbsent(cb)
         val (tail, total) = recentLines()
-        cb(tail, total)
+        try {
+            cb(tail, total)
+        } catch (_: Exception) {
+        }
     }
 
     fun removeListener(cb: (List<String>, Int) -> Unit) {
         listeners.remove(cb)
+    }
+
+    private fun scheduleNotifyThrottled() {
+        if (!notifyScheduled.compareAndSet(false, true)) return
+        val elapsed = SystemClock.uptimeMillis() - lastNotifyUptimeMs.get()
+        val delay = (NOTIFY_THROTTLE_MS - elapsed).coerceAtLeast(0L)
+        if (delay == 0L) {
+            notifyHandler.post(dispatchRunnable)
+        } else {
+            notifyHandler.postDelayed(dispatchRunnable, delay)
+        }
+    }
+
+    private fun dispatchNow() {
+        if (listeners.isEmpty()) return
+        lastNotifyUptimeMs.set(SystemClock.uptimeMillis())
+        val (tail, total) = recentLines()
+        for (cb in listeners) {
+            try { cb(tail, total) } catch (_: Exception) {}
+        }
     }
 
     fun logNetworkSnapshot(context: Context, reason: String) {
@@ -257,16 +332,11 @@ object DiagLogger {
 
     private fun maskSecretInJson(rawJson: String): String {
         if (rawJson.isBlank()) return "(empty)"
-        // Маскируем длинные UUID и пароли (оставляя первые 6 символов для идентификации узла)
         return rawJson
             .replace(Regex("""("id"\s*:\s*")([^"]{6})[^"]+(")"""), "$1$2***$3")
             .replace(Regex("""("password"\s*:\s*")([^"]{4})[^"]+(")"""), "$1$2***$3")
     }
 
-    /**
-     * Выполняет живые сетевые пробы прямо в момент нажатия «⬇ Лог», чтобы получить полную картину:
-     * OS DNS, 127.0.0.1:1053, прямые TCP/HTTPS, Xray SOCKS5 TCP + UDP ASSOCIATE DNS + HTTPS (direct и proxy), локальные порты.
-     */
     private fun runLiveDiagnosticProbes(context: Context, settings: SettingsSnapshot): List<String> {
         val vSnap = VlessStateBus.snapshot
         val pool = AppSettings.loadVlessPool(context)
@@ -274,12 +344,13 @@ object DiagLogger {
             ?: pool.firstOrNull { it.id == settings.vlessActiveNodeId }
             ?: pool.firstOrNull()
         val underNet = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
+        val activeLocalDnsPort = SmartDnsLocalDnsServer.activeBoundPort.takeIf { it in 1..65535 }
+            ?: DpiProtocol.LOCAL_SMARTDNS_PORT
 
         val results = Collections.synchronizedList(mutableListOf<Pair<Int, String>>())
         val tasks = mutableListOf<Pair<Int, () -> String>>()
         var ord = 0
 
-        // 1. OS DNS through underlying network
         val dnsHosts = buildList {
             add("yandex.ru")
             add("gosuslugi.ru")
@@ -306,13 +377,11 @@ object DiagLogger {
             })
         }
 
-        // 2. Local 127.0.0.1:1053 UDP DNS queries
         for (h in listOf("yandex.ru", "gosuslugi.ru", "google.com")) {
             val idx = ord++
-            tasks.add(idx to { probeLocalUdpDns("127.0.0.1", DpiProtocol.LOCAL_SMARTDNS_PORT, h) })
+            tasks.add(idx to { probeLocalUdpDns("127.0.0.1", activeLocalDnsPort, h) })
         }
 
-        // 3. Direct TCP from app UID (bypassing VPN!)
         val directTcpTargets = buildList {
             add("yandex.ru" to 443)
             add("gosuslugi.ru" to 443)
@@ -339,9 +408,8 @@ object DiagLogger {
             })
         }
 
-        // 4. Local ports check (1053, 1080, 1083, 1095, 1443)
         for ((label, port) in listOf(
-            "SmartDNS_TCP:1053" to DpiProtocol.LOCAL_SMARTDNS_PORT,
+            "SmartDNS_TCP:$activeLocalDnsPort" to activeLocalDnsPort,
             "DPIOff_SOCKS5:1080" to DpiProtocol.VPN_PROXY_PORT,
             "TgRelay:1083" to TelegramProxyCatalog.LOCAL_TRANSPARENT_ROUTER_PORT,
             "Xray_SOCKS5:1095" to VlessCatalog.LOCAL_VLESS_SOCKS_PORT,
@@ -362,7 +430,6 @@ object DiagLogger {
             })
         }
 
-        // 5. Xray SOCKS5 127.0.0.1:1095 deep probes: UDP ASSOCIATE DNS (10.215.0.2:53) + TCP/TLS/HTTP (direct & proxy)
         for (dnsHost in listOf("yandex.ru", "google.com")) {
             val idx = ord++
             tasks.add(idx to {
@@ -382,7 +449,7 @@ object DiagLogger {
             })
         }
 
-        val ex = Executors.newFixedThreadPool(12)
+        val ex = Executors.newFixedThreadPool(10)
         try {
             val callables = tasks.map { (idx, fn) ->
                 Callable {
@@ -411,11 +478,11 @@ object DiagLogger {
                 val ips = DnsCodec.parseAnswerIpv4s(resp)
                 val rcode = if (resp.size >= 4) (resp[3].toInt() and 0x0F) else -1
                 val ms = (System.nanoTime() - t0) / 1_000_000L
-                "PROBE_1053_DNS[$qName] OK ${ms}ms rcode=$rcode bytes=${rp.length} ips=[${ips.joinToString(",")}]"
+                "PROBE_${port}_DNS[$qName] OK ${ms}ms rcode=$rcode bytes=${rp.length} ips=[${ips.joinToString(",")}]"
             }
         } catch (e: Exception) {
             val ms = (System.nanoTime() - t0) / 1_000_000L
-            "PROBE_1053_DNS[$qName] FAIL ${ms}ms -> ${e.javaClass.simpleName}: ${e.message}"
+            "PROBE_${port}_DNS[$qName] FAIL ${ms}ms -> ${e.javaClass.simpleName}: ${e.message}"
         }
     }
 
@@ -437,7 +504,6 @@ object DiagLogger {
             val m0 = inp.readUnsignedByte()
             if (v0 != 5 || m0 != 0) return "PROBE_XRAY_UDP_DNS[$qName] FAIL_GREET v=$v0 m=$m0"
 
-            // CMD=0x03 (UDP ASSOCIATE)
             out.write(byteArrayOf(5, 3, 0, 1, 0, 0, 0, 0, 0, 0))
             out.flush()
             val rv = inp.readUnsignedByte()
@@ -614,7 +680,7 @@ object DiagLogger {
     }
 
     private fun buildHeader(context: Context, settings: SettingsSnapshot, reportTitle: String): String {
-        val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US).format(Date())
+        val nowStr = fullTimeFmt.get()?.format(Date()) ?: ""
         val uiModeMgr = context.getSystemService(UiModeManager::class.java)
         val isTv = uiModeMgr?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
         val pm = context.getSystemService(PowerManager::class.java)
@@ -665,7 +731,7 @@ object DiagLogger {
     private fun appendVlessDeepSection(sb: StringBuilder, context: Context, settings: SettingsSnapshot) {
         val vs = VlessStateBus.snapshot
         val pool = AppSettings.loadVlessPool(context)
-        val cache = AppSettings.loadVlessDownloadedCache(context)
+        val cacheCount = AppSettings.getVlessDownloadedCacheCount(context)
         val sources = AppSettings.loadVlessSources(context)
         val effOp = MobileOperatorProfile.resolveEffective(context, settings.vlessOperatorCode)
         val opSources = VlessCatalog.sourcesForOperator(sources, effOp)
@@ -676,7 +742,7 @@ object DiagLogger {
         sb.append("running=${vs.running} | xrayBinPresent=${vs.xrayBinaryPresent} | activeIdx=${vs.activeIndex} | reserve=${vs.reserveCount} | lastPingMs=${vs.lastPingMs} | failovers=${vs.failovers}\n")
         sb.append("statusText='${vs.statusText}'\n")
         sb.append("lastStartError='${VlessXrayEngine.lastStartErrorDetail}' | lastXrayExitCode=${VlessXrayEngine.lastXrayExitCode}\n")
-        sb.append("poolSize=${pool.size} | offlineCacheSize=${cache.size} | cidrCache=${WhitelistCidrCache.getCidrCount()} | sniCache=${WhitelistCidrCache.getSniCount()}\n")
+        sb.append("poolSize=${pool.size} | offlineCacheSize=$cacheCount | cidrCache=${WhitelistCidrCache.getCidrCount()} | sniCache=${WhitelistCidrCache.getSniCount()}\n")
         sb.append("effectiveOp=${effOp.code}(${effOp.title}) | sourcesTotal=${sources.size} enabled=${sources.count { it.enabled }} matchedOp=${opSources.size}\n")
 
         val act = vs.activeNode ?: pool.firstOrNull { it.id == settings.vlessActiveNodeId }
@@ -729,9 +795,13 @@ object DiagLogger {
         sb.append("working=${working.size}/${list.size}\n")
         for ((idx, ev) in list.take(20).withIndex()) {
             val pingS = if (ev.passedCount > 0 && ev.avgPingMs < 9000) "${ev.avgPingMs}ms" else "-"
-            sb.append(String.format(Locale.US, "%2d | %2d/%-2d | %-6s | sub=%2d | %-8s | %-32s | %s\n",
-                idx + 1, ev.passedCount, ev.totalCount, pingS, ev.substitutedCount,
-                ev.strategy.transport.label, ev.strategy.name.take(32), ev.strategy.endpoint))
+            sb.append(
+                String.format(
+                    Locale.US, "%2d | %2d/%-2d | %-6s | sub=%2d | %-8s | %-32s | %s\n",
+                    idx + 1, ev.passedCount, ev.totalCount, pingS, ev.substitutedCount,
+                    ev.strategy.transport.label, ev.strategy.name.take(32), ev.strategy.endpoint
+                )
+            )
         }
     }
 
@@ -787,10 +857,6 @@ object DiagLogger {
         return sb.toString()
     }
 
-    /**
-     * Максимально подробный машинно-читаемый диагностический дамп для анализа проблем
-     * (включает живые сетевые пробы, Xray stdout/stderr, xray_active.json, SIM/LinkProperties, DNS-журнал и logcat).
-     */
     fun buildDiagLogTxt(context: Context, settings: SettingsSnapshot): String {
         val logLines = allLines()
         val entries = VpnStateBus.allJournalEntriesChronological()
@@ -798,30 +864,25 @@ object DiagLogger {
 
         sb.append(buildHeader(context, settings, "DEEP AI DIAGNOSTIC DUMP — PorivNet v${BuildConfig.VERSION_NAME}"))
 
-        // 1. LIVE PROBES (прямо сейчас проверяем всю цепочку: OS DNS -> 1053 -> Direct TCP -> Xray SOCKS5 TCP & UDP DNS -> HTTPS!)
         sb.append("\n========================================================================\n")
         sb.append("  [LIVE_NETWORK_AND_TUNNEL_PROBES]\n")
         sb.append("========================================================================\n")
         val liveProbes = runLiveDiagnosticProbes(context, settings)
         for (ln in liveProbes) sb.append("  $ln\n")
 
-        // 2. DEEP VLESS / XRAY STATE + CONFIG + STDOUT/STDERR
         appendVlessDeepSection(sb, context, settings)
 
-        // 3. APP RING LOG
         sb.append("\n========================================================================\n")
         sb.append("  [APP_EVENT_LOG_RING (${logLines.size} lines)]\n")
         sb.append("========================================================================\n")
         if (logLines.isEmpty()) sb.append("(empty)\n") else for (ln in logLines) sb.append(ln).append('\n')
 
-        // 4. ANDROID LOGCAT TAIL
         val lcLines = collectAndroidLogcatTail()
         sb.append("\n========================================================================\n")
         sb.append("  [ANDROID_LOGCAT_FILTERED (${lcLines.size} lines)]\n")
         sb.append("========================================================================\n")
         if (lcLines.isEmpty()) sb.append("(empty)\n") else for (ln in lcLines) sb.append(ln).append('\n')
 
-        // 5. DNS JOURNAL
         appendDomainSummary(sb, entries)
         sb.append("\n--- LAST 250 DNS JOURNAL ENTRIES ---\n")
         val tailEntries = entries.takeLast(250)
@@ -835,7 +896,6 @@ object DiagLogger {
             }
         }
 
-        // 6. SCAN REPORTS
         appendScanReportSection(sb, "AI_DNS_SCAN", lastAiScanReport, AppSettings.loadScanResults(context, StrategyScope.AI))
         appendScanReportSection(sb, "WEB_DNS_SCAN", lastWebScanReport, AppSettings.loadScanResults(context, StrategyScope.WEB))
         appendDpiScanSection(sb, lastDpiScanReport, AppSettings.loadDpiScanResults(context))
