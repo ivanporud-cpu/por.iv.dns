@@ -95,6 +95,8 @@ class SmartDnsVpnService : VpnService() {
     @Volatile private var lastHandledBgNetIdentity: ActiveNetworkIdentity? = null
     @Volatile private var lastBgCapsSig: String = ""
     @Volatile private var lastWakeRefreshMs: Long = 0L
+    @Volatile private var lastTransportFlipAtMs: Long = 0L
+    @Volatile private var lastAppliedTransportKind: ActiveNetKind = ActiveNetKind.NONE
 
     @Volatile private var currentSettings: SettingsSnapshot? = null
     @Volatile private var activeTunnelFingerprint: String = ""
@@ -637,8 +639,13 @@ class SmartDnsVpnService : VpnService() {
         defaultNetCallback = null
     }
 
-    private fun scheduleDebouncedBackgroundNetworkChange(reason: String) {
+    private fun scheduleDebouncedBackgroundNetworkChange(reason: String, overrideDelayMs: Long = -1L) {
         if (!running.get() && !VpnStateBus.isRunning()) return
+        val delayMs = when {
+            overrideDelayMs > 0L -> overrideDelayMs
+            reason == "NETWORK_LOST" -> 4_500L
+            else -> 3_200L
+        }
         vpnControlHandler.post {
             pendingBgNetChange?.let { vpnControlHandler.removeCallbacks(it) }
             val task = Runnable {
@@ -649,7 +656,7 @@ class SmartDnsVpnService : VpnService() {
                 }
             }
             pendingBgNetChange = task
-            vpnControlHandler.postDelayed(task, WifiProfileMonitor.DEFAULT_SWITCH_DEBOUNCE_MS)
+            vpnControlHandler.postDelayed(task, delayMs)
         }
     }
 
@@ -662,9 +669,26 @@ class SmartDnsVpnService : VpnService() {
             }
             if (id.kind == ActiveNetKind.NONE) return
 
+            val nowMs = System.currentTimeMillis()
+            val isTransportFlip = lastAppliedTransportKind != ActiveNetKind.NONE &&
+                id.kind != lastAppliedTransportKind &&
+                (lastAppliedTransportKind == ActiveNetKind.WIFI || lastAppliedTransportKind == ActiveNetKind.MOBILE) &&
+                (id.kind == ActiveNetKind.WIFI || id.kind == ActiveNetKind.MOBILE)
+            val elapsedSinceFlip = nowMs - lastTransportFlipAtMs
+            if (isTransportFlip && elapsedSinceFlip in 0L until 8_000L) {
+                val waitMoreMs = (8_000L - elapsedSinceFlip).coerceAtLeast(1_500L)
+                AppSettings.logI("VPN", "Гистерезис Wi-Fi↔LTE (${lastAppliedTransportKind}→${id.kind}): жду ${waitMoreMs}мс")
+                scheduleDebouncedBackgroundNetworkChange(reason, overrideDelayMs = waitMoreMs)
+                return
+            }
+
             val prevId = lastHandledBgNetIdentity
             val networkActuallyChanged = prevId == null || prevId != id
             lastHandledBgNetIdentity = id
+            if (isTransportFlip || lastAppliedTransportKind == ActiveNetKind.NONE) {
+                lastAppliedTransportKind = id.kind
+                lastTransportFlipAtMs = nowMs
+            }
 
             // Мгновенно привязываем VPN к новой актуальной физической сети и обновляем её DNS
             applyUnderlyingNetworksSafe()
@@ -967,23 +991,28 @@ class SmartDnsVpnService : VpnService() {
         var useVlessXray = false
         val wantVlessXray = cfg.vlessEnabled
 
-        // ШАГ 1: Если включён VLESS — поднимаем Xray ДО открытия TUN 0.0.0.0/0 (без «чёрной дыры»!)
+        // ШАГ 1: Если включён VLESS — гасим лишний Telegram-релей (чтобы не шёл фоновый TG_SCAN) и поднимаем Xray ДО открытия TUN 0.0.0.0/0
         if (wantVlessXray) {
+            if (effectiveTelegramModeFor(cfg) == TelegramProxyMode.OFF) {
+                try { telegramRelay?.stop() } catch (_: Exception) {}
+                telegramRelay = null
+            }
             if (vpnGeneration.get() != gen) {
                 try { dnsSrv.stop() } catch (_: Exception) {}
                 localDnsServer = null
                 return
             }
-            var vPool = AppSettings.loadVlessPool(this)
+            val rawPool = AppSettings.loadVlessPool(this)
+            var vPool = rawPool.filter { it.isRealVerified() } + rawPool.filterNot { it.isRealVerified() }
             if (vPool.isEmpty()) {
                 val cached = AppSettings.loadVlessDownloadedCache(this)
                 if (cached.isNotEmpty()) {
-                    val effOp = MobileOperatorProfile.resolveEffective(this, cfg.vlessOperatorCode)
+                    val scoringOp = MobileOperatorProfile.resolveScoringProfile(this, cfg.vlessOperatorCode)
                     vPool = VlessCatalog.sortPool(
-                        cached.take(400),
+                        cached.filter { VlessCatalog.isValidForXray26(it) }.take(400),
                         ru.muratoptimizer.smartdns.vless.VlessSortMode.BY_COVERAGE,
                         cfg.vlessPreferMobileReality,
-                        effOp
+                        scoringOp
                     )
                 }
             }
@@ -1010,7 +1039,8 @@ class SmartDnsVpnService : VpnService() {
                     pool = vPool,
                     preferredNodeId = cfg.vlessActiveNodeId,
                     autoFailover = cfg.vlessAutoFailover,
-                    bypassRu = cfg.vlessBypassRuDirect
+                    bypassRu = cfg.vlessBypassRuDirect,
+                    localNativeDnsPort = actualDnsPort
                 )
                 if (vpnGeneration.get() != gen) {
                     try { engine.stop() } catch (_: Exception) {}

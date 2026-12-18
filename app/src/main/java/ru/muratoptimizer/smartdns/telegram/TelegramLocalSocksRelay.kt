@@ -68,6 +68,7 @@ class TelegramLocalSocksRelay(
     }
 
     private val running = AtomicBoolean(false)
+    private val botScanCancelFlag = AtomicBoolean(false)
     private val refreshing = AtomicBoolean(false)
     private val checkQueued = AtomicBoolean(false)
     private val switchCounter = AtomicInteger(0)
@@ -108,6 +109,7 @@ class TelegramLocalSocksRelay(
         }
         consecutiveEmptyBotScans.set(0)
         nextBotScanAllowedMs.set(0L)
+        botScanCancelFlag.set(false)
         updatePool(initialPool, forceSwitchToBest = false)
         if (running.getAndSet(true)) {
             pushState(
@@ -490,9 +492,13 @@ class TelegramLocalSocksRelay(
                     return
                 }
 
+                if (!running.get() || ru.muratoptimizer.smartdns.vless.VlessStateBus.snapshot.running) {
+                    return
+                }
                 val bots = AppSettings.loadTelegramBots(context)
                 val fresh = TelegramProxyTester.scanSocks5FromBots(
                     bots = bots,
+                    cancelFlag = botScanCancelFlag,
                     protectSocket = protectSocket,
                     maxCandidates = 160,
                     targetWorkingCount = 10
@@ -964,6 +970,7 @@ class TelegramLocalSocksRelay(
 
     fun stop() {
         running.set(false)
+        botScanCancelFlag.set(true)
         activeConfirmed.set(false)
         checkQueued.set(false)
         closeAllActiveSockets()

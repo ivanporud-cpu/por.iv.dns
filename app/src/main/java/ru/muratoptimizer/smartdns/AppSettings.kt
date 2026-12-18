@@ -2108,14 +2108,17 @@ object AppSettings {
         }
         if (saved.isEmpty()) return VlessCatalog.DEFAULT_SUB_SOURCES
 
-        val knownIds = saved.map { it.id }.toHashSet()
-        val knownUrls = saved.map { it.url.trim().lowercase() }.toHashSet()
+        val pruned = saved.filterNot { !it.isCustom && it.id in VlessCatalog.DEPRECATED_SOURCE_IDS }.toMutableList()
+        if (pruned.isEmpty()) return VlessCatalog.DEFAULT_SUB_SOURCES
+
+        val knownIds = pruned.map { it.id }.toHashSet()
+        val knownUrls = pruned.map { it.url.trim().lowercase() }.toHashSet()
         for (def in VlessCatalog.DEFAULT_SUB_SOURCES) {
             if (def.id !in knownIds && def.url.trim().lowercase() !in knownUrls) {
-                saved.add(def)
+                pruned.add(def)
             }
         }
-        return saved
+        return pruned
     }
 
     fun saveVlessSources(context: Context, list: List<VlessSubSource>) {

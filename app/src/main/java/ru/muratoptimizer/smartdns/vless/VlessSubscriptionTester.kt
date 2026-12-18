@@ -126,7 +126,7 @@ object VlessSubscriptionTester {
             return VlessDownloadSummary(
                 downloadedRaw = rawCount,
                 deduplicated = deduped.size,
-                totalCached = AppSettings.loadVlessDownloadedCache(context).size,
+                totalCached = AppSettings.getVlessDownloadedCacheCount(context),
                 reservePool = AppSettings.loadVlessPool(context),
                 succeededSources = okSources,
                 totalSources = enabledCnt,
@@ -171,13 +171,16 @@ object VlessSubscriptionTester {
         val cached = AppSettings.loadVlessDownloadedCache(context)
         val existingReserve = AppSettings.loadVlessPool(context)
 
+        val scoringOp = MobileOperatorProfile.resolveScoringProfile(context, operator.code)
         val mergedMap = LinkedHashMap<String, VlessNode>()
         for (n in existingReserve) {
-            if (excludeRuNodes && n.isLikelyRussianServer()) continue
+            if (!VlessCatalog.isValidForXray26(n)) continue
+            if (excludeRuNodes && n.isRussianExitCountry()) continue
             mergedMap.putIfAbsent(n.id, n)
         }
         for (n in cached) {
-            if (excludeRuNodes && n.isLikelyRussianServer()) continue
+            if (!VlessCatalog.isValidForXray26(n)) continue
+            if (excludeRuNodes && n.isRussianExitCountry()) continue
             mergedMap.putIfAbsent(n.id, n)
         }
         val deduped = mergedMap.values.toList()
@@ -188,7 +191,7 @@ object VlessSubscriptionTester {
         val orderedCandidates = prioritizeCandidatesForScan(
             nodes = deduped,
             preferMobileReality = preferMobileReality,
-            operator = operator,
+            operator = scoringOp,
             maxPerEndpoint = 3,
             maxTotal = 800
         )
@@ -227,70 +230,82 @@ object VlessSubscriptionTester {
         }
 
         val tcpSorted = tcpWorking.sortedWith(
-            compareBy<VlessNode> { if (preferMobileReality) it.tier.rank else 0 }
+            compareByDescending<VlessNode> { scoringOp.preferRussianCidr && WhitelistCidrCache.isWhitelistedIp(it.host) }
+                .thenByDescending {
+                    val sni = it.sni.ifBlank { it.hostHeader }
+                    MobileOperatorProfile.matchesOperatorSni(sni, scoringOp) || WhitelistCidrCache.isWhitelistedSni(sni)
+                }
+                .thenBy { if (preferMobileReality) it.tier.rank else 0 }
+                .thenBy { it.network == "grpc" }
+                .thenBy { it.security == "reality" && it.shortId.isEmpty() }
                 .thenBy { it.tcpPingMs }
         )
 
         val xrayBin = VlessXrayEngine.findXrayBinary(context)
         if (xrayBin == null) {
-            val fallbackList = tcpSorted.map { n ->
-                val okNode = n.copy(ok = true, targetDetails = "TCP ${n.tcpPingMs}мс (без Xray)")
-                okNode.copy(score = VlessCatalog.computeScore(okNode, preferMobileReality, operator))
-            }
-            val finalSorted = VlessCatalog.sortPool(fallbackList, sortMode, preferMobileReality, operator)
-            onProgress?.invoke(100, 100, "Готово (TCP): ${finalSorted.size} пингующих узлов (libxray.so не найдено)")
-            return VlessScanSummary(deduped.size, deduped.size, tcpSorted.size, finalSorted, false, 0, 0, System.currentTimeMillis() - tStart)
+            onProgress?.invoke(100, 100, "✖ libxray.so не найдено в APK — реальный Xray-тест невозможен")
+            return VlessScanSummary(deduped.size, deduped.size, tcpSorted.size, emptyList(), false, 0, 0, System.currentTimeMillis() - tStart)
         }
 
-        // Этап 2: Реальный пакетный Xray-тест по 16 узлов (Web + 24КБ + Gemini + YouTube + Telegram)
+        // Этап 2: Жёсткий реальный батч-тест Xray по 12 узлов (TLS/Reality + cloudflare trace + payload >=16КБ)
         val realWorking = Collections.synchronizedList(mutableListOf<VlessNode>())
+        val excludedRuExit = AtomicInteger(0)
+        val failedPayload16k = AtomicInteger(0)
+        val xrayBatchErr = AtomicInteger(0)
         val toVerify = tcpSorted.take(240)
-        val batchSize = 16
+        val batchSize = 12
         val verifiedDone = AtomicInteger(0)
         val totalToVerify = toVerify.size
 
-        onProgress?.invoke(46, 100, "Этап 2/2: Реальный тест Xray ($totalToVerify узлов: Web + 24КБ + Gemini + YT + TG)…")
+        onProgress?.invoke(46, 100, "Этап 2/2: Реальный тест Xray ($totalToVerify узлов: Reality/TLS + trace + >16КБ + AI/YT/TG)…")
 
         var offset = 0
         while (offset < totalToVerify && !cancelFlag.get()) {
             val end = minOf(offset + batchSize, totalToVerify)
             val batch = toVerify.subList(offset, end)
-            val testedBatch = testBatchWithXray(context, xrayBin, batch, preferMobileReality, excludeRuNodes, operator, cancelFlag)
+            val testedBatch = testBatchWithXray(
+                context = context,
+                xrayBin = xrayBin,
+                batch = batch,
+                preferMobileReality = preferMobileReality,
+                excludeRuNodes = excludeRuNodes,
+                operator = scoringOp,
+                cancelFlag = cancelFlag,
+                excludedRuCounter = excludedRuExit,
+                failedPayloadCounter = failedPayload16k,
+                batchErrCounter = xrayBatchErr
+            )
             for (res in testedBatch) {
-                if (res.ok) realWorking.add(res)
+                if (res.isRealVerified() && res.hasRealData()) realWorking.add(res)
             }
             val doneNow = verifiedDone.addAndGet(batch.size)
             val pct = 46 + (doneNow * 53 / maxOf(1, totalToVerify))
             onProgress?.invoke(
                 pct.coerceAtMost(99),
                 100,
-                "Реальный тест Xray: $doneNow/$totalToVerify · рабочих в резерве: ${realWorking.size}"
+                "Реальный тест Xray: $doneNow/$totalToVerify · живых: ${realWorking.size} (16КБ✖: ${failedPayload16k.get()}, RU✖: ${excludedRuExit.get()})"
             )
             offset = end
         }
 
         val resultPool: List<VlessNode> = if (realWorking.isNotEmpty()) {
-            VlessCatalog.sortPool(realWorking, sortMode, preferMobileReality, operator)
+            VlessCatalog.sortPool(realWorking, sortMode, preferMobileReality, scoringOp)
         } else {
-            val tcpFallback = tcpSorted.map { n ->
-                val okNode = n.copy(ok = true, targetDetails = "TCP ${n.tcpPingMs}мс (fallback)")
-                okNode.copy(score = VlessCatalog.computeScore(okNode, preferMobileReality, operator))
-            }
-            VlessCatalog.sortPool(tcpFallback, sortMode, preferMobileReality, operator)
+            emptyList()
         }
 
         val elapsed = System.currentTimeMillis() - tStart
         AppSettings.logI(
             "VLESS_TEST",
-            "Проверка локального кэша завершена за ${elapsed / 1000}с: кэш=${deduped.size}, TCP=${tcpSorted.size}, Xray OK=${realWorking.size}, в резерве=${resultPool.size}"
+            "Проверка локального кэша завершена за ${elapsed / 1000}с: op=${scoringOp.code}, кэш=${deduped.size}, TCP=${tcpSorted.size}, Xray OK=${realWorking.size}, 16КБ✖=${failedPayload16k.get()}, RU✖=${excludedRuExit.get()}, batchErr=${xrayBatchErr.get()}, в резерве=${resultPool.size}"
         )
         onProgress?.invoke(
             100,
             100,
             if (realWorking.isNotEmpty()) {
-                "✓ Готово: ${resultPool.size} живых узлов в резерве (из ${tcpSorted.size} TCP)"
+                "✓ Готово: ${resultPool.size} живых узлов (>16КБ✓) из ${tcpSorted.size} TCP"
             } else {
-                "⚠ Xray-тест не прошёл, сохранено ${resultPool.size} TCP-пингующих узлов в резерв"
+                "✖ Xray-тест: 0 живых из ${tcpSorted.size} TCP (TCP-призраки и 16КБ-обрывы отсеяны)"
             }
         )
         return VlessScanSummary(
@@ -298,7 +313,7 @@ object VlessSubscriptionTester {
             deduplicated = deduped.size,
             tcpReachable = tcpSorted.size,
             workingNodes = resultPool,
-            usedXrayRealTest = realWorking.isNotEmpty(),
+            usedXrayRealTest = true,
             succeededSources = 0,
             totalSources = 0,
             elapsedMs = elapsed
@@ -375,14 +390,37 @@ object VlessSubscriptionTester {
             if (VlessStateBus.snapshot.running) add(vlessSocksHttpClient)
             if (VpnStateBus.isRunning()) add(dpiSocksHttpClient)
         }
+        val isYandexTranslateMirror = url.contains("translate.yandex.", ignoreCase = true)
         for (cli in clients) {
             try {
                 cli.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use
                     val body = resp.body?.string().orEmpty()
-                    if (body.isNotBlank() && !body.trimStart().startsWith("<!DOCTYPE", ignoreCase = true)) {
-                        return body
+                    if (body.isBlank()) return@use
+                    val trimmed = body.trimStart()
+                    if (trimmed.startsWith("<!DOCTYPE", ignoreCase = true) || trimmed.startsWith("<html", ignoreCase = true)) {
+                        if (isYandexTranslateMirror) {
+                            val extracted = body
+                                .replace("&amp;", "&")
+                                .replace("&lt;", "<")
+                                .replace("&gt;", ">")
+                                .replace("&#39;", "'")
+                                .replace("&quot;", "\"")
+                                .replace(Regex("<[^>]+>"), "\n")
+                                .lineSequence()
+                                .map { it.trim() }
+                                .filter {
+                                    it.startsWith("vless://", ignoreCase = true) ||
+                                        it.startsWith("trojan://", ignoreCase = true) ||
+                                        it.startsWith("ss://", ignoreCase = true) ||
+                                        it.startsWith("vmess://", ignoreCase = true)
+                                }
+                                .joinToString("\n")
+                            if (extracted.isNotBlank()) return extracted
+                        }
+                        return@use
                     }
+                    return body
                 }
             } catch (_: Exception) {
             }
@@ -456,11 +494,15 @@ object VlessSubscriptionTester {
         preferMobileReality: Boolean,
         excludeRuNodes: Boolean,
         operator: MobileOperatorProfile,
-        cancelFlag: AtomicBoolean
+        cancelFlag: AtomicBoolean,
+        excludedRuCounter: AtomicInteger,
+        failedPayloadCounter: AtomicInteger,
+        batchErrCounter: AtomicInteger
     ): List<VlessNode> {
         if (batch.isEmpty()) return emptyList()
         val cfgFile = File(context.cacheDir, "xray_batch_test.json")
         var proc: Process? = null
+        val errTail = Collections.synchronizedList(mutableListOf<String>())
         try {
             val sysDns = WifiProfileMonitor.getUnderlyingIpv4DnsServers(context)
             val preResolved = preResolveBatchHosts(context, batch)
@@ -469,7 +511,8 @@ object VlessSubscriptionTester {
                     nodes = batch,
                     basePort = VlessCatalog.BATCH_TEST_BASE_PORT,
                     systemDnsIps = sysDns,
-                    preResolvedHosts = preResolved
+                    preResolvedHosts = preResolved,
+                    logLevel = "warning"
                 )
             )
             val pb = ProcessBuilder(xrayBin.absolutePath, "run", "-c", cfgFile.absolutePath)
@@ -481,19 +524,26 @@ object VlessSubscriptionTester {
             val pRef = proc
             Thread({
                 try {
-                    pRef.inputStream.bufferedReader().use { r ->
-                        while (r.readLine() != null) { /* drain */ }
+                    pRef.inputStream.bufferedReader().useLines { lines ->
+                        for (ln in lines) {
+                            if (ln.contains("Error", ignoreCase = true) ||
+                                ln.contains("Failed", ignoreCase = true) ||
+                                ln.contains("invalid", ignoreCase = true)
+                            ) {
+                                if (errTail.size < 6) errTail.add(ln.take(200))
+                            }
+                        }
                     }
                 } catch (_: Exception) {
                 }
             }, "XrayBatchDrain").apply { isDaemon = true; start() }
 
-            val deadline = System.currentTimeMillis() + 3000L
+            val deadline = System.currentTimeMillis() + 3600L
             var ready = false
             while (System.currentTimeMillis() < deadline && proc.isAlive && !cancelFlag.get()) {
                 try {
                     Socket().use { s ->
-                        s.connect(InetSocketAddress("127.0.0.1", VlessCatalog.BATCH_TEST_BASE_PORT), 180)
+                        s.connect(InetSocketAddress("127.0.0.1", VlessCatalog.BATCH_TEST_BASE_PORT), 200)
                         ready = true
                     }
                 } catch (_: Exception) {
@@ -501,25 +551,41 @@ object VlessSubscriptionTester {
                 if (ready) break
                 try { Thread.sleep(45L) } catch (_: InterruptedException) { break }
             }
-            if (!ready || cancelFlag.get()) return emptyList()
+            if (!ready || cancelFlag.get()) {
+                if (!cancelFlag.get()) {
+                    batchErrCounter.incrementAndGet()
+                    val reason = errTail.joinToString(" | ").ifBlank { "alive=${proc.isAlive}" }
+                    AppSettings.logW("VLESS_BATCH", "Батч (${batch.size} узлов) не стартовал: $reason")
+                }
+                return emptyList()
+            }
 
             val results = Collections.synchronizedList(mutableListOf<VlessNode>())
-            val ex = Executors.newFixedThreadPool(minOf(16, batch.size))
+            val ex = Executors.newFixedThreadPool(minOf(12, batch.size))
             try {
                 val tasks = batch.mapIndexed { idx, node ->
                     Callable {
                         if (cancelFlag.get()) return@Callable
                         val port = VlessCatalog.BATCH_TEST_BASE_PORT + idx
-                        val tested = probeNodeTargetsThroughSocks5(node, port, preferMobileReality, excludeRuNodes, operator)
-                        if (tested.ok) results.add(tested)
+                        val tested = probeNodeTargetsThroughSocks5(
+                            node = node,
+                            localSocksPort = port,
+                            preferMobileReality = preferMobileReality,
+                            excludeRuNodes = excludeRuNodes,
+                            operator = operator,
+                            excludedRuCounter = excludedRuCounter,
+                            failedPayloadCounter = failedPayloadCounter
+                        )
+                        if (tested.ok && tested.dataVerified) results.add(tested)
                     }
                 }
-                ex.invokeAll(tasks, 18, TimeUnit.SECONDS)
+                ex.invokeAll(tasks, 26, TimeUnit.SECONDS)
             } finally {
                 ex.shutdownNow()
             }
             return results.toList()
         } catch (e: Exception) {
+            batchErrCounter.incrementAndGet()
             AppSettings.logW("VLESS_SCAN", "Ошибка батч-теста Xray: ${e.message}")
             return emptyList()
         } finally {
@@ -542,45 +608,61 @@ object VlessSubscriptionTester {
         localSocksPort: Int,
         preferMobileReality: Boolean,
         excludeRuNodes: Boolean,
-        operator: MobileOperatorProfile
+        operator: MobileOperatorProfile,
+        excludedRuCounter: AtomicInteger,
+        failedPayloadCounter: AtomicInteger
     ): VlessNode {
-        // 1. Базовая проверка HTTP + страна выхода через cloudflare.com/cdn-cgi/trace
-        val (tracePing, exitCc) = probeCloudflareTraceViaSocks5(localSocksPort, timeoutMs = 2600)
+        // 1. Базовая проверка Reality/TLS handshake + страна выхода через cloudflare.com/cdn-cgi/trace
+        val (tracePing, exitCc) = probeCloudflareTraceViaSocks5(localSocksPort, timeoutMs = 3800)
         val webPing = if (tracePing > 0) {
             tracePing
         } else {
-            httpsProbeViaSocks5(localSocksPort, "www.gstatic.com", "/generate_204", timeoutMs = 2500, checkGeoblock = false)
+            httpsProbeViaSocks5(localSocksPort, "www.gstatic.com", "/generate_204", timeoutMs = 3200, checkGeoblock = false)
         }
         if (webPing <= 0) {
-            return node.copy(ok = false, realPingMs = 9999, passedTargets = 0, totalTargets = 5)
+            return node.copy(ok = false, realPingMs = 9999, passedTargets = 0, totalTargets = 5, dataVerified = false, geminiOk = false)
         }
         val isRuExit = exitCc.equals("RU", true) || exitCc.equals("BY", true)
         if (excludeRuNodes && isRuExit) {
-            return node.copy(ok = false, realPingMs = 9999, passedTargets = 0, totalTargets = 5, exitCountry = exitCc)
+            excludedRuCounter.incrementAndGet()
+            return node.copy(ok = false, realPingMs = 9999, passedTargets = 0, totalTargets = 5, exitCountry = exitCc, dataVerified = false, geminiOk = false)
         }
 
-        // 2. Реальная передача данных > 16 КБ (отсекает 16КБ-троттлинг ТСПУ)
-        val dataBytes = probeRealPayloadViaSocks5(localSocksPort, timeoutMs = 3000)
-        val dataOk = dataBytes >= 18_000
+        // 2. Жёсткая проверка реальной передачи данных >= 16 КБ (отсекает TCP-призраков и 16КБ-фриз ТСПУ!)
+        val dataBytes = probeRealPayloadViaSocks5(localSocksPort, timeoutMs = 4000)
+        val dataOk = dataBytes >= 16_384
+        if (!dataOk) {
+            failedPayloadCounter.incrementAndGet()
+            return node.copy(
+                ok = false,
+                realPingMs = 9999,
+                passedTargets = 0,
+                totalTargets = 5,
+                exitCountry = exitCc,
+                dataVerified = false,
+                geminiOk = false,
+                targetDetails = "Отсеян: payload=${dataBytes}Б (<16КБ)"
+            )
+        }
 
         // 3. Проверка Gemini (реальный HTTP GET + геоблок)
         val gemPing = if (!isRuExit) {
-            httpsProbeViaSocks5(localSocksPort, "gemini.google.com", "/app", timeoutMs = 2800, checkGeoblock = true)
+            httpsProbeViaSocks5(localSocksPort, "gemini.google.com", "/app", timeoutMs = 3200, checkGeoblock = true)
         } else -1
         val geminiOk = gemPing > 0
 
         // 4. YouTube (реальный HTTP 204/200)
-        val ytPing = httpsProbeViaSocks5(localSocksPort, "www.youtube.com", "/generate_204", timeoutMs = 2200, checkGeoblock = false)
+        val ytPing = httpsProbeViaSocks5(localSocksPort, "www.youtube.com", "/generate_204", timeoutMs = 2600, checkGeoblock = false)
 
         // 5. Telegram (HTTP GET на telegram.org или fallback DC4 TLS)
-        val tgHttp = httpsProbeViaSocks5(localSocksPort, "telegram.org", "/", timeoutMs = 2200, checkGeoblock = false)
-        val tgPing = if (tgHttp > 0) tgHttp else tlsOnlyProbeViaSocks5(localSocksPort, "149.154.167.99", 443, sniHost = "web.telegram.org", timeoutMs = 2000)
+        val tgHttp = httpsProbeViaSocks5(localSocksPort, "telegram.org", "/", timeoutMs = 2600, checkGeoblock = false)
+        val tgPing = if (tgHttp > 0) tgHttp else tlsOnlyProbeViaSocks5(localSocksPort, "149.154.167.99", 443, sniHost = "web.telegram.org", timeoutMs = 2400)
 
-        var passed = 1
+        var passed = 2 // Web/trace + >16KB payload оба подтверждены
         val details = buildList {
             val ccTag = if (exitCc.isNotEmpty()) "[$exitCc] " else ""
             add("${ccTag}Web✓(${webPing}мс)")
-            if (dataOk) { passed++; add("24КБ✓") } else add("24КБ✖")
+            add("24КБ✓(${dataBytes / 1024}КБ)")
             if (geminiOk) { passed++; add("Gemini✓") } else add(if (isRuExit) "Gemini✖(РФ)" else "Gemini✖")
             if (ytPing > 0) { passed++; add("YT✓") } else add("YT✖")
             if (tgPing > 0) { passed++; add("TG✓") } else add("TG✖")
@@ -594,7 +676,7 @@ object VlessSubscriptionTester {
             ok = true,
             lastCheckedMs = System.currentTimeMillis(),
             geminiOk = geminiOk,
-            dataVerified = dataOk,
+            dataVerified = true,
             exitCountry = exitCc
         )
         return updated.copy(score = VlessCatalog.computeScore(updated, preferMobileReality, operator))
@@ -671,16 +753,16 @@ object VlessSubscriptionTester {
             minNeededBytes = 20_000,
             timeoutMs = timeoutMs
         )
-        if (cfBytes >= 18_000) return cfBytes
-        val ytBytes = downloadHttpBodyBytesViaSocks5(
+        if (cfBytes >= 16_384) return cfBytes
+        val googleBytes = downloadHttpBodyBytesViaSocks5(
             socksPort = socksPort,
-            targetHost = "www.youtube.com",
-            path = "/robots.txt",
-            minNeededBytes = 1024,
-            timeoutMs = minOf(timeoutMs, 2200)
+            targetHost = "www.google.com",
+            path = "/",
+            minNeededBytes = 16_384,
+            timeoutMs = minOf(timeoutMs, 3200)
         )
-        if (ytBytes >= 512) return 18_500
-        return maxOf(cfBytes, ytBytes)
+        if (googleBytes >= 16_384) return googleBytes
+        return maxOf(cfBytes, googleBytes)
     }
 
     private fun downloadHttpBodyBytesViaSocks5(

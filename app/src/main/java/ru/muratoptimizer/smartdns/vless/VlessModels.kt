@@ -125,15 +125,27 @@ data class VlessNode(
 ) {
     fun effectivePingMs(): Int = if (realPingMs in 1..8999) realPingMs else tcpPingMs
 
+    fun isRealVerified(): Boolean = ok && realPingMs in 1..8999 && passedTargets > 0
+
+    fun isRussianExitCountry(): Boolean = exitCountry.trim().uppercase().let { it == "RU" || it == "BY" }
+
     fun hasGeminiAccess(): Boolean = geminiOk || targetDetails.contains("Gemini✓")
 
     fun hasRealData(): Boolean = dataVerified || targetDetails.contains("24КБ✓") || targetDetails.contains("Данные✓")
 
     fun isLikelyRussianServer(): Boolean {
         val cc = exitCountry.trim().uppercase()
-        if (cc == "RU" || cc == "BY") return true
-        if (cc.length == 2) return false
+        if (cc.length == 2) return cc == "RU" || cc == "BY"
         val low = name.lowercase()
+        val foreignOrRelayMarkers = listOf(
+            "🇺🇸", "🇩🇪", "🇳🇱", "🇫🇮", "🇫🇷", "🇬🇧", "🇸🇪", "🇨🇭", "🇵🇱", "🇱🇹",
+            "🇱🇻", "🇪🇪", "🇨🇿", "🇦🇹", "🇰🇿", "🇹🇷", "🇸🇬", "🇯🇵", "🇨🇦", "🇧🇷",
+            "🇪🇺", "🇺🇦", "🇳🇴", "🇩🇰", "->", "→", "relay", "каскад", "мост",
+            "wl", "whitelist", "бс", "bypass", "cidr", "sni"
+        )
+        if (foreignOrRelayMarkers.any { name.contains(it) || low.contains(it) }) {
+            return false
+        }
         return name.contains("🇷🇺") ||
             low.contains("russia") ||
             low.contains("moscow") ||

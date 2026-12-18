@@ -11,22 +11,30 @@ object VlessCatalog {
     const val LOCAL_VLESS_SOCKS_PORT = 1095
     const val BATCH_TEST_BASE_PORT = 11100
 
+    val DEPRECATED_SOURCE_IDS: Set<String> = setOf(
+        "zieng2_hub_mos",
+        "zieng2_codeberg",
+        "zieng2_gitlab",
+        "igareck_white_sni",
+        "byewhitelists2"
+    )
+
     val DEFAULT_SUB_SOURCES: List<VlessSubSource> = listOf(
         VlessSubSource(
-            id = "zieng2_hub_mos",
-            name = "zieng2/wl — Mirror hub.mos.ru (работает в БС РФ)",
-            url = "https://hub.mos.ru/zieng2/wl/raw/main/list_universal.txt",
+            id = "zieng2_gitverse",
+            name = "zieng2/wl — Mirror gitverse.ru (РФ, все операторы)",
+            url = "https://gitverse.ru/api/repos/zieng2/wl/raw/branch/master/list_universal.txt",
             category = "Белые списки (РФ зеркало)",
             enabled = true,
             operators = emptySet()
         ),
         VlessSubSource(
-            id = "zieng2_gitverse",
-            name = "zieng2/wl — Mirror gitverse.ru (работает в БС РФ)",
-            url = "https://gitverse.ru/api/repos/zieng2/wl/raw/branch/master/list_universal.txt",
+            id = "zieng2_gitverse_lite",
+            name = "zieng2/wl — list_lite gitverse.ru (РФ зеркало)",
+            url = "https://gitverse.ru/api/repos/zieng2/wl/raw/branch/master/list_lite.txt",
             category = "Белые списки (РФ зеркало)",
             enabled = true,
-            operators = emptySet()
+            operators = setOf("mts", "tele2", "yota", "megafon", "beeline")
         ),
         VlessSubSource(
             id = "zieng2_github",
@@ -37,28 +45,76 @@ object VlessCatalog {
             operators = emptySet()
         ),
         VlessSubSource(
-            id = "zieng2_codeberg",
-            name = "zieng2/wl — Mirror Codeberg",
-            url = "https://codeberg.org/zieng2/wl/raw/branch/main/vless_universal.txt",
-            category = "Белые списки (зеркало)",
-            enabled = true,
-            operators = emptySet()
-        ),
-        VlessSubSource(
-            id = "zieng2_gitlab",
-            name = "zieng2/wl — Mirror GitLab",
-            url = "https://gitlab.com/zieng2/wl/raw/main/vless_universal.txt",
-            category = "Белые списки (зеркало)",
-            enabled = true,
-            operators = emptySet()
-        ),
-        VlessSubSource(
             id = "zieng2_lite",
-            name = "zieng2/wl — vless_lite (лёгкий БС: МТС/Т2/Yota)",
+            name = "zieng2/wl — vless_lite (лёгкий БС: МТС/Т2/Yota/МегаФон/Билайн)",
             url = "https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt",
             category = "Белые списки",
             enabled = true,
-            operators = setOf("mts", "tele2", "yota", "megafon")
+            operators = setOf("mts", "tele2", "yota", "megafon", "beeline")
+        ),
+        VlessSubSource(
+            id = "igareck_wl_cidr_checked",
+            name = "igareck — WHITE-CIDR-RU-checked (VK/Яндекс/CDNvideo/Билайн)",
+            url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt",
+            category = "CIDR РФ (проверено)",
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "igareck_wl_cidr_all",
+            name = "igareck — WHITE-CIDR-RU-all (все РФ CIDR)",
+            url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-all.txt",
+            category = "CIDR РФ",
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "igareck_wl_reality_mobile",
+            name = "igareck — VLESS Reality White-Lists Mobile РФ",
+            url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+            category = "Reality БС Mobile",
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "igareck_wl_cidr_yandex",
+            name = "igareck — WHITE-CIDR-RU-checked (Яндекс зеркало для БС)",
+            url = "https://translate.yandex.ru/translate?url=https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/WHITE-CIDR-RU-checked.txt&lang=de-de",
+            category = "CIDR РФ (БС зеркало)",
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "igareck_wl_mobile_yandex",
+            name = "igareck — Reality Mobile РФ (Яндекс зеркало для БС)",
+            url = "https://translate.yandex.ru/translate?url=https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/Vless-Reality-White-Lists-Rus-Mobile.txt&lang=de-de",
+            category = "Reality БС (зеркало)",
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "igareck_wl_reality_gitlab",
+            name = "igareck — Reality Mobile РФ (GitLab зеркало)",
+            url = "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+            category = "Reality БС зеркало",
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "igareck_black_mobile",
+            name = "igareck — BLACK_VLESS_RUS_mobile",
+            url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
+            category = "Мобильный обход",
+            enabled = true,
+            operators = setOf("beeline", "megafon")
+        ),
+        VlessSubSource(
+            id = "rjsxrd_bypass_all",
+            name = "whoahaow/rjsxrd — bypass-all (Xray-проверено)",
+            url = "https://raw.githubusercontent.com/whoahaow/rjsxrd/main/githubmirror/bypass/bypass-all.txt",
+            category = "Белые списки (Xray OK)",
+            enabled = true,
+            operators = emptySet()
         ),
         VlessSubSource(
             id = "wlunlocker_wl_all",
@@ -117,46 +173,6 @@ object VlessCatalog {
             operators = setOf("mts", "megafon", "tele2", "yota", "beeline")
         ),
         VlessSubSource(
-            id = "igareck_wl_reality_mobile",
-            name = "igareck — VLESS Reality White-Lists Mobile РФ",
-            url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
-            category = "Reality БС Mobile",
-            enabled = true,
-            operators = emptySet()
-        ),
-        VlessSubSource(
-            id = "igareck_wl_reality_gitlab",
-            name = "igareck — Reality Mobile РФ (GitLab зеркало)",
-            url = "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
-            category = "Reality БС зеркало",
-            enabled = true,
-            operators = emptySet()
-        ),
-        VlessSubSource(
-            id = "igareck_white_sni",
-            name = "igareck — WHITE-SNI-RU-all (Билайн/МТС/МегаФон)",
-            url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-SNI-RU-all.txt",
-            category = "Белые SNI",
-            enabled = true,
-            operators = setOf("beeline", "mts", "megafon")
-        ),
-        VlessSubSource(
-            id = "igareck_black_mobile",
-            name = "igareck — BLACK_VLESS_RUS_mobile",
-            url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
-            category = "Мобильный обход",
-            enabled = true,
-            operators = setOf("beeline", "megafon")
-        ),
-        VlessSubSource(
-            id = "byewhitelists2",
-            name = "ByeWhiteLists2 — Коллекция обхода БС",
-            url = "https://raw.githubusercontent.com/ByeWhiteLists/ByeWhiteLists2/main/ByeWhiteLists2.txt",
-            category = "Белые списки",
-            enabled = true,
-            operators = emptySet()
-        ),
-        VlessSubSource(
             id = "hardvpn_wl_all",
             name = "HardVPN — WHITELIST-ALL (VLESS Reality)",
             url = "https://raw.githubusercontent.com/ksenkovsolo/HardVPN-bypass-WhiteLists-/main/WHITELIST-ALL.txt",
@@ -213,6 +229,51 @@ object VlessCatalog {
         }
     }
 
+    private val VALID_REALITY_PBK = Regex("^[A-Za-z0-9_+/=-]{42,45}$")
+    private val VALID_HEX = Regex("^[0-9a-fA-F]+$")
+    private val ALLOWED_FINGERPRINTS = setOf("chrome", "firefox", "safari", "ios", "edge", "android", "random")
+
+    fun normalizeShortId(raw: String): String? {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return ""
+        if (clean.length > 16 || !VALID_HEX.matches(clean)) return null
+        val padded = if (clean.length % 2 == 1) "${clean}0" else clean
+        return padded.lowercase()
+    }
+
+    fun normalizeFlow(raw: String, network: String, security: String): String {
+        val allowFlow = (network == "raw" || network == "tcp") &&
+            (security == "reality" || security == "tls")
+        if (!allowFlow) return ""
+        val clean = raw.trim().lowercase()
+        return when (clean) {
+            "xtls-rprx-vision", "xtls-rprx-vision-udp443" -> clean
+            else -> ""
+        }
+    }
+
+    fun normalizeFingerprint(raw: String): String {
+        val clean = raw.trim().lowercase()
+        if (clean.isEmpty() || clean == "randomized" || clean == "auto") return "chrome"
+        return if (clean in ALLOWED_FINGERPRINTS) clean else "chrome"
+    }
+
+    fun isValidForXray26(node: VlessNode): Boolean {
+        if (node.host.isBlank() || node.credential.isBlank() || node.port !in 1..65535) return false
+        if (node.security == "reality") {
+            if (!VALID_REALITY_PBK.matches(node.publicKey.trim())) return false
+            if (normalizeShortId(node.shortId) == null) return false
+        }
+        if ((node.network == "xhttp" || node.network == "splithttp") && node.extraJson.isNotBlank()) {
+            try {
+                JSONObject(node.extraJson)
+            } catch (_: Exception) {
+                return false
+            }
+        }
+        return true
+    }
+
     private fun parseVlessOrTrojan(uri: String, proto: String, sourceName: String): VlessNode? {
         try {
             val body = uri.substringAfter("://")
@@ -250,12 +311,13 @@ object VlessCatalog {
             }
             if (proto == "vless" && security == "none") return null
 
-            val flow = (params["flow"] ?: "").trim()
+            val flow = normalizeFlow(params["flow"] ?: "", network, security)
             val encryption = (params["encryption"] ?: "none").trim().ifEmpty { "none" }
             val sni = (params["sni"] ?: params["peer"] ?: "").trim()
-            val fp = (params["fp"] ?: params["fingerprint"] ?: "").trim()
+            val fp = normalizeFingerprint(params["fp"] ?: params["fingerprint"] ?: "")
             val pbk = (params["pbk"] ?: params["publicKey"] ?: "").trim()
-            val sid = (params["sid"] ?: params["shortId"] ?: "").trim()
+            val rawSid = (params["sid"] ?: params["shortId"] ?: "").trim()
+            val sid = if (security == "reality") (normalizeShortId(rawSid) ?: return null) else rawSid
             val spx = (params["spx"] ?: params["spiderX"] ?: "").trim()
             val alpn = (params["alpn"] ?: "").trim()
             val path = (params["path"] ?: params["serviceName"] ?: "").trim()
@@ -264,7 +326,7 @@ object VlessCatalog {
             val rawExtra = (params["extra"] ?: "").trim()
             val extraJson = if (rawExtra.startsWith("{") && rawExtra.endsWith("}")) rawExtra else ""
 
-            if (security == "reality" && pbk.isEmpty()) return null
+            if (security == "reality" && !VALID_REALITY_PBK.matches(pbk)) return null
 
             val tier = classifyTier(proto, network, security, flow, port)
             val dedupKey = "$proto|$host|$port|$cred|$network|$security|$sni|$path|$pbk|$sid|$flow|$mode|$alpn|$fp"
@@ -456,8 +518,12 @@ object VlessCatalog {
         val cidrBonus = if (WhitelistCidrCache.isWhitelistedIp(node.host)) {
             if (operator.preferRussianCidr) 360 else 200
         } else 0
-        val realVerifiedBonus = if (node.realPingMs in 1..8999) 450 else 0
-        return realVerifiedBonus + geminiBonus + dataBonus + ruExitPenalty + coveragePoints + baseTier + opTierDelta + sniBonus + cidrBonus + pingPoints
+        val realVerifiedBonus = if (node.isRealVerified()) 600 else 0
+        val grpcPenalty = if (node.network == "grpc") -90 else 0
+        val emptySidPenalty = if (node.security == "reality" && node.shortId.isEmpty()) -60 else 0
+        val xhttpRealityBonus = if ((node.network == "xhttp" || node.network == "splithttp") && node.security == "reality") 80 else 0
+        return realVerifiedBonus + geminiBonus + dataBonus + ruExitPenalty + coveragePoints +
+            baseTier + opTierDelta + sniBonus + cidrBonus + pingPoints + grpcPenalty + emptySidPenalty + xhttpRealityBonus
     }
 
     fun sortPool(
@@ -469,7 +535,7 @@ object VlessCatalog {
         val rescored = nodes.map { it.copy(score = computeScore(it, preferMobileReality, operator)) }
         return when (sortMode) {
             VlessSortMode.BY_COVERAGE -> rescored.sortedWith(
-                compareByDescending<VlessNode> { it.ok }
+                compareByDescending<VlessNode> { it.isRealVerified() }
                     .thenByDescending { it.hasGeminiAccess() }
                     .thenByDescending { it.hasRealData() }
                     .thenByDescending { it.passedTargets }
@@ -477,14 +543,14 @@ object VlessCatalog {
                     .thenByDescending { it.score }
             )
             VlessSortMode.BY_RATING -> rescored.sortedWith(
-                compareByDescending<VlessNode> { it.ok }
+                compareByDescending<VlessNode> { it.isRealVerified() }
                     .thenByDescending { it.hasGeminiAccess() }
                     .thenByDescending { it.hasRealData() }
                     .thenByDescending { it.score }
                     .thenBy { it.effectivePingMs() }
             )
             VlessSortMode.BY_PING -> rescored.sortedWith(
-                compareByDescending<VlessNode> { it.ok }
+                compareByDescending<VlessNode> { it.isRealVerified() }
                     .thenByDescending { it.hasRealData() }
                     .thenBy { it.effectivePingMs() }
                     .thenByDescending { it.hasGeminiAccess() }
@@ -544,7 +610,8 @@ object VlessCatalog {
         localNativeDnsPort: Int = SmartDnsLocalDnsServer.activeBoundPort,
         preResolvedHostIp: String = "",
         backupNodes: List<VlessNode> = emptyList(),
-        preResolvedMap: Map<String, String> = emptyMap()
+        preResolvedMap: Map<String, String> = emptyMap(),
+        enableObservatory: Boolean = false
     ): String {
         val root = JSONObject()
         // warning вместо info: убирает лишний поток stdout от Xray на каждый сокет и экономит CPU/RAM
@@ -560,13 +627,15 @@ object VlessCatalog {
 
         val allProxyNodes = buildList {
             add(node)
-            val seen = HashSet<String>().apply { add(node.id) }
-            for (bn in backupNodes) {
-                if (size >= 3) break
-                if (seen.add(bn.id)) add(bn)
+            if (enableObservatory) {
+                val seen = HashSet<String>().apply { add(node.id) }
+                for (bn in backupNodes) {
+                    if (size >= 3) break
+                    if (seen.add(bn.id)) add(bn)
+                }
             }
         }
-        val useHotStandby = allProxyNodes.size >= 2
+        val useHotStandby = enableObservatory && allProxyNodes.size >= 2
 
         val directDomainsArr = JSONArray()
         for (pn in allProxyNodes) {
@@ -600,9 +669,19 @@ object VlessCatalog {
             }
         }
 
-        // Все зарубежные домены — DNS-over-TCP через VLESS-туннель (работает на 100% Reality/XHTTP/WS без UDP:53)
-        dnsServers.put("tcp://1.1.1.1")
-        dnsServers.put("tcp://8.8.8.8")
+        // Все зарубежные домены — DNS-over-TCP через VLESS-туннель (короткий timeoutMs 3500мс)
+        dnsServers.put(
+            JSONObject().apply {
+                put("address", "tcp://1.1.1.1")
+                put("timeoutMs", 3500)
+            }
+        )
+        dnsServers.put(
+            JSONObject().apply {
+                put("address", "tcp://8.8.8.8")
+                put("timeoutMs", 3500)
+            }
+        )
 
         // Запасной локальный резолвер (нативный DNS оператора через локальный порт)
         dnsServers.put(
@@ -666,11 +745,14 @@ object VlessCatalog {
         } else {
             outbounds.put(buildOutboundJson(node, "proxy"))
         }
+        val dnsOutRules = JSONArray()
+            .put(JSONObject().put("action", "hijack").put("qType", "1,28"))
+            .put(JSONObject().put("action", "return").put("rCode", 5))
         outbounds.put(
             JSONObject().apply {
                 put("tag", "dns-out")
                 put("protocol", "dns")
-                put("settings", JSONObject().put("nonIPQuery", "reject"))
+                put("settings", JSONObject().put("rules", dnsOutRules))
             }
         )
         outbounds.put(
@@ -800,16 +882,19 @@ object VlessCatalog {
         nodes: List<VlessNode>,
         basePort: Int = BATCH_TEST_BASE_PORT,
         systemDnsIps: List<String> = emptyList(),
-        preResolvedHosts: Map<String, String> = emptyMap()
+        preResolvedHosts: Map<String, String> = emptyMap(),
+        localNativeDnsPort: Int = SmartDnsLocalDnsServer.activeBoundPort,
+        logLevel: String = "warning"
     ): String {
         val root = JSONObject()
-        root.put("log", JSONObject().put("loglevel", "none"))
+        root.put("log", JSONObject().put("loglevel", logLevel))
+        val effectiveLocalDnsPort = if (localNativeDnsPort in 1..65535) localNativeDnsPort else 1053
         val dnsArr = JSONArray()
+        dnsArr.put(JSONObject().put("address", "127.0.0.1").put("port", effectiveLocalDnsPort))
         for (ip in systemDnsIps.filter { isIpv4(it) && !it.startsWith("127.") }.distinct().take(2)) {
             dnsArr.put(ip)
         }
         dnsArr.put("77.88.8.8")
-        dnsArr.put("1.1.1.1")
         val dnsObj = JSONObject().apply {
             put("servers", dnsArr)
             put("queryStrategy", "UseIPv4")
@@ -843,7 +928,18 @@ object VlessCatalog {
                     put("settings", JSONObject().put("auth", "noauth").put("udp", false))
                 }
             )
-            outbounds.put(buildOutboundJson(nodes[i], outTag))
+            val cand = nodes[i]
+            if (isValidForXray26(cand)) {
+                outbounds.put(buildOutboundJson(cand, outTag))
+            } else {
+                outbounds.put(
+                    JSONObject().apply {
+                        put("tag", outTag)
+                        put("protocol", "blackhole")
+                        put("settings", JSONObject().put("response", JSONObject().put("type", "none")))
+                    }
+                )
+            }
             rules.put(
                 JSONObject().apply {
                     put("type", "field")
@@ -875,10 +971,9 @@ object VlessCatalog {
                 val user = JSONObject().apply {
                     put("id", node.credential)
                     put("encryption", node.encryption.ifBlank { "none" })
-                    val allowFlow = (node.network == "raw" || node.network == "tcp") &&
-                        (node.security == "reality" || node.security == "tls")
-                    if (allowFlow && node.flow.isNotEmpty()) {
-                        put("flow", node.flow)
+                    val validFlow = normalizeFlow(node.flow, node.network, node.security)
+                    if (validFlow.isNotEmpty()) {
+                        put("flow", validFlow)
                     }
                 }
                 val vnext = JSONObject().apply {
@@ -939,7 +1034,7 @@ object VlessCatalog {
         ss.put("security", node.security.ifBlank { "none" })
 
         val effectiveSni = node.sni.ifBlank { node.hostHeader.ifBlank { node.host } }
-        val effectiveFp = node.fingerprint.ifBlank { "chrome" }
+        val effectiveFp = normalizeFingerprint(node.fingerprint)
 
         if (node.security == "reality") {
             ss.put(
@@ -947,8 +1042,8 @@ object VlessCatalog {
                 JSONObject().apply {
                     put("serverName", effectiveSni)
                     put("fingerprint", effectiveFp)
-                    put("publicKey", node.publicKey)
-                    put("shortId", node.shortId)
+                    put("publicKey", node.publicKey.trim())
+                    put("shortId", normalizeShortId(node.shortId) ?: "")
                     put("spiderX", node.spiderX.ifBlank { "/" })
                 }
             )
@@ -956,7 +1051,6 @@ object VlessCatalog {
             val tls = JSONObject().apply {
                 put("serverName", effectiveSni)
                 put("fingerprint", effectiveFp)
-                put("allowInsecure", true)
             }
             if (node.alpn.isNotEmpty()) {
                 val arr = JSONArray()
@@ -973,7 +1067,14 @@ object VlessCatalog {
                 val xh = JSONObject().apply {
                     if (node.hostHeader.isNotEmpty()) put("host", node.hostHeader)
                     put("path", node.path.ifBlank { "/" })
-                    if (node.mode.isNotEmpty()) put("mode", node.mode)
+                    val cleanMode = node.mode.trim().lowercase()
+                    put(
+                        "mode",
+                        when (cleanMode) {
+                            "auto", "packet-up", "stream-up", "stream-one" -> cleanMode
+                            else -> "auto"
+                        }
+                    )
                 }
                 if (node.extraJson.startsWith("{")) {
                     try {

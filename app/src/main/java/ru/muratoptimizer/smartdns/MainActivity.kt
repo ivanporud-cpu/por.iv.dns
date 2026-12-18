@@ -683,7 +683,7 @@ class MainActivity : AppCompatActivity() {
         uiScope.launch {
             val loaded = withContext(Dispatchers.IO) {
                 WhitelistCidrCache.ensureLoaded(this@MainActivity)
-                val effOp = MobileOperatorProfile.resolveEffective(this@MainActivity, curSettingsSnap.vlessOperatorCode)
+                val scoringOp = MobileOperatorProfile.resolveScoringProfile(this@MainActivity, curSettingsSnap.vlessOperatorCode)
                 val ai = RouteRanker.sortResults(AppSettings.loadScanResults(this@MainActivity, StrategyScope.AI), curAiSort)
                 val web = RouteRanker.sortResults(AppSettings.loadScanResults(this@MainActivity, StrategyScope.WEB), curWebSort)
                 val dpi = DpiCatalog.sortDpiResults(AppSettings.loadDpiScanResults(this@MainActivity), curDpiSortByPing)
@@ -695,7 +695,7 @@ class MainActivity : AppCompatActivity() {
                     AppSettings.loadVlessPool(this@MainActivity),
                     curVlessSort,
                     curSettingsSnap.vlessPreferMobileReality,
-                    effOp
+                    scoringOp
                 )
                 val rServers = AppSettings.loadRemoteServers(this@MainActivity)
                 val hcCnt = PlusBlobAndFlowsealManager.countHostCacheEntries(this@MainActivity)
@@ -1334,8 +1334,9 @@ class MainActivity : AppCompatActivity() {
                 val chosen = MobileOperatorProfile.values().getOrNull(position) ?: return
                 if (chosen.code != settings.vlessOperatorCode) {
                     val effOp = MobileOperatorProfile.resolveEffective(this@MainActivity, chosen.code)
+                    val scoringOp = MobileOperatorProfile.resolveScoringProfile(this@MainActivity, chosen.code)
                     updateSettings(settings.copy(vlessOperatorCode = chosen.code), reloadVpn = false)
-                    vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, effOp)
+                    vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, scoringOp)
                     AppSettings.saveVlessPool(this@MainActivity, vlessPool)
                     SmartDnsVpnService.notifyVlessPoolUpdated(this@MainActivity)
                     renderVlessTab(selectActive = true)
@@ -1900,7 +1901,7 @@ class MainActivity : AppCompatActivity() {
         btnVlessPreferReality.setOnClickListener {
             val next = !settings.vlessPreferMobileReality
             updateSettings(settings.copy(vlessPreferMobileReality = next), reloadVpn = false)
-            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, next, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
+            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, next, MobileOperatorProfile.resolveScoringProfile(this, settings.vlessOperatorCode))
             AppSettings.saveVlessPool(this, vlessPool)
             SmartDnsVpnService.notifyVlessPoolUpdated(this)
             renderVlessTab(selectActive = true)
@@ -1943,21 +1944,21 @@ class MainActivity : AppCompatActivity() {
         btnVlessDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnVlessDownloadLog, origLabel = "⬇ Лог") }
         btnVlessSortRating.setOnClickListener {
             vlessSortMode = VlessSortMode.BY_RATING
-            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
+            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveScoringProfile(this, settings.vlessOperatorCode))
             AppSettings.saveVlessPool(this, vlessPool)
             SmartDnsVpnService.notifyVlessPoolUpdated(this)
             renderVlessTab(selectActive = true)
         }
         btnVlessSortPing.setOnClickListener {
             vlessSortMode = VlessSortMode.BY_PING
-            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
+            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveScoringProfile(this, settings.vlessOperatorCode))
             AppSettings.saveVlessPool(this, vlessPool)
             SmartDnsVpnService.notifyVlessPoolUpdated(this)
             renderVlessTab(selectActive = true)
         }
         btnVlessSortCoverage.setOnClickListener {
             vlessSortMode = VlessSortMode.BY_COVERAGE
-            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveEffective(this, settings.vlessOperatorCode))
+            vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveScoringProfile(this, settings.vlessOperatorCode))
             AppSettings.saveVlessPool(this, vlessPool)
             SmartDnsVpnService.notifyVlessPoolUpdated(this)
             renderVlessTab(selectActive = true)
@@ -6084,8 +6085,8 @@ class MainActivity : AppCompatActivity() {
                             val merged = LinkedHashMap<String, VlessNode>()
                             for (n in marked) merged[n.id] = n
                             for (n in curPoolSnap) merged.putIfAbsent(n.id, n)
-                            val effOp = MobileOperatorProfile.resolveEffective(this@MainActivity, opCode)
-                            val sorted = VlessCatalog.sortPool(merged.values.toList(), curSortMode, preferReality, effOp)
+                            val scoringOp = MobileOperatorProfile.resolveScoringProfile(this@MainActivity, opCode)
+                            val sorted = VlessCatalog.sortPool(merged.values.toList(), curSortMode, preferReality, scoringOp)
                             AppSettings.saveVlessPool(this@MainActivity, sorted)
                             AppSettings.mergeDownloadedIntoCacheAndReserve(this@MainActivity, marked, preferReality)
                             marked to sorted

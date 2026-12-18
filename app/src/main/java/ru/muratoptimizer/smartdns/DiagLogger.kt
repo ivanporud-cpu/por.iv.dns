@@ -433,12 +433,25 @@ object DiagLogger {
         for (dnsHost in listOf("yandex.ru", "google.com")) {
             val idx = ord++
             tasks.add(idx to {
-                probeSocks5UdpDns(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, "10.215.0.2", 53, dnsHost)
+                val res = probeSocks5UdpDns(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, "10.215.0.2", 53, dnsHost)
+                val note = if (!vSnap.running || activeNode?.isRealVerified() != true) {
+                    " [proxy_unverified=${activeNode?.realPingMs ?: -1}ms]"
+                } else ""
+                "$res$note"
             })
+        }
+        // Независимая диагностика прямого DoH (развязана с proxy-0)
+        for ((dohLabel, dohIp, dohHost, dohPath) in listOf(
+            arrayOf("dns.yandex.ru", "77.88.8.8", "common.dot.dns.yandex.net", "/dns-query"),
+            arrayOf("1.1.1.1", "1.1.1.1", "cloudflare-dns.com", "/dns-query")
+        )) {
+            val idx = ord++
+            tasks.add(idx to { probeDirectDohTcp(underNet, dohLabel, dohIp, dohHost, dohPath) })
         }
         for ((host, path, note) in listOf(
             Triple("yandex.ru", "/", "expect_direct"),
             Triple("www.gosuslugi.ru", "/", "expect_direct"),
+            Triple("cloudflare.com", "/cdn-cgi/trace", "expect_proxy"),
             Triple("www.gstatic.com", "/generate_204", "expect_proxy"),
             Triple("cp.cloudflare.com", "/generate_204", "expect_proxy"),
             Triple("gemini.google.com", "/app", "expect_proxy")
@@ -462,6 +475,46 @@ object DiagLogger {
             ex.shutdownNow()
         }
         return results.sortedBy { it.first }.map { it.second }
+    }
+
+    private fun probeDirectDohTcp(
+        underNet: android.net.Network?,
+        label: String,
+        ip: String,
+        sniHost: String,
+        path: String
+    ): String {
+        val t0 = System.nanoTime()
+        var raw: Socket? = null
+        var ssl: SSLSocket? = null
+        return try {
+            raw = if (underNet != null) underNet.socketFactory.createSocket() else Socket()
+            raw.tcpNoDelay = true
+            raw.connect(InetSocketAddress(ip, 443), 2200)
+            raw.soTimeout = 2600
+            val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
+            ssl = sf.createSocket(raw, sniHost, 443, true) as SSLSocket
+            ssl.soTimeout = 2600
+            ssl.startHandshake()
+            val req = "GET $path?name=yandex.ru&type=A HTTP/1.1\r\n" +
+                "Host: $sniHost\r\n" +
+                "Accept: application/dns-json\r\n" +
+                "Connection: close\r\n\r\n"
+            ssl.outputStream.write(req.toByteArray(Charsets.US_ASCII))
+            ssl.outputStream.flush()
+            val buf = ByteArray(1024)
+            val n = ssl.inputStream.read(buf)
+            val ms = (System.nanoTime() - t0) / 1_000_000L
+            if (n <= 0) return "PROBE_DOH_DIRECT[$label] EOF ${ms}ms"
+            val firstLine = String(buf, 0, n, Charsets.UTF_8).substringBefore("\r\n")
+            "PROBE_DOH_DIRECT[$label] OK ${ms}ms -> $firstLine"
+        } catch (e: Exception) {
+            val ms = (System.nanoTime() - t0) / 1_000_000L
+            "PROBE_DOH_DIRECT[$label] FAIL ${ms}ms -> ${e.javaClass.simpleName}: ${e.message}"
+        } finally {
+            try { ssl?.close() } catch (_: Exception) {}
+            try { raw?.close() } catch (_: Exception) {}
+        }
     }
 
     private fun probeLocalUdpDns(host: String, port: Int, qName: String): String {
@@ -734,7 +787,10 @@ object DiagLogger {
         val cacheCount = AppSettings.getVlessDownloadedCacheCount(context)
         val sources = AppSettings.loadVlessSources(context)
         val effOp = MobileOperatorProfile.resolveEffective(context, settings.vlessOperatorCode)
+        val scoringOp = MobileOperatorProfile.resolveScoringProfile(context, settings.vlessOperatorCode)
         val opSources = VlessCatalog.sourcesForOperator(sources, effOp)
+        val verifiedCnt = pool.count { it.isRealVerified() }
+        val ghostsCnt = pool.size - verifiedCnt
 
         sb.append("\n========================================================================\n")
         sb.append("  [VLESS_XRAY_DEEP_STATE]\n")
@@ -742,8 +798,8 @@ object DiagLogger {
         sb.append("running=${vs.running} | xrayBinPresent=${vs.xrayBinaryPresent} | activeIdx=${vs.activeIndex} | reserve=${vs.reserveCount} | lastPingMs=${vs.lastPingMs} | failovers=${vs.failovers}\n")
         sb.append("statusText='${vs.statusText}'\n")
         sb.append("lastStartError='${VlessXrayEngine.lastStartErrorDetail}' | lastXrayExitCode=${VlessXrayEngine.lastXrayExitCode}\n")
-        sb.append("poolSize=${pool.size} | offlineCacheSize=$cacheCount | cidrCache=${WhitelistCidrCache.getCidrCount()} | sniCache=${WhitelistCidrCache.getSniCount()}\n")
-        sb.append("effectiveOp=${effOp.code}(${effOp.title}) | sourcesTotal=${sources.size} enabled=${sources.count { it.enabled }} matchedOp=${opSources.size}\n")
+        sb.append("poolSize=${pool.size}(verified=$verifiedCnt, ghosts=$ghostsCnt) | offlineCacheSize=$cacheCount | cidrCache=${WhitelistCidrCache.getCidrCount()} | sniCache=${WhitelistCidrCache.getSniCount()}\n")
+        sb.append("selectedOp=${settings.vlessOperatorCode} | effectiveOp=${effOp.code}(${effOp.title}) | scoringOp=${scoringOp.code}(${scoringOp.title}) | sourcesTotal=${sources.size} enabled=${sources.count { it.enabled }} matchedOp=${opSources.size}\n")
 
         val act = vs.activeNode ?: pool.firstOrNull { it.id == settings.vlessActiveNodeId }
         if (act != null) {

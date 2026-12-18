@@ -37,7 +37,8 @@ enum class MobileOperatorProfile(
         preferredSnis = setOf(
             "mts.ru", "vk.com", "eh.vk.com", "passport.yandex.ru", "ya.ru", "yandex.ru",
             "gosuslugi.ru", "sberbank.ru", "ozon.ru", "wb.ru", "wildberries.ru",
-            "max.ru", "dzen.ru", "rutube.ru", "ok.ru", "mail.ru", "sferum.ru", "mos.ru"
+            "max.ru", "dzen.ru", "rutube.ru", "ok.ru", "mail.ru", "sferum.ru", "mos.ru",
+            "avito.ru", "5post-gate.x5.ru"
         ),
         preferRussianCidr = true,
         xhttpBonusDelta = 80,
@@ -50,8 +51,8 @@ enum class MobileOperatorProfile(
         shortHint = "МегаФон: IP+SNI и DPI. Приоритет: Reality+Vision, XHTTP packet-up, белые CIDR и SNI VK/Яндекс/МегаФон/Ozon.",
         preferredSnis = setOf(
             "megafon.ru", "vk.com", "eh.vk.com", "passport.yandex.ru", "ya.ru", "yandex.ru",
-            "mail.ru", "ok.ru", "ozon.ru", "wb.ru", "avito.ru", "max.ru", "gosuslugi.ru",
-            "sberbank.ru", "rutube.ru", "bakarova-top.ru"
+            "mail.ru", "ok.ru", "ozon.ru", "wb.ru", "wildberries.ru", "avito.ru", "5post-gate.x5.ru",
+            "max.ru", "dzen.ru", "gosuslugi.ru", "sberbank.ru", "rutube.ru", "mos.ru", "bakarova-top.ru"
         ),
         preferRussianCidr = true,
         xhttpBonusDelta = 110,
@@ -63,8 +64,10 @@ enum class MobileOperatorProfile(
         title = "Билайн (250-99)",
         shortHint = "Билайн: чаще SNI-фильтр. Приоритет: Reality+Vision, XHTTP и WS с .ru/белыми SNI и EU/RU узлами.",
         preferredSnis = setOf(
-            "beeline.ru", "passport.yandex.ru", "vk.com", "eh.vk.com", "gosuslugi.ru",
-            "ozon.ru", "mail.ru", "d.nehtar.ru", "bakarova-top.ru", "dl.google.com", "max.ru"
+            "beeline.ru", "passport.yandex.ru", "yandex.ru", "ya.ru", "dzen.ru", "vk.com", "eh.vk.com",
+            "gosuslugi.ru", "sberbank.ru", "ozon.ru", "wb.ru", "wildberries.ru", "mail.ru",
+            "avito.ru", "5post-gate.x5.ru", "rutube.ru", "mos.ru", "d.nehtar.ru", "bakarova-top.ru",
+            "dl.google.com", "max.ru"
         ),
         preferRussianCidr = false,
         xhttpBonusDelta = 90,
@@ -76,8 +79,9 @@ enum class MobileOperatorProfile(
         title = "Т2 / Tele2 (250-20)",
         shortHint = "Т2 (Tele2): режет UDP и не-белые IP. Приоритет: Reality+Vision (TCP), XHTTP и РФ CIDR (VK/Яндекс/Т2/РТК).",
         preferredSnis = setOf(
-            "t2.ru", "tele2.ru", "rt.ru", "vk.com", "eh.vk.com", "passport.yandex.ru",
-            "gosuslugi.ru", "sberbank.ru", "max.ru", "rutube.ru", "sferum.ru", "ozon.ru", "mos.ru"
+            "t2.ru", "tele2.ru", "rt.ru", "vk.com", "eh.vk.com", "passport.yandex.ru", "yandex.ru",
+            "ya.ru", "dzen.ru", "gosuslugi.ru", "sberbank.ru", "max.ru", "rutube.ru", "sferum.ru",
+            "ozon.ru", "wb.ru", "wildberries.ru", "mail.ru", "avito.ru", "5post-gate.x5.ru", "mos.ru"
         ),
         preferRussianCidr = true,
         xhttpBonusDelta = 95,
@@ -89,8 +93,9 @@ enum class MobileOperatorProfile(
         title = "Yota (строгий БС)",
         shortHint = "Yota: самые жёсткие белые списки (строже МегаФона). Макс. приоритет: белые РФ CIDR + Reality+Vision + XHTTP.",
         preferredSnis = setOf(
-            "yota.ru", "megafon.ru", "vk.com", "eh.vk.com", "passport.yandex.ru",
-            "gosuslugi.ru", "sberbank.ru", "max.ru", "ozon.ru", "wb.ru", "mail.ru", "mos.ru"
+            "yota.ru", "megafon.ru", "vk.com", "eh.vk.com", "passport.yandex.ru", "yandex.ru", "ya.ru",
+            "dzen.ru", "gosuslugi.ru", "sberbank.ru", "max.ru", "ozon.ru", "wb.ru", "wildberries.ru",
+            "mail.ru", "avito.ru", "5post-gate.x5.ru", "rutube.ru", "mos.ru"
         ),
         preferRussianCidr = true,
         xhttpBonusDelta = 120,
@@ -102,12 +107,14 @@ enum class MobileOperatorProfile(
         title = "Все операторы (Универсальный)",
         shortHint = "Все источники обхода БС и мобильного интернета без привязки к одному оператору.",
         preferredSnis = setOf(
-            "vk.com", "eh.vk.com", "passport.yandex.ru", "gosuslugi.ru", "max.ru", "ozon.ru", "sberbank.ru"
+            "dzen.ru", "yandex.ru", "ya.ru", "passport.yandex.ru", "vk.com", "eh.vk.com",
+            "gosuslugi.ru", "mail.ru", "avito.ru", "5post-gate.x5.ru", "sberbank.ru",
+            "ozon.ru", "wb.ru", "wildberries.ru", "max.ru", "rutube.ru", "mos.ru"
         ),
-        preferRussianCidr = false,
-        xhttpBonusDelta = 0,
+        preferRussianCidr = true,
+        xhttpBonusDelta = 100,
         wsBonusDelta = 0,
-        realityVisionBonusDelta = 0
+        realityVisionBonusDelta = 130
     );
 
     companion object {
@@ -149,6 +156,15 @@ enum class MobileOperatorProfile(
             val chosen = fromCode(selectedCode)
             if (chosen != AUTO) return chosen
             return detectSimOperator(context).first
+        }
+
+        fun resolveScoringProfile(context: Context, selectedCode: String?): MobileOperatorProfile {
+            val chosen = fromCode(selectedCode)
+            if (chosen == AUTO || chosen == ALL) {
+                val detected = detectSimOperator(context).first
+                if (detected != ALL) return detected
+            }
+            return chosen
         }
 
         fun matchesOperatorSni(sni: String, profile: MobileOperatorProfile): Boolean {
