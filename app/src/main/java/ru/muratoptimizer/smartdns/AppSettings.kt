@@ -2295,46 +2295,84 @@ object AppSettings {
         preferMobileReality: Boolean,
         operator: ru.muratoptimizer.smartdns.vless.MobileOperatorProfile = ru.muratoptimizer.smartdns.vless.MobileOperatorProfile.ALL
     ): Pair<Int, List<VlessNode>> {
-        val existingCache = loadVlessDownloadedCache(context)
+        val scoringOp = ru.muratoptimizer.smartdns.vless.MobileOperatorProfile.resolveScoringProfile(context, operator.code)
+        val existingCache = loadVlessDownloadedCache(context).filter { VlessCatalog.isValidForXray26(it) }
+        val validDownloaded = downloaded.filter { VlessCatalog.isValidForXray26(it) }
+
         val cacheMap = LinkedHashMap<String, VlessNode>()
-        for (n in downloaded) cacheMap.putIfAbsent(n.id, n)
+        for (n in existingCache) {
+            if (n.isRealVerified()) cacheMap.putIfAbsent(n.id, n)
+        }
+        for (n in validDownloaded) cacheMap.putIfAbsent(n.id, n)
         for (n in existingCache) cacheMap.putIfAbsent(n.id, n)
-        val mergedCache = cacheMap.values.take(3500)
+
+        val sortedCache = cacheMap.values
+            .map { it.copy(score = VlessCatalog.computeScore(it, preferMobileReality, scoringOp)) }
+            .sortedWith(
+                compareByDescending<VlessNode> { it.isRealVerified() }
+                    .thenByDescending { it.isCuratedWhitelistSource() }
+                    .thenByDescending { ru.muratoptimizer.smartdns.vless.WhitelistCidrCache.isWhitelistedIp(it.host) }
+                    .thenByDescending {
+                        val sni = it.sni.ifBlank { it.hostHeader }
+                        ru.muratoptimizer.smartdns.vless.MobileOperatorProfile.matchesOperatorSni(sni, scoringOp) ||
+                            ru.muratoptimizer.smartdns.vless.WhitelistCidrCache.isWhitelistedSni(sni)
+                    }
+                    .thenByDescending { it.score }
+            )
+
+        val cachePerEp = HashMap<String, Int>()
+        val mergedCache = ArrayList<VlessNode>(minOf(sortedCache.size, 3500))
+        val cacheOverflow = ArrayList<VlessNode>()
+        for (n in sortedCache) {
+            val ep = "${n.host}:${n.port}"
+            val c = cachePerEp[ep] ?: 0
+            if (c < 8) {
+                cachePerEp[ep] = c + 1
+                mergedCache.add(n)
+                if (mergedCache.size >= 3500) break
+            } else {
+                cacheOverflow.add(n)
+            }
+        }
+        if (mergedCache.size < 3500 && cacheOverflow.isNotEmpty()) {
+            mergedCache.addAll(cacheOverflow.take(3500 - mergedCache.size))
+        }
         saveVlessDownloadedCache(context, mergedCache)
 
+        // Сохраняем в резерве ТОЛЬКО реально проверенные узлы; остальные слоты до 500 заполняем свежими приоритетными БС-кандидатами
         val existingReserve = loadVlessPool(context)
-        val updatedReserve: List<VlessNode> = if (existingReserve.isEmpty()) {
-            val prioritized = downloaded
-                .map { it.copy(score = VlessCatalog.computeScore(it, preferMobileReality, operator)) }
-                .sortedWith(
-                    compareByDescending<VlessNode> { it.score }
-                        .thenBy { if (preferMobileReality) it.tier.rank else 0 }
-                )
-            val perEp = HashMap<String, Int>()
-            val seeded = ArrayList<VlessNode>()
-            for (n in prioritized) {
-                val ep = "${n.host}:${n.port}"
-                val c = perEp[ep] ?: 0
-                if (c < 3) {
-                    perEp[ep] = c + 1
-                    seeded.add(n)
-                    if (seeded.size >= 300) break
-                }
+        val verifiedExisting = existingReserve.filter { it.isRealVerified() && VlessCatalog.isValidForXray26(it) }
+        val reserveMap = LinkedHashMap<String, VlessNode>()
+        for (n in verifiedExisting) {
+            reserveMap[n.id] = n.copy(score = VlessCatalog.computeScore(n, preferMobileReality, scoringOp))
+        }
+
+        val perEp = HashMap<String, Int>()
+        for (n in reserveMap.values) {
+            val ep = "${n.host}:${n.port}"
+            perEp[ep] = (perEp[ep] ?: 0) + 1
+        }
+        val reserveOverflow = ArrayList<VlessNode>()
+        for (n in mergedCache) {
+            if (reserveMap.size >= 500) break
+            if (reserveMap.containsKey(n.id)) continue
+            val ep = "${n.host}:${n.port}"
+            val c = perEp[ep] ?: 0
+            if (c < 4) {
+                perEp[ep] = c + 1
+                reserveMap[n.id] = n
+            } else {
+                reserveOverflow.add(n)
             }
-            saveVlessPool(context, seeded)
-            seeded
-        } else {
-            val reserveMap = LinkedHashMap<String, VlessNode>()
-            for (n in existingReserve) reserveMap[n.id] = n
-            val freshSorted = downloaded.sortedBy { if (preferMobileReality) it.tier.rank else 0 }
-            for (n in freshSorted) {
-                if (reserveMap.size >= 1000) break
+        }
+        if (reserveMap.size < 500 && reserveOverflow.isNotEmpty()) {
+            for (n in reserveOverflow) {
+                if (reserveMap.size >= 500) break
                 reserveMap.putIfAbsent(n.id, n)
             }
-            val outList = reserveMap.values.toList()
-            saveVlessPool(context, outList)
-            outList
         }
+        val updatedReserve = reserveMap.values.toList()
+        saveVlessPool(context, updatedReserve)
         setVlessLastSyncMs(context, System.currentTimeMillis())
         return mergedCache.size to updatedReserve
     }

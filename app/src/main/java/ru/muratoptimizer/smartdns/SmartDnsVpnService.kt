@@ -1122,8 +1122,8 @@ class SmartDnsVpnService : VpnService() {
 
         if (vpnGeneration.get() != gen) return
 
-        // ШАГ 3: Telegram-релей (НЕ запускаем при активном VLESS в режиме AUTO_VPN_TRANSPARENT!)
-        val effTgMode = effectiveTelegramModeFor(cfg.copy(vlessEnabled = useVlessXray))
+        // ШАГ 3: Telegram-релей (НЕ запускаем при режиме VLESS, в т.ч. при откате на БС-сети)
+        val effTgMode = if (wantVlessXray) TelegramProxyMode.OFF else effectiveTelegramModeFor(cfg.copy(vlessEnabled = useVlessXray))
         var activeTgRelayPort = 0
         if (effTgMode != TelegramProxyMode.OFF) {
             val existingRelay = telegramRelay
@@ -1223,9 +1223,14 @@ class SmartDnsVpnService : VpnService() {
             context = this,
             hostCacheFilePath = hostCachePath
         )
+        val effectiveBanner = if (wantVlessXray && !useVlessXray) {
+            "DPIOff (VLESS: нет живых)"
+        } else {
+            cfg.activeEngineSummary()
+        }
         AppSettings.logI(
             "VPN",
-            "Запуск [${cfg.activeEngineSummary()}]: proxy=$targetProxyHost:$targetProxyPort (vless=$useVlessXray, remote=$useRemoteBridge), dnsPort=$actualDnsPort, mtu=$establishedMtu, tgRelay=$activeTgRelayPort"
+            "Запуск [$effectiveBanner]: proxy=$targetProxyHost:$targetProxyPort (vless=$useVlessXray, remote=$useRemoteBridge), dnsPort=$actualDnsPort, mtu=$establishedMtu, tgRelay=$activeTgRelayPort"
         )
         if (cfg.loggingEnabled) {
             AppSettings.logNet(this, "VPN_DPI_DNS_START")
@@ -1334,8 +1339,8 @@ class SmartDnsVpnService : VpnService() {
             return
         }
 
-        AppSettings.logI("VPN", "✓ Режим ${cfg.activeEngineSummary()} активен (SOCKS5:$targetProxyPort + SmartDNS:$actualDnsPort)")
-        VpnStateBus.setRunning(true, dpiActive = true, banner = cfg.activeEngineSummary())
+        AppSettings.logI("VPN", "✓ Режим $effectiveBanner активен (SOCKS5:$targetProxyPort + SmartDNS:$actualDnsPort)")
+        VpnStateBus.setRunning(true, dpiActive = true, banner = effectiveBanner)
         updateNotification()
         SmartDnsTileService.requestTileRefresh(this)
         PorivNetBsTileService.requestTileRefresh(this)
@@ -1606,18 +1611,22 @@ class SmartDnsVpnService : VpnService() {
         )
 
         val cfg = currentSettings ?: AppSettings.load(this)
+        val vlessFallbackActive = cfg.vlessEnabled && vlessEngine == null
+        val engineTitle = if (vlessFallbackActive) "DPIOff (VLESS: нет живых)" else cfg.activeEngineSummary()
         val wlTag = if (cfg.useAppWhitelist) " · Белый список (${cfg.whitelistedApps.size})" else ""
-        val sub = if (cfg.vlessEnabled) {
+        val sub = if (cfg.vlessEnabled && !vlessFallbackActive) {
             val vs = VlessStateBus.snapshot
             val nodeLabel = vs.activeNode?.name?.take(22) ?: "VLESS"
             "$nodeLabel · резерв ${vs.reserveCount}$wlTag"
+        } else if (vlessFallbackActive) {
+            "Откат на DPIOff · обновите список БС$wlTag"
         } else {
             "${cfg.enabledProviderNames().firstOrNull() ?: "SmartDNS"}$wlTag"
         }
 
         val nb = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_smartdns)
-            .setContentTitle("PorivNet · ${cfg.activeEngineSummary()}")
+            .setContentTitle("PorivNet · $engineTitle")
             .setContentText(sub)
             .setOngoing(true)
             .setContentIntent(openIntent)

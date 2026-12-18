@@ -133,9 +133,31 @@ data class VlessNode(
 
     fun hasRealData(): Boolean = dataVerified || targetDetails.contains("24КБ✓") || targetDetails.contains("Данные✓")
 
+    fun isCuratedWhitelistSource(): Boolean {
+        val low = sourceName.lowercase()
+        if (low.contains("white_list_proxy_collection")) return false
+        return low.contains("igareck") ||
+            low.contains("zieng2") ||
+            low.contains("wlunlocker") ||
+            low.contains("rjsxrd") ||
+            low.contains("hardvpn") ||
+            low.contains("white-cidr") ||
+            low.contains("cidr рф") ||
+            low.contains("list_lite") ||
+            low.contains("vless_lite") ||
+            low.contains("whitelist_cidr") ||
+            low.contains("bypass-all") ||
+            low.contains("whitelist-all") ||
+            low.contains("бс зеркало") ||
+            low.contains("рф зеркало")
+    }
+
     fun isLikelyRussianServer(): Boolean {
         val cc = exitCountry.trim().uppercase()
         if (cc.length == 2) return cc == "RU" || cc == "BY"
+        if (isCuratedWhitelistSource() || WhitelistCidrCache.isWhitelistedIp(host)) {
+            return false
+        }
         val low = name.lowercase()
         val foreignOrRelayMarkers = listOf(
             "🇺🇸", "🇩🇪", "🇳🇱", "🇫🇮", "🇫🇷", "🇬🇧", "🇸🇪", "🇨🇭", "🇵🇱", "🇱🇹",

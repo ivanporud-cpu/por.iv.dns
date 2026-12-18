@@ -16,7 +16,8 @@ object VlessCatalog {
         "zieng2_codeberg",
         "zieng2_gitlab",
         "igareck_white_sni",
-        "byewhitelists2"
+        "byewhitelists2",
+        "hardvpn_wl_all"
     )
 
     val DEFAULT_SUB_SOURCES: List<VlessSubSource> = listOf(
@@ -173,12 +174,12 @@ object VlessCatalog {
             operators = setOf("mts", "megafon", "tele2", "yota", "beeline")
         ),
         VlessSubSource(
-            id = "hardvpn_wl_all",
-            name = "HardVPN — WHITELIST-ALL (VLESS Reality)",
-            url = "https://raw.githubusercontent.com/ksenkovsolo/HardVPN-bypass-WhiteLists-/main/WHITELIST-ALL.txt",
-            category = "Reality БС",
+            id = "hardvpn_wl_lte",
+            name = "HardVPN — vpn-lte WHITELIST-ALL (VLESS Reality/LTE)",
+            url = "https://raw.githubusercontent.com/ksenkovsolo/HardVPN-bypass-WhiteLists-/main/vpn-lte/WHITELIST-ALL.txt",
+            category = "Reality БС / LTE",
             enabled = true,
-            operators = setOf("mts", "megafon", "tele2", "yota")
+            operators = emptySet()
         )
     )
 
@@ -231,7 +232,59 @@ object VlessCatalog {
 
     private val VALID_REALITY_PBK = Regex("^[A-Za-z0-9_+/=-]{42,45}$")
     private val VALID_HEX = Regex("^[0-9a-fA-F]+$")
+    private val VALID_UUID = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+    private val VALID_INT_OR_RANGE = Regex("^\\d+(-\\d+)?$")
+    private val VALID_RANGE_ONLY = Regex("^\\d+-\\d+$")
     private val ALLOWED_FINGERPRINTS = setOf("chrome", "firefox", "safari", "ios", "edge", "android", "random")
+    private val ALLOWED_NETWORKS = setOf("raw", "tcp", "xhttp", "splithttp", "ws", "grpc", "httpupgrade")
+    private val ALLOWED_SS_METHODS = setOf(
+        "aes-128-gcm",
+        "aes-256-gcm",
+        "chacha20-poly1305",
+        "chacha20-ietf-poly1305",
+        "xchacha20-poly1305",
+        "xchacha20-ietf-poly1305",
+        "2022-blake3-aes-128-gcm",
+        "2022-blake3-aes-256-gcm",
+        "2022-blake3-chacha20-poly1305",
+        "none",
+        "plain"
+    )
+
+    private fun isPlaceholderOrLoopbackHost(host: String): Boolean {
+        val h = host.trim().lowercase()
+        return h.isEmpty() ||
+            h == "0.0.0.0" ||
+            h == "127.0.0.1" ||
+            h == "localhost" ||
+            h == "::" ||
+            h == "::1" ||
+            h.startsWith("0.") ||
+            h.startsWith("127.")
+    }
+
+    private fun isValidVlessOrVmessId(cred: String): Boolean {
+        val c = cred.trim()
+        if (VALID_UUID.matches(c)) return true
+        return c.length in 1..30 && c.none { it.isWhitespace() || it.code < 32 }
+    }
+
+    private fun isValidSs2022Key(method: String, credential: String): Boolean {
+        val reqLen = when (method) {
+            "2022-blake3-aes-128-gcm" -> 16
+            "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305" -> 32
+            else -> return true
+        }
+        return try {
+            val parts = credential.trim().split(':')
+            parts.isNotEmpty() && parts.all { p ->
+                val decoded = Base64.decode(p.trim(), Base64.DEFAULT)
+                decoded.size == reqLen
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun normalizeShortId(raw: String): String? {
         val clean = raw.trim()
@@ -259,17 +312,27 @@ object VlessCatalog {
     }
 
     fun isValidForXray26(node: VlessNode): Boolean {
-        if (node.host.isBlank() || node.credential.isBlank() || node.port !in 1..65535) return false
+        if (isPlaceholderOrLoopbackHost(node.host) || node.credential.isBlank() || node.port !in 1..65535) return false
+        val netLow = node.network.trim().lowercase()
+        if (netLow !in ALLOWED_NETWORKS) return false
+        when (node.protocol.lowercase()) {
+            "vless" -> {
+                val enc = node.encryption.trim()
+                if (enc.isNotEmpty() && !enc.equals("none", ignoreCase = true)) return false
+                if (!isValidVlessOrVmessId(node.credential)) return false
+            }
+            "vmess" -> {
+                if (!isValidVlessOrVmessId(node.credential)) return false
+            }
+            "shadowsocks" -> {
+                val m = node.ssMethod.trim().lowercase()
+                if (m !in ALLOWED_SS_METHODS) return false
+                if (m.startsWith("2022-blake3-") && !isValidSs2022Key(m, node.credential)) return false
+            }
+        }
         if (node.security == "reality") {
             if (!VALID_REALITY_PBK.matches(node.publicKey.trim())) return false
             if (normalizeShortId(node.shortId) == null) return false
-        }
-        if ((node.network == "xhttp" || node.network == "splithttp") && node.extraJson.isNotBlank()) {
-            try {
-                JSONObject(node.extraJson)
-            } catch (_: Exception) {
-                return false
-            }
         }
         return true
     }
@@ -291,7 +354,8 @@ object VlessCatalog {
             val cred = urlDecodeSafe(authority.substring(0, atIdx)).trim()
             val hostPort = authority.substring(atIdx + 1).substringBefore('/').trim()
             val (host, port) = splitHostPort(hostPort) ?: return null
-            if (cred.isEmpty() || host.isEmpty() || port !in 1..65535) return null
+            if (cred.isEmpty() || isPlaceholderOrLoopbackHost(host) || port !in 1..65535) return null
+            if (proto == "vless" && !isValidVlessOrVmessId(cred)) return null
 
             val params = parseQueryParams(queryStr)
             val rawNet = (params["type"] ?: params["net"] ?: "raw").lowercase()
@@ -303,6 +367,7 @@ object VlessCatalog {
                 "httpupgrade" -> "httpupgrade"
                 else -> rawNet
             }
+            if (network !in ALLOWED_NETWORKS) return null
             val rawSec = (params["security"] ?: if (proto == "trojan") "tls" else "none").lowercase()
             val security = when (rawSec) {
                 "reality" -> "reality"
@@ -312,19 +377,27 @@ object VlessCatalog {
             if (proto == "vless" && security == "none") return null
 
             val flow = normalizeFlow(params["flow"] ?: "", network, security)
-            val encryption = (params["encryption"] ?: "none").trim().ifEmpty { "none" }
+            val rawEncryption = (params["encryption"] ?: "none").trim().ifEmpty { "none" }
+            if (proto == "vless" && !rawEncryption.equals("none", ignoreCase = true)) return null
+            val encryption = if (proto == "vless") "none" else rawEncryption
             val sni = (params["sni"] ?: params["peer"] ?: "").trim()
             val fp = normalizeFingerprint(params["fp"] ?: params["fingerprint"] ?: "")
             val pbk = (params["pbk"] ?: params["publicKey"] ?: "").trim()
             val rawSid = (params["sid"] ?: params["shortId"] ?: "").trim()
             val sid = if (security == "reality") (normalizeShortId(rawSid) ?: return null) else rawSid
-            val spx = (params["spx"] ?: params["spiderX"] ?: "").trim()
+            val decodedSpx = urlDecodeMulti(params["spx"] ?: params["spiderX"] ?: "")
+            val spx = if (decodedSpx.isBlank() || decodedSpx.contains("%25") || !decodedSpx.startsWith("/")) "/" else decodedSpx
             val alpn = (params["alpn"] ?: "").trim()
-            val path = (params["path"] ?: params["serviceName"] ?: "").trim()
+            val rawPath = urlDecodeMulti(params["path"] ?: params["serviceName"] ?: "")
+            val path = if (rawPath.isNotEmpty() && network in setOf("xhttp", "ws", "httpupgrade") && !rawPath.startsWith("/")) {
+                "/$rawPath"
+            } else {
+                rawPath
+            }
             val hostHeader = (params["host"] ?: "").trim()
             val mode = (params["mode"] ?: "").trim()
             val rawExtra = (params["extra"] ?: "").trim()
-            val extraJson = if (rawExtra.startsWith("{") && rawExtra.endsWith("}")) rawExtra else ""
+            val extraJson = if (!rawExtra.equals("null", ignoreCase = true) && rawExtra.startsWith("{") && rawExtra.endsWith("}")) rawExtra else ""
 
             if (security == "reality" && !VALID_REALITY_PBK.matches(pbk)) return null
 
@@ -400,7 +473,10 @@ object VlessCatalog {
                 port = hp.second
             }
 
-            if (method.isEmpty() || password.isEmpty() || host.isEmpty() || port !in 1..65535) return null
+            if (method.isEmpty() || password.isEmpty() || isPlaceholderOrLoopbackHost(host) || port !in 1..65535) return null
+            val normMethod = method.lowercase()
+            if (normMethod !in ALLOWED_SS_METHODS) return null
+            if (normMethod.startsWith("2022-blake3-") && !isValidSs2022Key(normMethod, password)) return null
             val key = "ss|$host|$port|$method|$password"
             return VlessNode(
                 id = key,
@@ -430,9 +506,15 @@ object VlessCatalog {
             val host = o.optString("add", "").trim()
             val port = o.optInt("port", o.optString("port", "0").toIntOrNull() ?: 0)
             val uuid = o.optString("id", "").trim()
-            if (host.isEmpty() || port !in 1..65535 || uuid.isEmpty()) return null
+            if (isPlaceholderOrLoopbackHost(host) || port !in 1..65535 || !isValidVlessOrVmessId(uuid)) return null
             val name = o.optString("ps", "").trim().ifEmpty { "VMess $host:$port" }
-            val net = o.optString("net", "tcp").lowercase().let { if (it == "tcp") "raw" else it }
+            val net = when (o.optString("net", "tcp").lowercase()) {
+                "tcp", "" -> "raw"
+                "splithttp" -> "xhttp"
+                "websocket" -> "ws"
+                else -> o.optString("net", "tcp").lowercase()
+            }
+            if (net !in ALLOWED_NETWORKS) return null
             val sec = o.optString("tls", "").lowercase().let { if (it == "tls") "tls" else "none" }
             val sni = o.optString("sni", o.optString("host", "")).trim()
             val path = o.optString("path", "").trim()
@@ -495,8 +577,13 @@ object VlessCatalog {
         operator: MobileOperatorProfile = MobileOperatorProfile.ALL
     ): Int {
         val ping = node.effectivePingMs().coerceIn(10, 5000)
-        val hasMeasuredPing = node.ok || node.effectivePingMs() < 9000
-        val pingPoints = if (hasMeasuredPing) ((3500 - ping).coerceAtLeast(0)) / 4 else 0
+        val pingPoints = if (node.isRealVerified()) {
+            ((3500 - ping).coerceAtLeast(0)) / 4
+        } else if (node.tcpPingMs in 1..2500) {
+            ((2500 - node.tcpPingMs) / 40).coerceIn(1, 60)
+        } else {
+            0
+        }
         val coveragePoints = node.passedTargets * 320
         val geminiBonus = if (node.hasGeminiAccess()) 750 else 0
         val dataBonus = if (node.hasRealData()) 500 else 0
@@ -518,12 +605,15 @@ object VlessCatalog {
         val cidrBonus = if (WhitelistCidrCache.isWhitelistedIp(node.host)) {
             if (operator.preferRussianCidr) 360 else 200
         } else 0
+        val curatedBonus = if (node.isCuratedWhitelistSource()) 280 else 0
+        val staleGhostPenalty = if (!node.isRealVerified() && node.lastCheckedMs > 0L && node.targetDetails.contains("fallback", ignoreCase = true)) -400 else 0
         val realVerifiedBonus = if (node.isRealVerified()) 600 else 0
         val grpcPenalty = if (node.network == "grpc") -90 else 0
         val emptySidPenalty = if (node.security == "reality" && node.shortId.isEmpty()) -60 else 0
         val xhttpRealityBonus = if ((node.network == "xhttp" || node.network == "splithttp") && node.security == "reality") 80 else 0
         return realVerifiedBonus + geminiBonus + dataBonus + ruExitPenalty + coveragePoints +
-            baseTier + opTierDelta + sniBonus + cidrBonus + pingPoints + grpcPenalty + emptySidPenalty + xhttpRealityBonus
+            baseTier + opTierDelta + sniBonus + cidrBonus + curatedBonus + staleGhostPenalty +
+            pingPoints + grpcPenalty + emptySidPenalty + xhttpRealityBonus
     }
 
     fun sortPool(
@@ -759,7 +849,8 @@ object VlessCatalog {
             JSONObject().apply {
                 put("tag", "direct")
                 put("protocol", "freedom")
-                put("settings", JSONObject().put("domainStrategy", "UseIPv4"))
+                put("settings", JSONObject())
+                put("streamSettings", JSONObject().put("sockopt", JSONObject().put("domainStrategy", "UseIPv4")))
             }
         )
         outbounds.put(
@@ -970,7 +1061,7 @@ object VlessCatalog {
                 out.put("protocol", "vless")
                 val user = JSONObject().apply {
                     put("id", node.credential)
-                    put("encryption", node.encryption.ifBlank { "none" })
+                    put("encryption", "none")
                     val validFlow = normalizeFlow(node.flow, node.network, node.security)
                     if (validFlow.isNotEmpty()) {
                         put("flow", validFlow)
@@ -1037,6 +1128,8 @@ object VlessCatalog {
         val effectiveFp = normalizeFingerprint(node.fingerprint)
 
         if (node.security == "reality") {
+            val decodedSpx = urlDecodeMulti(node.spiderX)
+            val safeSpx = if (decodedSpx.isBlank() || decodedSpx.contains("%25") || !decodedSpx.startsWith("/")) "/" else decodedSpx
             ss.put(
                 "realitySettings",
                 JSONObject().apply {
@@ -1044,7 +1137,7 @@ object VlessCatalog {
                     put("fingerprint", effectiveFp)
                     put("publicKey", node.publicKey.trim())
                     put("shortId", normalizeShortId(node.shortId) ?: "")
-                    put("spiderX", node.spiderX.ifBlank { "/" })
+                    put("spiderX", safeSpx)
                 }
             )
         } else if (node.security == "tls") {
@@ -1064,9 +1157,10 @@ object VlessCatalog {
 
         when (net) {
             "xhttp" -> {
+                val safePath = urlDecodeMulti(node.path).ifBlank { "/" }.let { if (it.startsWith("/")) it else "/$it" }
                 val xh = JSONObject().apply {
                     if (node.hostHeader.isNotEmpty()) put("host", node.hostHeader)
-                    put("path", node.path.ifBlank { "/" })
+                    put("path", safePath)
                     val cleanMode = node.mode.trim().lowercase()
                     put(
                         "mode",
@@ -1076,12 +1170,7 @@ object VlessCatalog {
                         }
                     )
                 }
-                if (node.extraJson.startsWith("{")) {
-                    try {
-                        xh.put("extra", JSONObject(node.extraJson))
-                    } catch (_: Exception) {
-                    }
-                }
+                sanitizeXhttpExtra(node.extraJson)?.let { xh.put("extra", it) }
                 ss.put("xhttpSettings", xh)
             }
             "ws" -> {
@@ -1140,6 +1229,88 @@ object VlessCatalog {
         val host = s.substring(0, colon).trim()
         val port = s.substring(colon + 1).trim().toIntOrNull() ?: return null
         return host to port
+    }
+
+    private fun parsePositiveLongOrRange(raw: Any?): Any? {
+        return when (raw) {
+            is Number -> {
+                val v = raw.toLong()
+                if (v > 0L) v else null
+            }
+            is String -> {
+                val s = raw.trim()
+                when {
+                    VALID_RANGE_ONLY.matches(s) -> s
+                    s.matches(Regex("^\\d+$")) -> s.toLongOrNull()?.takeIf { it > 0L }
+                    else -> null
+                }
+            }
+            else -> null
+        }
+    }
+
+    private fun parsePositiveLongOnly(raw: Any?): Long? {
+        return when (raw) {
+            is Number -> raw.toLong().takeIf { it > 0L }
+            is String -> raw.trim().toLongOrNull()?.takeIf { it > 0L }
+            else -> null
+        }
+    }
+
+    private fun sanitizeXhttpExtra(raw: String): JSONObject? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.equals("null", ignoreCase = true) || !trimmed.startsWith("{")) return null
+        val src = try {
+            JSONObject(trimmed)
+        } catch (_: Exception) {
+            return null
+        }
+        val clean = JSONObject()
+
+        val pad = src.opt("xPaddingBytes")
+        if (pad is Number && pad.toLong() > 0L) {
+            clean.put("xPaddingBytes", pad.toLong())
+        } else if (pad is String) {
+            val s = pad.trim()
+            if (VALID_INT_OR_RANGE.matches(s) && s != "0") clean.put("xPaddingBytes", s)
+        }
+
+        val noGrpc = src.opt("noGRPCHeader")
+        if (noGrpc is Boolean) clean.put("noGRPCHeader", noGrpc)
+
+        val noSse = src.opt("noSSEHeader")
+        if (noSse is Boolean) clean.put("noSSEHeader", noSse)
+
+        parsePositiveLongOrRange(src.opt("scMaxEachPostBytes"))?.let { clean.put("scMaxEachPostBytes", it) }
+        parsePositiveLongOrRange(src.opt("scMinPostsIntervalMs"))?.let { clean.put("scMinPostsIntervalMs", it) }
+        parsePositiveLongOnly(src.opt("scMaxBufferedPosts"))?.toInt()?.takeIf { it > 0 }?.let {
+            clean.put("scMaxBufferedPosts", it)
+        }
+
+        val xmuxSrc = src.optJSONObject("xmux")
+        if (xmuxSrc != null) {
+            val xmuxOut = JSONObject()
+            for (k in listOf("maxConcurrency", "maxConnections", "cMaxReuseTimes", "hMaxRequestTimes", "hMaxReusableSecs")) {
+                parsePositiveLongOrRange(xmuxSrc.opt(k))?.let { xmuxOut.put(k, it) }
+            }
+            parsePositiveLongOnly(xmuxSrc.opt("hKeepAlivePeriod"))?.let {
+                xmuxOut.put("hKeepAlivePeriod", it)
+            }
+            if (xmuxOut.length() > 0) clean.put("xmux", xmuxOut)
+        }
+
+        return if (clean.length() > 0) clean else null
+    }
+
+    private fun urlDecodeMulti(s: String, maxPasses: Int = 4): String {
+        var cur = s
+        for (i in 0 until maxPasses) {
+            if (!cur.contains('%')) break
+            val next = urlDecodeSafe(cur)
+            if (next == cur) break
+            cur = next
+        }
+        return cur
     }
 
     private fun urlDecodeSafe(s: String): String {

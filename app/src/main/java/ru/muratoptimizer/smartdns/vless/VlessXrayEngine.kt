@@ -216,9 +216,22 @@ class VlessXrayEngine(
                     if (idx != startIdx || reservePool.size == 1) add(idx)
                 }
             }
+            val scoringOp = MobileOperatorProfile.resolveScoringProfile(context, AppSettings.load(context).vlessOperatorCode)
             val prioritizedOrder = allOrdered.sortedWith(
                 compareByDescending<Int> { reservePool[it].isRealVerified() }
+                    .thenByDescending {
+                        val n = reservePool[it]
+                        val sni = n.sni.ifBlank { n.hostHeader }
+                        WhitelistCidrCache.isWhitelistedIp(n.host) &&
+                            (MobileOperatorProfile.matchesOperatorSni(sni, scoringOp) || WhitelistCidrCache.isWhitelistedSni(sni))
+                    }
                     .thenByDescending { WhitelistCidrCache.isWhitelistedIp(reservePool[it].host) }
+                    .thenByDescending { reservePool[it].isCuratedWhitelistSource() }
+                    .thenByDescending {
+                        val n = reservePool[it]
+                        val sni = n.sni.ifBlank { n.hostHeader }
+                        MobileOperatorProfile.matchesOperatorSni(sni, scoringOp) || WhitelistCidrCache.isWhitelistedSni(sni)
+                    }
                     .thenBy { reservePool[it].network == "grpc" }
                     .thenBy { reservePool[it].security == "reality" && reservePool[it].shortId.isEmpty() }
                     .thenBy { reservePool[it].tier.rank }
@@ -593,6 +606,8 @@ class VlessXrayEngine(
      * Запускает временный пакетный Xray на портах 11250..11261 и параллельно проверяет
      * реальный HTTPS-выход сразу у 12 кандидатов (с предварительным резолвом доменов через сеть оператора).
      */
+    private val badOutTagRegex = Regex("""with tag out_(\d+)""")
+
     private fun findFirstRealWorkingByBatch(bin: File, indices: List<Int>): Pair<Int, TunnelHealth>? {
         val basePort = 11250
         val batchSize = 12
@@ -601,94 +616,113 @@ class VlessXrayEngine(
 
         while (offset < indices.size && running.get()) {
             val end = minOf(offset + batchSize, indices.size)
-            val chunkIdx = indices.subList(offset, end)
-            val chunkNodes = chunkIdx.mapNotNull { reservePool.getOrNull(it) }
-            if (chunkNodes.isEmpty()) break
+            val activePairs = indices.subList(offset, end)
+                .mapNotNull { idx -> reservePool.getOrNull(idx)?.let { idx to it } }
+                .toMutableList()
+            if (activePairs.isEmpty()) break
 
             val cfgFile = File(context.cacheDir, "xray_quick_pick.json")
-            var proc: Process? = null
-            val errTail = Collections.synchronizedList(mutableListOf<String>())
-            try {
-                val sysDns = WifiProfileMonitor.getUnderlyingIpv4DnsServers(context)
-                val preMap = preResolveHostsMap(chunkNodes)
-                val activeLocalDnsPort = SmartDnsLocalDnsServer.activeBoundPort.takeIf { it in 1..65535 } ?: localDnsPort
-                cfgFile.writeText(
-                    VlessCatalog.buildBatchTestConfigJson(
-                        nodes = chunkNodes,
-                        basePort = basePort,
-                        systemDnsIps = sysDns,
-                        preResolvedHosts = preMap,
-                        localNativeDnsPort = activeLocalDnsPort,
-                        logLevel = "warning"
+            val sysDns = WifiProfileMonitor.getUnderlyingIpv4DnsServers(context)
+            val preMap = preResolveHostsMap(activePairs.map { it.second })
+            val activeLocalDnsPort = SmartDnsLocalDnsServer.activeBoundPort.takeIf { it in 1..65535 } ?: localDnsPort
+            var removedCount = 0
+            val maxRemovals = 3
+
+            while (activePairs.isNotEmpty() && running.get()) {
+                var proc: Process? = null
+                val errTail = Collections.synchronizedList(mutableListOf<String>())
+                var retryWithoutBad = false
+                try {
+                    cfgFile.writeText(
+                        VlessCatalog.buildBatchTestConfigJson(
+                            nodes = activePairs.map { it.second },
+                            basePort = basePort,
+                            systemDnsIps = sysDns,
+                            preResolvedHosts = preMap,
+                            localNativeDnsPort = activeLocalDnsPort,
+                            logLevel = "warning"
+                        )
                     )
-                )
 
-                val pb = ProcessBuilder(bin.absolutePath, "run", "-c", cfgFile.absolutePath)
-                pb.directory(context.cacheDir)
-                pb.redirectErrorStream(true)
-                pb.environment()["XRAY_LOCATION_ASSET"] = context.cacheDir.absolutePath
-                proc = pb.start()
-                activeBatchProcess = proc
+                    val pb = ProcessBuilder(bin.absolutePath, "run", "-c", cfgFile.absolutePath)
+                    pb.directory(context.cacheDir)
+                    pb.redirectErrorStream(true)
+                    pb.environment()["XRAY_LOCATION_ASSET"] = context.cacheDir.absolutePath
+                    proc = pb.start()
+                    activeBatchProcess = proc
 
-                val pRef = proc
-                thread(name = "XrayQuickDrain", isDaemon = true) {
-                    try {
-                        pRef.inputStream.bufferedReader().useLines { lines ->
-                            for (ln in lines) {
-                                if (ln.contains("Error", ignoreCase = true) ||
-                                    ln.contains("Failed", ignoreCase = true) ||
-                                    ln.contains("invalid", ignoreCase = true)
-                                ) {
-                                    if (errTail.size < 4) errTail.add(ln.take(180))
-                                }
-                            }
-                        }
-                    } catch (_: Exception) {}
-                }
-
-                if (awaitSocksPortOpen(basePort, proc, 3200L) && running.get()) {
-                    val hits = Collections.synchronizedList(mutableListOf<Pair<Int, TunnelHealth>>())
-                    val ex = Executors.newFixedThreadPool(minOf(12, chunkNodes.size))
-                    try {
-                        val tasks = chunkIdx.mapIndexed { pos, poolIdx ->
-                            Callable {
-                                if (!running.get()) return@Callable
-                                val h = probeTunnelHealth(basePort + pos, 3800, checkGeminiAndData = true)
-                                if (h.ok && h.dataOk) {
-                                    hits.add(poolIdx to h)
-                                } else {
-                                    reservePool.getOrNull(poolIdx)?.let { n ->
-                                        failedCooldownUntil[n.id] = System.currentTimeMillis() + 90_000L
+                    val pRef = proc
+                    thread(name = "XrayQuickDrain", isDaemon = true) {
+                        try {
+                            pRef.inputStream.bufferedReader().useLines { lines ->
+                                for (ln in lines) {
+                                    if (ln.contains("Error", ignoreCase = true) ||
+                                        ln.contains("Failed", ignoreCase = true) ||
+                                        ln.contains("invalid", ignoreCase = true)
+                                    ) {
+                                        if (errTail.size < 4) errTail.add(ln.take(450))
                                     }
                                 }
                             }
-                        }
-                        ex.invokeAll(tasks, 14, TimeUnit.SECONDS)
-                    } finally {
-                        ex.shutdownNow()
+                        } catch (_: Exception) {}
                     }
-                    val winner = hits.sortedWith(
-                        compareByDescending<Pair<Int, TunnelHealth>> { it.second.geminiOk }
-                            .thenByDescending { it.second.dataOk }
-                            .thenBy { it.second.exitCountry.equals("RU", true) || it.second.exitCountry.equals("BY", true) }
-                            .thenBy { it.second.pingMs }
-                    ).firstOrNull()
-                    if (winner != null) {
-                        if (winner.second.geminiOk || (winner.second.dataOk && winner.second.pingMs <= 1500)) {
-                            return winner
+
+                    if (awaitSocksPortOpen(basePort, proc, 3200L) && running.get()) {
+                        val hits = Collections.synchronizedList(mutableListOf<Pair<Int, TunnelHealth>>())
+                        val ex = Executors.newFixedThreadPool(minOf(12, activePairs.size))
+                        try {
+                            val tasks = activePairs.mapIndexed { pos, (poolIdx, _) ->
+                                Callable {
+                                    if (!running.get()) return@Callable
+                                    val h = probeTunnelHealth(basePort + pos, 3800, checkGeminiAndData = true)
+                                    if (h.ok && h.dataOk) {
+                                        hits.add(poolIdx to h)
+                                    } else {
+                                        reservePool.getOrNull(poolIdx)?.let { n ->
+                                            failedCooldownUntil[n.id] = System.currentTimeMillis() + 90_000L
+                                        }
+                                    }
+                                }
+                            }
+                            ex.invokeAll(tasks, 14, TimeUnit.SECONDS)
+                        } finally {
+                            ex.shutdownNow()
                         }
-                        if (bestFallback == null || winner.second.pingMs < bestFallback.second.pingMs) {
-                            bestFallback = winner
+                        val winner = hits.sortedWith(
+                            compareByDescending<Pair<Int, TunnelHealth>> { it.second.geminiOk }
+                                .thenByDescending { it.second.dataOk }
+                                .thenBy { it.second.exitCountry.equals("RU", true) || it.second.exitCountry.equals("BY", true) }
+                                .thenBy { it.second.pingMs }
+                        ).firstOrNull()
+                        if (winner != null) {
+                            if (winner.second.geminiOk || (winner.second.dataOk && winner.second.pingMs <= 1500)) {
+                                return winner
+                            }
+                            if (bestFallback == null || winner.second.pingMs < bestFallback.second.pingMs) {
+                                bestFallback = winner
+                            }
+                        }
+                    } else if (running.get()) {
+                        val reason = errTail.joinToString(" | ").ifBlank { "alive=${proc.isAlive}" }
+                        val badIdx = badOutTagRegex.find(reason)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                        if (badIdx != null && badIdx in activePairs.indices && removedCount < maxRemovals) {
+                            val (_, badNode) = activePairs.removeAt(badIdx)
+                            removedCount++
+                            retryWithoutBad = true
+                            AppSettings.logW(
+                                "VLESS_BATCH",
+                                "Quick-pick исключил битый узел out_$badIdx (${badNode.host}:${badNode.port} ${badNode.protocol}/${badNode.network}/${badNode.security} sni=${badNode.sni}): $reason"
+                            )
+                        } else {
+                            AppSettings.logW("VLESS_BATCH", "Quick-pick батч не стартовал: $reason")
                         }
                     }
-                } else if (running.get()) {
-                    val reason = errTail.joinToString(" | ").ifBlank { "alive=${proc.isAlive}" }
-                    AppSettings.logW("VLESS_BATCH", "Quick-pick батч не стартовал: $reason")
+                } catch (_: Exception) {
+                } finally {
+                    if (activeBatchProcess === proc) activeBatchProcess = null
+                    destroyProcessSync(proc)
                 }
-            } catch (_: Exception) {
-            } finally {
-                if (activeBatchProcess === proc) activeBatchProcess = null
-                destroyProcessSync(proc)
+                if (!retryWithoutBad) break
             }
             offset = end
         }

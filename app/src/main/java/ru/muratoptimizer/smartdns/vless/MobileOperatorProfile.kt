@@ -35,10 +35,11 @@ enum class MobileOperatorProfile(
         title = "МТС (250-01)",
         shortHint = "МТС: строгий IP+SNI. Приоритет: Reality+Vision, XHTTP и белые РФ-подсети (VK/Yandex/МТС/Госуслуги).",
         preferredSnis = setOf(
-            "mts.ru", "vk.com", "eh.vk.com", "passport.yandex.ru", "ya.ru", "yandex.ru",
+            "mts.ru", "vk.com", "eh.vk.com", "vk-cdn.net", "userapi.com", "mycdn.me",
+            "passport.yandex.ru", "ya.ru", "yandex.ru", "yandex.net", "yastatic.net",
             "gosuslugi.ru", "sberbank.ru", "ozon.ru", "wb.ru", "wildberries.ru",
             "max.ru", "dzen.ru", "rutube.ru", "ok.ru", "mail.ru", "sferum.ru", "mos.ru",
-            "avito.ru", "5post-gate.x5.ru"
+            "avito.ru", "x5.ru", "5post-gate.x5.ru"
         ),
         preferRussianCidr = true,
         xhttpBonusDelta = 80,
@@ -50,8 +51,9 @@ enum class MobileOperatorProfile(
         title = "МегаФон (250-02)",
         shortHint = "МегаФон: IP+SNI и DPI. Приоритет: Reality+Vision, XHTTP packet-up, белые CIDR и SNI VK/Яндекс/МегаФон/Ozon.",
         preferredSnis = setOf(
-            "megafon.ru", "vk.com", "eh.vk.com", "passport.yandex.ru", "ya.ru", "yandex.ru",
-            "mail.ru", "ok.ru", "ozon.ru", "wb.ru", "wildberries.ru", "avito.ru", "5post-gate.x5.ru",
+            "megafon.ru", "vk.com", "eh.vk.com", "vk-cdn.net", "userapi.com", "mycdn.me",
+            "passport.yandex.ru", "ya.ru", "yandex.ru", "yandex.net", "yastatic.net",
+            "mail.ru", "ok.ru", "ozon.ru", "wb.ru", "wildberries.ru", "avito.ru", "x5.ru", "5post-gate.x5.ru",
             "max.ru", "dzen.ru", "gosuslugi.ru", "sberbank.ru", "rutube.ru", "mos.ru", "bakarova-top.ru"
         ),
         preferRussianCidr = true,
@@ -64,9 +66,10 @@ enum class MobileOperatorProfile(
         title = "Билайн (250-99)",
         shortHint = "Билайн: чаще SNI-фильтр. Приоритет: Reality+Vision, XHTTP и WS с .ru/белыми SNI и EU/RU узлами.",
         preferredSnis = setOf(
-            "beeline.ru", "passport.yandex.ru", "yandex.ru", "ya.ru", "dzen.ru", "vk.com", "eh.vk.com",
+            "beeline.ru", "passport.yandex.ru", "yandex.ru", "ya.ru", "yandex.net", "yastatic.net",
+            "dzen.ru", "vk.com", "eh.vk.com", "vk-cdn.net", "userapi.com", "mycdn.me",
             "gosuslugi.ru", "sberbank.ru", "ozon.ru", "wb.ru", "wildberries.ru", "mail.ru",
-            "avito.ru", "5post-gate.x5.ru", "rutube.ru", "mos.ru", "d.nehtar.ru", "bakarova-top.ru",
+            "avito.ru", "x5.ru", "5post-gate.x5.ru", "rutube.ru", "mos.ru", "d.nehtar.ru", "bakarova-top.ru",
             "dl.google.com", "max.ru"
         ),
         preferRussianCidr = false,
@@ -79,9 +82,10 @@ enum class MobileOperatorProfile(
         title = "Т2 / Tele2 (250-20)",
         shortHint = "Т2 (Tele2): режет UDP и не-белые IP. Приоритет: Reality+Vision (TCP), XHTTP и РФ CIDR (VK/Яндекс/Т2/РТК).",
         preferredSnis = setOf(
-            "t2.ru", "tele2.ru", "rt.ru", "vk.com", "eh.vk.com", "passport.yandex.ru", "yandex.ru",
-            "ya.ru", "dzen.ru", "gosuslugi.ru", "sberbank.ru", "max.ru", "rutube.ru", "sferum.ru",
-            "ozon.ru", "wb.ru", "wildberries.ru", "mail.ru", "avito.ru", "5post-gate.x5.ru", "mos.ru"
+            "t2.ru", "tele2.ru", "rt.ru", "vk.com", "eh.vk.com", "vk-cdn.net", "userapi.com", "mycdn.me",
+            "passport.yandex.ru", "yandex.ru", "ya.ru", "yandex.net", "yastatic.net",
+            "dzen.ru", "gosuslugi.ru", "sberbank.ru", "max.ru", "rutube.ru", "sferum.ru",
+            "ozon.ru", "wb.ru", "wildberries.ru", "mail.ru", "avito.ru", "x5.ru", "5post-gate.x5.ru", "mos.ru"
         ),
         preferRussianCidr = true,
         xhttpBonusDelta = 95,
@@ -93,9 +97,10 @@ enum class MobileOperatorProfile(
         title = "Yota (строгий БС)",
         shortHint = "Yota: самые жёсткие белые списки (строже МегаФона). Макс. приоритет: белые РФ CIDR + Reality+Vision + XHTTP.",
         preferredSnis = setOf(
-            "yota.ru", "megafon.ru", "vk.com", "eh.vk.com", "passport.yandex.ru", "yandex.ru", "ya.ru",
+            "yota.ru", "megafon.ru", "vk.com", "eh.vk.com", "vk-cdn.net", "userapi.com", "mycdn.me",
+            "passport.yandex.ru", "yandex.ru", "ya.ru", "yandex.net", "yastatic.net",
             "dzen.ru", "gosuslugi.ru", "sberbank.ru", "max.ru", "ozon.ru", "wb.ru", "wildberries.ru",
-            "mail.ru", "avito.ru", "5post-gate.x5.ru", "rutube.ru", "mos.ru"
+            "mail.ru", "avito.ru", "x5.ru", "5post-gate.x5.ru", "rutube.ru", "mos.ru"
         ),
         preferRussianCidr = true,
         xhttpBonusDelta = 120,
@@ -107,8 +112,9 @@ enum class MobileOperatorProfile(
         title = "Все операторы (Универсальный)",
         shortHint = "Все источники обхода БС и мобильного интернета без привязки к одному оператору.",
         preferredSnis = setOf(
-            "dzen.ru", "yandex.ru", "ya.ru", "passport.yandex.ru", "vk.com", "eh.vk.com",
-            "gosuslugi.ru", "mail.ru", "avito.ru", "5post-gate.x5.ru", "sberbank.ru",
+            "dzen.ru", "yandex.ru", "ya.ru", "yandex.net", "yastatic.net", "passport.yandex.ru",
+            "vk.com", "eh.vk.com", "vk-cdn.net", "userapi.com", "mycdn.me",
+            "gosuslugi.ru", "mail.ru", "avito.ru", "x5.ru", "5post-gate.x5.ru", "sberbank.ru",
             "ozon.ru", "wb.ru", "wildberries.ru", "max.ru", "rutube.ru", "mos.ru"
         ),
         preferRussianCidr = true,

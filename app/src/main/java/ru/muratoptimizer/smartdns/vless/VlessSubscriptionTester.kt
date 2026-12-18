@@ -9,12 +9,15 @@ import ru.muratoptimizer.smartdns.VpnStateBus
 import ru.muratoptimizer.smartdns.WifiProfileMonitor
 import ru.muratoptimizer.smartdns.dpi.DpiProtocol
 import java.io.DataInputStream
+import java.io.EOFException
 import java.io.File
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.Collections
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
@@ -22,6 +25,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
@@ -188,41 +193,66 @@ object VlessSubscriptionTester {
             return VlessScanSummary(0, 0, 0, emptyList(), false, 0, 0, System.currentTimeMillis() - tStart)
         }
 
-        val orderedCandidates = prioritizeCandidatesForScan(
-            nodes = deduped,
+        val priorityNodes = ArrayList<VlessNode>()
+        val genericNodes = ArrayList<VlessNode>()
+        for (n in deduped) {
+            if (isWhitelistPriorityNode(n, scoringOp)) {
+                priorityNodes.add(n)
+            } else {
+                genericNodes.add(n)
+            }
+        }
+        val tierACandidates = prioritizeCandidatesForScan(
+            nodes = priorityNodes,
             preferMobileReality = preferMobileReality,
             operator = scoringOp,
-            maxPerEndpoint = 3,
-            maxTotal = 800
+            maxPerEndpoint = 4,
+            maxTotal = 600
+        )
+        val tierBCandidates = prioritizeCandidatesForScan(
+            nodes = genericNodes,
+            preferMobileReality = preferMobileReality,
+            operator = scoringOp,
+            maxPerEndpoint = 2,
+            maxTotal = 250
         )
 
-        // Этап 1: Параллельный TCP-пинг (24 потока, ранний стоп при наборе 240 живых)
+        // Этап 1: Двухволновой TCP-пинг (сначала белые РФ-CIDR/SNI и профильные источники, потом общий пул)
         val tcpWorking = Collections.synchronizedList(mutableListOf<VlessNode>())
         val tcpDone = AtomicInteger(0)
-        val tcpTotal = orderedCandidates.size
+        val tcpTotal = tierACandidates.size + tierBCandidates.size
+        val wave1Target = 180
         val earlyTcpLimit = 240
-        onProgress?.invoke(3, 100, "Этап 1/2: TCP-пинг $tcpTotal узлов из локального кэша…")
+        onProgress?.invoke(3, 100, "Этап 1/2: TCP-пинг БС-ядра (${tierACandidates.size} из $tcpTotal)…")
 
         val underNet = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
-        val tcpPool = Executors.newFixedThreadPool(24)
-        try {
-            val tasks = orderedCandidates.map { cand ->
-                Callable {
-                    if (cancelFlag.get() || tcpWorking.size >= earlyTcpLimit) return@Callable
-                    val tcpMs = probeTcpPing(underNet, cand.host, cand.port, timeoutMs = 1300)
-                    if (tcpMs > 0) {
-                        tcpWorking.add(cand.copy(tcpPingMs = tcpMs, lastCheckedMs = System.currentTimeMillis()))
-                    }
-                    val d = tcpDone.incrementAndGet()
-                    if (d % 16 == 0 || d == tcpTotal || tcpWorking.size >= earlyTcpLimit) {
-                        val pct = 3 + (d * 40 / maxOf(1, tcpTotal))
-                        onProgress?.invoke(pct.coerceAtMost(44), 100, "TCP-пинг: $d/$tcpTotal · откликнулось: ${tcpWorking.size}")
+        fun runTcpWave(wave: List<VlessNode>, limit: Int, timeoutSec: Long, label: String) {
+            if (wave.isEmpty() || cancelFlag.get() || tcpWorking.size >= limit) return
+            val tcpPool = Executors.newFixedThreadPool(24)
+            try {
+                val tasks = wave.map { cand ->
+                    Callable {
+                        if (cancelFlag.get() || tcpWorking.size >= limit) return@Callable
+                        val tcpMs = probeTcpPing(underNet, cand.host, cand.port, timeoutMs = 1300)
+                        if (tcpMs > 0) {
+                            tcpWorking.add(cand.copy(tcpPingMs = tcpMs, lastCheckedMs = System.currentTimeMillis()))
+                        }
+                        val d = tcpDone.incrementAndGet()
+                        if (d % 16 == 0 || d == tcpTotal || tcpWorking.size >= limit) {
+                            val pct = 3 + (d * 40 / maxOf(1, tcpTotal))
+                            onProgress?.invoke(pct.coerceAtMost(44), 100, "$label: $d/$tcpTotal · откликнулось: ${tcpWorking.size}")
+                        }
                     }
                 }
+                tcpPool.invokeAll(tasks, timeoutSec, TimeUnit.SECONDS)
+            } finally {
+                tcpPool.shutdownNow()
             }
-            tcpPool.invokeAll(tasks, 32, TimeUnit.SECONDS)
-        } finally {
-            tcpPool.shutdownNow()
+        }
+
+        runTcpWave(tierACandidates, wave1Target, 22L, "TCP-пинг БС-ядра")
+        if (tcpWorking.size < earlyTcpLimit && !cancelFlag.get()) {
+            runTcpWave(tierBCandidates, earlyTcpLimit, 12L, "TCP-пинг резерва")
         }
 
         if (tcpWorking.isEmpty() || cancelFlag.get()) {
@@ -230,7 +260,13 @@ object VlessSubscriptionTester {
         }
 
         val tcpSorted = tcpWorking.sortedWith(
-            compareByDescending<VlessNode> { scoringOp.preferRussianCidr && WhitelistCidrCache.isWhitelistedIp(it.host) }
+            compareByDescending<VlessNode> {
+                val sni = it.sni.ifBlank { it.hostHeader }
+                WhitelistCidrCache.isWhitelistedIp(it.host) &&
+                    (MobileOperatorProfile.matchesOperatorSni(sni, scoringOp) || WhitelistCidrCache.isWhitelistedSni(sni))
+            }
+                .thenByDescending { WhitelistCidrCache.isWhitelistedIp(it.host) }
+                .thenByDescending { it.isCuratedWhitelistSource() }
                 .thenByDescending {
                     val sni = it.sni.ifBlank { it.hostHeader }
                     MobileOperatorProfile.matchesOperatorSni(sni, scoringOp) || WhitelistCidrCache.isWhitelistedSni(sni)
@@ -252,6 +288,10 @@ object VlessSubscriptionTester {
         val excludedRuExit = AtomicInteger(0)
         val failedPayload16k = AtomicInteger(0)
         val xrayBatchErr = AtomicInteger(0)
+        val failSocks = AtomicInteger(0)
+        val failTlsReset = AtomicInteger(0)
+        val failTlsTimeout = AtomicInteger(0)
+        val failHttp = AtomicInteger(0)
         val toVerify = tcpSorted.take(240)
         val batchSize = 12
         val verifiedDone = AtomicInteger(0)
@@ -273,7 +313,11 @@ object VlessSubscriptionTester {
                 cancelFlag = cancelFlag,
                 excludedRuCounter = excludedRuExit,
                 failedPayloadCounter = failedPayload16k,
-                batchErrCounter = xrayBatchErr
+                batchErrCounter = xrayBatchErr,
+                failSocksCounter = failSocks,
+                failTlsResetCounter = failTlsReset,
+                failTlsTimeoutCounter = failTlsTimeout,
+                failHttpCounter = failHttp
             )
             for (res in testedBatch) {
                 if (res.isRealVerified() && res.hasRealData()) realWorking.add(res)
@@ -297,7 +341,7 @@ object VlessSubscriptionTester {
         val elapsed = System.currentTimeMillis() - tStart
         AppSettings.logI(
             "VLESS_TEST",
-            "Проверка локального кэша завершена за ${elapsed / 1000}с: op=${scoringOp.code}, кэш=${deduped.size}, TCP=${tcpSorted.size}, Xray OK=${realWorking.size}, 16КБ✖=${failedPayload16k.get()}, RU✖=${excludedRuExit.get()}, batchErr=${xrayBatchErr.get()}, в резерве=${resultPool.size}"
+            "Проверка локального кэша завершена за ${elapsed / 1000}с: op=${scoringOp.code}, кэш=${deduped.size}, tierA=${tierACandidates.size}, tierB=${tierBCandidates.size}, TCP=${tcpSorted.size}, Xray OK=${realWorking.size}, 16КБ✖=${failedPayload16k.get()}, RU✖=${excludedRuExit.get()}, batchErr=${xrayBatchErr.get()}, fail(socks=${failSocks.get()}, tlsRst=${failTlsReset.get()}, tlsTmo=${failTlsTimeout.get()}, http=${failHttp.get()}), в резерве=${resultPool.size}"
         )
         onProgress?.invoke(
             100,
@@ -428,6 +472,15 @@ object VlessSubscriptionTester {
         return null
     }
 
+    private fun isWhitelistPriorityNode(node: VlessNode, operator: MobileOperatorProfile): Boolean {
+        val effSni = node.sni.ifBlank { node.hostHeader }
+        return node.isRealVerified() ||
+            node.isCuratedWhitelistSource() ||
+            WhitelistCidrCache.isWhitelistedIp(node.host) ||
+            MobileOperatorProfile.matchesOperatorSni(effSni, operator) ||
+            WhitelistCidrCache.isWhitelistedSni(effSni)
+    }
+
     private fun prioritizeCandidatesForScan(
         nodes: List<VlessNode>,
         preferMobileReality: Boolean,
@@ -436,7 +489,19 @@ object VlessSubscriptionTester {
         maxTotal: Int
     ): List<VlessNode> {
         val sorted = nodes.sortedWith(
-            compareByDescending<VlessNode> { VlessCatalog.computeScore(it, preferMobileReality, operator) }
+            compareByDescending<VlessNode> { it.isRealVerified() }
+                .thenByDescending {
+                    val sni = it.sni.ifBlank { it.hostHeader }
+                    WhitelistCidrCache.isWhitelistedIp(it.host) &&
+                        (MobileOperatorProfile.matchesOperatorSni(sni, operator) || WhitelistCidrCache.isWhitelistedSni(sni))
+                }
+                .thenByDescending { WhitelistCidrCache.isWhitelistedIp(it.host) }
+                .thenByDescending { it.isCuratedWhitelistSource() }
+                .thenByDescending {
+                    val sni = it.sni.ifBlank { it.hostHeader }
+                    MobileOperatorProfile.matchesOperatorSni(sni, operator) || WhitelistCidrCache.isWhitelistedSni(sni)
+                }
+                .thenByDescending { VlessCatalog.computeScore(it, preferMobileReality, operator) }
                 .thenBy { if (preferMobileReality) it.tier.rank else 0 }
         )
         val perEndpoint = HashMap<String, Int>()
@@ -487,6 +552,10 @@ object VlessSubscriptionTester {
         return resolved
     }
 
+    private val BAD_OUT_TAG_REGEX = Regex("""with tag out_(\d+)""")
+
+    private enum class ProbeFailKind { NONE, SOCKS_FAIL, TLS_RESET, TLS_TIMEOUT, HTTP_FAIL }
+
     private fun testBatchWithXray(
         context: Context,
         xrayBin: File,
@@ -497,110 +566,138 @@ object VlessSubscriptionTester {
         cancelFlag: AtomicBoolean,
         excludedRuCounter: AtomicInteger,
         failedPayloadCounter: AtomicInteger,
-        batchErrCounter: AtomicInteger
+        batchErrCounter: AtomicInteger,
+        failSocksCounter: AtomicInteger,
+        failTlsResetCounter: AtomicInteger,
+        failTlsTimeoutCounter: AtomicInteger,
+        failHttpCounter: AtomicInteger
     ): List<VlessNode> {
         if (batch.isEmpty()) return emptyList()
         val cfgFile = File(context.cacheDir, "xray_batch_test.json")
-        var proc: Process? = null
-        val errTail = Collections.synchronizedList(mutableListOf<String>())
-        try {
-            val sysDns = WifiProfileMonitor.getUnderlyingIpv4DnsServers(context)
-            val preResolved = preResolveBatchHosts(context, batch)
-            cfgFile.writeText(
-                VlessCatalog.buildBatchTestConfigJson(
-                    nodes = batch,
-                    basePort = VlessCatalog.BATCH_TEST_BASE_PORT,
-                    systemDnsIps = sysDns,
-                    preResolvedHosts = preResolved,
-                    logLevel = "warning"
-                )
-            )
-            val pb = ProcessBuilder(xrayBin.absolutePath, "run", "-c", cfgFile.absolutePath)
-            pb.directory(context.cacheDir)
-            pb.redirectErrorStream(true)
-            pb.environment()["XRAY_LOCATION_ASSET"] = context.cacheDir.absolutePath
-            proc = pb.start()
+        val sysDns = WifiProfileMonitor.getUnderlyingIpv4DnsServers(context)
+        val preResolved = preResolveBatchHosts(context, batch)
+        val activeBatch = batch.toMutableList()
+        var removedCount = 0
+        val maxRemovals = 3
 
-            val pRef = proc
-            Thread({
-                try {
-                    pRef.inputStream.bufferedReader().useLines { lines ->
-                        for (ln in lines) {
-                            if (ln.contains("Error", ignoreCase = true) ||
-                                ln.contains("Failed", ignoreCase = true) ||
-                                ln.contains("invalid", ignoreCase = true)
-                            ) {
-                                if (errTail.size < 6) errTail.add(ln.take(200))
+        while (activeBatch.isNotEmpty() && !cancelFlag.get()) {
+            var proc: Process? = null
+            val errTail = Collections.synchronizedList(mutableListOf<String>())
+            var shouldRetryWithoutBad = false
+            try {
+                cfgFile.writeText(
+                    VlessCatalog.buildBatchTestConfigJson(
+                        nodes = activeBatch,
+                        basePort = VlessCatalog.BATCH_TEST_BASE_PORT,
+                        systemDnsIps = sysDns,
+                        preResolvedHosts = preResolved,
+                        logLevel = "warning"
+                    )
+                )
+                val pb = ProcessBuilder(xrayBin.absolutePath, "run", "-c", cfgFile.absolutePath)
+                pb.directory(context.cacheDir)
+                pb.redirectErrorStream(true)
+                pb.environment()["XRAY_LOCATION_ASSET"] = context.cacheDir.absolutePath
+                proc = pb.start()
+
+                val pRef = proc
+                Thread({
+                    try {
+                        pRef.inputStream.bufferedReader().useLines { lines ->
+                            for (ln in lines) {
+                                if (ln.contains("Error", ignoreCase = true) ||
+                                    ln.contains("Failed", ignoreCase = true) ||
+                                    ln.contains("invalid", ignoreCase = true)
+                                ) {
+                                    if (errTail.size < 6) errTail.add(ln.take(500))
+                                }
                             }
                         }
+                    } catch (_: Exception) {
                     }
-                } catch (_: Exception) {
-                }
-            }, "XrayBatchDrain").apply { isDaemon = true; start() }
+                }, "XrayBatchDrain").apply { isDaemon = true; start() }
 
-            val deadline = System.currentTimeMillis() + 3600L
-            var ready = false
-            while (System.currentTimeMillis() < deadline && proc.isAlive && !cancelFlag.get()) {
-                try {
-                    Socket().use { s ->
-                        s.connect(InetSocketAddress("127.0.0.1", VlessCatalog.BATCH_TEST_BASE_PORT), 200)
-                        ready = true
+                val deadline = System.currentTimeMillis() + 3600L
+                var ready = false
+                while (System.currentTimeMillis() < deadline && proc.isAlive && !cancelFlag.get()) {
+                    try {
+                        Socket().use { s ->
+                            s.connect(InetSocketAddress("127.0.0.1", VlessCatalog.BATCH_TEST_BASE_PORT), 200)
+                            ready = true
+                        }
+                    } catch (_: Exception) {
                     }
-                } catch (_: Exception) {
+                    if (ready) break
+                    try { Thread.sleep(45L) } catch (_: InterruptedException) { break }
                 }
-                if (ready) break
-                try { Thread.sleep(45L) } catch (_: InterruptedException) { break }
-            }
-            if (!ready || cancelFlag.get()) {
-                if (!cancelFlag.get()) {
-                    batchErrCounter.incrementAndGet()
-                    val reason = errTail.joinToString(" | ").ifBlank { "alive=${proc.isAlive}" }
-                    AppSettings.logW("VLESS_BATCH", "Батч (${batch.size} узлов) не стартовал: $reason")
-                }
-                return emptyList()
-            }
-
-            val results = Collections.synchronizedList(mutableListOf<VlessNode>())
-            val ex = Executors.newFixedThreadPool(minOf(12, batch.size))
-            try {
-                val tasks = batch.mapIndexed { idx, node ->
-                    Callable {
-                        if (cancelFlag.get()) return@Callable
-                        val port = VlessCatalog.BATCH_TEST_BASE_PORT + idx
-                        val tested = probeNodeTargetsThroughSocks5(
-                            node = node,
-                            localSocksPort = port,
-                            preferMobileReality = preferMobileReality,
-                            excludeRuNodes = excludeRuNodes,
-                            operator = operator,
-                            excludedRuCounter = excludedRuCounter,
-                            failedPayloadCounter = failedPayloadCounter
-                        )
-                        if (tested.ok && tested.dataVerified) results.add(tested)
-                    }
-                }
-                ex.invokeAll(tasks, 26, TimeUnit.SECONDS)
-            } finally {
-                ex.shutdownNow()
-            }
-            return results.toList()
-        } catch (e: Exception) {
-            batchErrCounter.incrementAndGet()
-            AppSettings.logW("VLESS_SCAN", "Ошибка батч-теста Xray: ${e.message}")
-            return emptyList()
-        } finally {
-            if (proc != null) {
-                try { proc.destroy() } catch (_: Exception) {}
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        if (!proc.waitFor(300L, TimeUnit.MILLISECONDS) && proc.isAlive) {
-                            proc.destroyForcibly()
-                            proc.waitFor(300L, TimeUnit.MILLISECONDS)
+                if (!ready || cancelFlag.get()) {
+                    if (!cancelFlag.get()) {
+                        val reason = errTail.joinToString(" | ").ifBlank { "alive=${proc.isAlive}" }
+                        val badIdx = BAD_OUT_TAG_REGEX.find(reason)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                        if (badIdx != null && badIdx in activeBatch.indices && removedCount < maxRemovals) {
+                            val badNode = activeBatch.removeAt(badIdx)
+                            removedCount++
+                            shouldRetryWithoutBad = true
+                            AppSettings.logW(
+                                "VLESS_BATCH",
+                                "Исключён битый узел out_$badIdx (${badNode.host}:${badNode.port} ${badNode.protocol}/${badNode.network}/${badNode.security} sni=${badNode.sni} enc=${badNode.encryption}): $reason"
+                            )
+                        } else {
+                            batchErrCounter.incrementAndGet()
+                            AppSettings.logW("VLESS_BATCH", "Батч (${activeBatch.size} узлов) не стартовал: $reason")
                         }
                     }
-                } catch (_: Exception) {}
+                    if (shouldRetryWithoutBad) continue
+                    return emptyList()
+                }
+
+                val results = Collections.synchronizedList(mutableListOf<VlessNode>())
+                val ex = Executors.newFixedThreadPool(minOf(12, activeBatch.size))
+                try {
+                    val tasks = activeBatch.mapIndexed { idx, node ->
+                        Callable {
+                            if (cancelFlag.get()) return@Callable
+                            val port = VlessCatalog.BATCH_TEST_BASE_PORT + idx
+                            val tested = probeNodeTargetsThroughSocks5(
+                                node = node,
+                                localSocksPort = port,
+                                preferMobileReality = preferMobileReality,
+                                excludeRuNodes = excludeRuNodes,
+                                operator = operator,
+                                excludedRuCounter = excludedRuCounter,
+                                failedPayloadCounter = failedPayloadCounter,
+                                failSocksCounter = failSocksCounter,
+                                failTlsResetCounter = failTlsResetCounter,
+                                failTlsTimeoutCounter = failTlsTimeoutCounter,
+                                failHttpCounter = failHttpCounter
+                            )
+                            if (tested.ok && tested.dataVerified) results.add(tested)
+                        }
+                    }
+                    ex.invokeAll(tasks, 26, TimeUnit.SECONDS)
+                } finally {
+                    ex.shutdownNow()
+                }
+                return results.toList()
+            } catch (e: Exception) {
+                batchErrCounter.incrementAndGet()
+                AppSettings.logW("VLESS_SCAN", "Ошибка батч-теста Xray: ${e.message}")
+                return emptyList()
+            } finally {
+                if (proc != null) {
+                    try { proc.destroy() } catch (_: Exception) {}
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            if (!proc.waitFor(300L, TimeUnit.MILLISECONDS) && proc.isAlive) {
+                                proc.destroyForcibly()
+                                proc.waitFor(300L, TimeUnit.MILLISECONDS)
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
             }
         }
+        return emptyList()
     }
 
     private fun probeNodeTargetsThroughSocks5(
@@ -610,16 +707,27 @@ object VlessSubscriptionTester {
         excludeRuNodes: Boolean,
         operator: MobileOperatorProfile,
         excludedRuCounter: AtomicInteger,
-        failedPayloadCounter: AtomicInteger
+        failedPayloadCounter: AtomicInteger,
+        failSocksCounter: AtomicInteger,
+        failTlsResetCounter: AtomicInteger,
+        failTlsTimeoutCounter: AtomicInteger,
+        failHttpCounter: AtomicInteger
     ): VlessNode {
         // 1. Базовая проверка Reality/TLS handshake + страна выхода через cloudflare.com/cdn-cgi/trace
-        val (tracePing, exitCc) = probeCloudflareTraceViaSocks5(localSocksPort, timeoutMs = 3800)
-        val webPing = if (tracePing > 0) {
-            tracePing
+        val (tracePing, exitCc, traceFail) = probeCloudflareTraceViaSocks5(localSocksPort, timeoutMs = 3800)
+        val (webPing, gstaticFail) = if (tracePing > 0) {
+            tracePing to ProbeFailKind.NONE
         } else {
-            httpsProbeViaSocks5(localSocksPort, "www.gstatic.com", "/generate_204", timeoutMs = 3200, checkGeoblock = false)
+            httpsProbeViaSocks5WithReason(localSocksPort, "www.gstatic.com", "/generate_204", timeoutMs = 3200, checkGeoblock = false)
         }
         if (webPing <= 0) {
+            val effFail = if (gstaticFail != ProbeFailKind.NONE) gstaticFail else traceFail
+            when (effFail) {
+                ProbeFailKind.SOCKS_FAIL -> failSocksCounter.incrementAndGet()
+                ProbeFailKind.TLS_RESET -> failTlsResetCounter.incrementAndGet()
+                ProbeFailKind.TLS_TIMEOUT -> failTlsTimeoutCounter.incrementAndGet()
+                ProbeFailKind.HTTP_FAIL, ProbeFailKind.NONE -> failHttpCounter.incrementAndGet()
+            }
             return node.copy(ok = false, realPingMs = 9999, passedTargets = 0, totalTargets = 5, dataVerified = false, geminiOk = false)
         }
         val isRuExit = exitCc.equals("RU", true) || exitCc.equals("BY", true)
@@ -700,12 +808,19 @@ object VlessSubscriptionTester {
         }
     }
 
-    private fun probeCloudflareTraceViaSocks5(socksPort: Int, timeoutMs: Int): Pair<Int, String> {
+    private fun classifyProbeException(e: Exception): ProbeFailKind = when (e) {
+        is SocketTimeoutException -> ProbeFailKind.TLS_TIMEOUT
+        is SSLHandshakeException, is SSLException, is EOFException, is SocketException -> ProbeFailKind.TLS_RESET
+        else -> ProbeFailKind.HTTP_FAIL
+    }
+
+    private fun probeCloudflareTraceViaSocks5(socksPort: Int, timeoutMs: Int): Triple<Int, String, ProbeFailKind> {
         val t0 = System.nanoTime()
         var raw: Socket? = null
         var ssl: SSLSocket? = null
         return try {
-            raw = connectSocks5Domain(socksPort, "cloudflare.com", 443, timeoutMs) ?: return -1 to ""
+            raw = connectSocks5Domain(socksPort, "cloudflare.com", 443, timeoutMs)
+                ?: return Triple(-1, "", ProbeFailKind.SOCKS_FAIL)
             val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
             ssl = sf.createSocket(raw, "cloudflare.com", 443, true) as SSLSocket
             ssl.soTimeout = timeoutMs
@@ -732,13 +847,13 @@ object VlessSubscriptionTester {
             val text = sb.toString()
             val firstLine = text.substringBefore("\r\n")
             val code = firstLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
-            if (code !in 200..299 || !text.contains("ip=")) return -1 to ""
+            if (code !in 200..299 || !text.contains("ip=")) return Triple(-1, "", ProbeFailKind.HTTP_FAIL)
             val locMatch = Regex("""(?m)^loc=([A-Za-z]{2})\b""").find(text)
             val cc = locMatch?.groupValues?.getOrNull(1)?.uppercase().orEmpty()
             val ms = maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
-            ms to cc
-        } catch (_: Exception) {
-            -1 to ""
+            Triple(ms, cc, ProbeFailKind.NONE)
+        } catch (e: Exception) {
+            Triple(-1, "", classifyProbeException(e))
         } finally {
             try { ssl?.close() } catch (_: Exception) {}
             try { raw?.close() } catch (_: Exception) {}
@@ -833,12 +948,21 @@ object VlessSubscriptionTester {
         path: String,
         timeoutMs: Int,
         checkGeoblock: Boolean
-    ): Int {
+    ): Int = httpsProbeViaSocks5WithReason(socksPort, targetHost, path, timeoutMs, checkGeoblock).first
+
+    private fun httpsProbeViaSocks5WithReason(
+        socksPort: Int,
+        targetHost: String,
+        path: String,
+        timeoutMs: Int,
+        checkGeoblock: Boolean
+    ): Pair<Int, ProbeFailKind> {
         val t0 = System.nanoTime()
         var raw: Socket? = null
         var ssl: SSLSocket? = null
         return try {
-            raw = connectSocks5Domain(socksPort, targetHost, 443, timeoutMs) ?: return -1
+            raw = connectSocks5Domain(socksPort, targetHost, 443, timeoutMs)
+                ?: return -1 to ProbeFailKind.SOCKS_FAIL
             val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
             ssl = sf.createSocket(raw, targetHost, 443, true) as SSLSocket
             ssl.soTimeout = timeoutMs
@@ -855,11 +979,11 @@ object VlessSubscriptionTester {
 
             val buf = ByteArray(4096)
             val n = ssl.inputStream.read(buf)
-            if (n <= 0) return -1
+            if (n <= 0) return -1 to ProbeFailKind.TLS_RESET
             val head = String(buf, 0, n, Charsets.UTF_8)
             val firstLine = head.substringBefore("\r\n")
             val code = firstLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
-            if (code !in 200..399) return -1
+            if (code !in 200..399) return -1 to ProbeFailKind.HTTP_FAIL
 
             if (checkGeoblock) {
                 val low = head.lowercase()
@@ -872,12 +996,12 @@ object VlessSubscriptionTester {
                     low.contains("not available in your") ||
                     low.contains("unavailable in your")
                 ) {
-                    return -1
+                    return -1 to ProbeFailKind.HTTP_FAIL
                 }
             }
-            maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
-        } catch (_: Exception) {
-            -1
+            maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt()) to ProbeFailKind.NONE
+        } catch (e: Exception) {
+            -1 to classifyProbeException(e)
         } finally {
             try { ssl?.close() } catch (_: Exception) {}
             try { raw?.close() } catch (_: Exception) {}
