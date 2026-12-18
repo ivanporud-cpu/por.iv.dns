@@ -105,6 +105,14 @@ class MainActivity : AppCompatActivity() {
         val remoteServers: List<RemoteVpnServer>,
         val hostCacheCount: Int
     )
+    private data class ProfileCachesBundle(
+        val aiResults: List<StrategyEvalResult>,
+        val webResults: List<StrategyEvalResult>,
+        val dpiResults: List<DpiStrategyResult>,
+        val tgBots: List<TelegramBotSource>,
+        val tgSocksPool: List<TelegramSocksProxy>,
+        val tgMtprotoPool: List<TelegramMtprotoProxy>
+    )
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val speedHandler = Handler(Looper.getMainLooper())
@@ -2140,11 +2148,6 @@ class MainActivity : AppCompatActivity() {
     // ==================== УДАЛЁННЫЕ VPN-СЕРВЕРЫ (SOCKS5 / HTTP / HTTPS) ====================
 
     private fun renderRemoteServersSection() {
-        if (remoteServers.isEmpty() && remoteServersLoaded) {
-            // уже загружено из IO при старте — не дёргаем диск повторно на пустом списке
-        } else if (remoteServers.isEmpty() && !remoteServersLoaded) {
-            // до завершения первичной загрузки оставляем безопасный пустой вид
-        }
         val activeSrv = remoteServers.firstOrNull { it.id == settings.activeRemoteServerId } ?: remoteServers.firstOrNull()
         if (activeSrv != null && settings.activeRemoteServerId != activeSrv.id) {
             settings = settings.copy(activeRemoteServerId = activeSrv.id)
@@ -2154,10 +2157,13 @@ class MainActivity : AppCompatActivity() {
         tvRemoteServerVpnState.text = if (effectiveEnabled) "ВКЛ (ТУННЕЛЬ)" else "ВЫКЛ"
         tvRemoteServerVpnState.setTextColor(Color.parseColor(if (effectiveEnabled) "#34D399" else "#667B9C"))
 
-        tvRemoteServerStatus.text = if (activeSrv != null) {
-            "${if (effectiveEnabled) "Активен туннель на сервер" else "Выбран узел"}: ${activeSrv.detailSummary()} · лимит ${settings.sessionMaxMinutes}м"
-        } else {
-            "Список серверов пуст — нажмите «🔄 Загрузить», «📂 Файл» или «➕ Свой»"
+        tvRemoteServerStatus.text = when {
+            activeSrv != null ->
+                "${if (effectiveEnabled) "Активен туннель на сервер" else "Выбран узел"}: ${activeSrv.detailSummary()} · лимит ${settings.sessionMaxMinutes}м"
+            !remoteServersLoaded ->
+                "Загрузка списка серверов…"
+            else ->
+                "Список серверов пуст — нажмите «🔄 Загрузить», «📂 Файл» или «➕ Свой»"
         }
         btnRemoteSessionLimit.text = "⏱ Лимит: ${settings.sessionMaxMinutes} мин"
         btnRemoteAutoReconnectSame.text = if (settings.autoReconnectSameServer) "🔁 Авто-реконнект: ВКЛ" else "🔁 Авто-реконнект: ВЫКЛ"
@@ -2907,6 +2913,7 @@ class MainActivity : AppCompatActivity() {
             settings = diskSettings
             profiles = AppSettings.loadProfiles(this)
             if (bgChangedProfile) {
+                val targetProfileId = diskSettings.activeProfileId
                 val aiSortSnap = aiSortMode
                 val webSortSnap = webSortMode
                 val dpiSortByPing = (dpiSortMode == StrategySortMode.BY_PING)
@@ -2918,21 +2925,15 @@ class MainActivity : AppCompatActivity() {
                         val bots = AppSettings.loadTelegramBots(this@MainActivity)
                         val socks = AppSettings.loadTelegramSocksPool(this@MainActivity)
                         val mtp = AppSettings.loadTelegramMtprotoPool(this@MainActivity)
-                        listOf(ai, web, dpi, bots, socks, mtp)
+                        ProfileCachesBundle(ai, web, dpi, bots, socks, mtp)
                     }
-                    if (isFinishing || isDestroyed) return@launch
-                    @Suppress("UNCHECKED_CAST")
-                    aiResults = reloaded[0] as List<StrategyEvalResult>
-                    @Suppress("UNCHECKED_CAST")
-                    webResults = reloaded[1] as List<StrategyEvalResult>
-                    @Suppress("UNCHECKED_CAST")
-                    dpiResults = reloaded[2] as List<DpiStrategyResult>
-                    @Suppress("UNCHECKED_CAST")
-                    tgBots = reloaded[3] as List<TelegramBotSource>
-                    @Suppress("UNCHECKED_CAST")
-                    tgSocksPool = reloaded[4] as List<TelegramSocksProxy>
-                    @Suppress("UNCHECKED_CAST")
-                    tgMtprotoPool = reloaded[5] as List<TelegramMtprotoProxy>
+                    if (isFinishing || isDestroyed || settings.activeProfileId != targetProfileId) return@launch
+                    aiResults = reloaded.aiResults
+                    webResults = reloaded.webResults
+                    dpiResults = reloaded.dpiResults
+                    tgBots = reloaded.tgBots
+                    tgSocksPool = reloaded.tgSocksPool
+                    tgMtprotoPool = reloaded.tgMtprotoPool
                     renderProfileSpinner()
                     renderDnsScanTab(StrategyScope.AI, selectActive = true)
                     renderDnsScanTab(StrategyScope.WEB, selectActive = true)
@@ -3192,7 +3193,7 @@ class MainActivity : AppCompatActivity() {
                         RouteRanker.runExhaustiveStrategyScan(
                             scope = StrategyScope.WEB,
                             resolver = r,
-                            settings = settings,
+                            settings = cfgSnap,
                             cancelFlag = fullAutoSetupCancelFlag,
                             onProgress = { done, total, msg ->
                                 runOnUiThread {
@@ -3225,8 +3226,8 @@ class MainActivity : AppCompatActivity() {
                     val dpiReport = withContext(Dispatchers.IO) {
                         DpiStrategyTester.runAllStrategiesScan(
                             context = this@MainActivity,
-                            packId = settings.dpiSitePackId,
-                            sni = settings.dpiSni,
+                            packId = cfgSnap.dpiSitePackId,
+                            sni = cfgSnap.dpiSni,
                             cancelFlag = fullAutoSetupCancelFlag,
                             onProgress = { done, total, msg, partial ->
                                 runOnUiThread {
