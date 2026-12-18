@@ -488,22 +488,24 @@ object DiagLogger {
         var raw: Socket? = null
         var ssl: SSLSocket? = null
         return try {
-            raw = if (underNet != null) underNet.socketFactory.createSocket() else Socket()
-            raw.tcpNoDelay = true
-            raw.connect(InetSocketAddress(ip, 443), 2200)
-            raw.soTimeout = 2600
+            val sock: Socket = if (underNet != null) underNet.socketFactory.createSocket() else Socket()
+            raw = sock
+            sock.tcpNoDelay = true
+            sock.connect(InetSocketAddress(ip, 443), 2200)
+            sock.soTimeout = 2600
             val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
-            ssl = sf.createSocket(raw, sniHost, 443, true) as SSLSocket
-            ssl.soTimeout = 2600
-            ssl.startHandshake()
+            val sslSock = sf.createSocket(sock, sniHost, 443, true) as SSLSocket
+            ssl = sslSock
+            sslSock.soTimeout = 2600
+            sslSock.startHandshake()
             val req = "GET $path?name=yandex.ru&type=A HTTP/1.1\r\n" +
                 "Host: $sniHost\r\n" +
                 "Accept: application/dns-json\r\n" +
                 "Connection: close\r\n\r\n"
-            ssl.outputStream.write(req.toByteArray(Charsets.US_ASCII))
-            ssl.outputStream.flush()
+            sslSock.outputStream.write(req.toByteArray(Charsets.US_ASCII))
+            sslSock.outputStream.flush()
             val buf = ByteArray(1024)
-            val n = ssl.inputStream.read(buf)
+            val n = sslSock.inputStream.read(buf)
             val ms = (System.nanoTime() - t0) / 1_000_000L
             if (n <= 0) return "PROBE_DOH_DIRECT[$label] EOF ${ms}ms"
             val firstLine = String(buf, 0, n, Charsets.UTF_8).substringBefore("\r\n")
