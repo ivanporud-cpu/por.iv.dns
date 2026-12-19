@@ -404,7 +404,7 @@ class SmartDnsResolver(
                 return DnsCodec.rewriteTxId(vCached.responseWire, queryWire)
             }
             val nativeResp = resolveViaUnderlyingAndroidNetwork(queryWire, host, q.qType)
-                ?: forwardDirectUdp(queryWire, settings.directUpstreamDns)
+                ?: forwardDirectUdp(queryWire, settings.directUpstreamDns, q.qType, requireCleanAnswer = false)
             val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt()
             if (nativeResp != null) {
                 val ip = DnsCodec.parseAnswerIpv4s(nativeResp).firstOrNull() ?: "ok"
@@ -432,12 +432,17 @@ class SmartDnsResolver(
                 recordDnsJournal(host, q.qType, routeLabel, cached.firstIp, 0, true, fromCache = true)
                 return DnsCodec.rewriteTxId(cached.responseWire, queryWire)
             }
-            val directResp = forwardDirectUdp(queryWire, settings.directUpstreamDns)
+            val isDpiDirect = settings.dpiEnabled && SettingsSnapshot.matchesDomainSet(host, AppSettings.DPI_DIRECT_DNS_SET)
+            val directResp = forwardDirectUdp(queryWire, settings.directUpstreamDns, q.qType, requireCleanAnswer = isDpiDirect)
                 ?: resolveViaUnderlyingAndroidNetwork(queryWire, host, q.qType)
             val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt()
             if (directResp != null) {
                 val ip = DnsCodec.parseAnswerIpv4s(directResp).firstOrNull() ?: "ok"
-                putCache(cacheKey, CacheEntry(System.currentTimeMillis(), directResp, routeLabel, ip))
+                val shouldCache = DnsCodec.getRcode(directResp) == 0 &&
+                    !(q.qType == DnsCodec.TYPE_A && DnsCodec.hasSinkholeARecord(directResp))
+                if (shouldCache) {
+                    putCache(cacheKey, CacheEntry(System.currentTimeMillis(), directResp, routeLabel, ip))
+                }
                 recordDnsJournal(host, q.qType, routeLabel, ip, ms, true)
                 return DnsCodec.rewriteTxId(directResp, queryWire)
             }
@@ -551,7 +556,7 @@ class SmartDnsResolver(
                     return DnsCodec.rewriteTxId(stale.responseWire, queryWire)
                 }
 
-                val fallback = forwardDirectUdp(queryWire, settings.directUpstreamDns)
+                val fallback = forwardDirectUdp(queryWire, settings.directUpstreamDns, q.qType, requireCleanAnswer = false)
                     ?: resolveViaUnderlyingAndroidNetwork(queryWire, host, q.qType)
                 if (fallback != null) {
                     val ip = DnsCodec.parseAnswerIpv4s(fallback).firstOrNull() ?: "ok"
@@ -867,15 +872,73 @@ class SmartDnsResolver(
         }
     }
 
-    private fun forwardDirectUdp(queryWire: ByteArray, primaryDns: String): ByteArray? {
-        val servers = (systemDirectDnsIps + listOf(primaryDns.ifBlank { "77.88.8.8" }, "1.1.1.1")).distinct()
-        for (srv in servers.take(3)) {
+    private val cleanDirectDohProviders: List<DohProviderSpec> = listOf(
+        DohProviderSpec(
+            name = "cloudflare-dns.com",
+            url = "https://cloudflare-dns.com/dns-query",
+            host = "cloudflare-dns.com",
+            bootstrapIps = listOf("1.1.1.1", "1.0.0.1")
+        ),
+        DohProviderSpec(
+            name = "dns.google",
+            url = "https://dns.google/dns-query",
+            host = "dns.google",
+            bootstrapIps = listOf("8.8.8.8", "8.8.4.4")
+        )
+    )
+
+    private fun forwardDirectUdp(
+        queryWire: ByteArray,
+        primaryDns: String,
+        qType: Int = DnsCodec.TYPE_A,
+        requireCleanAnswer: Boolean = false
+    ): ByteArray? {
+        val servers = (systemDirectDnsIps + listOf(primaryDns.ifBlank { "77.88.8.8" }, "1.1.1.1", "8.8.8.8"))
+            .distinct()
+            .take(5)
+        val qHost = DnsCodec.parseQuestion(queryWire)?.qName ?: "?"
+        var fallbackNxDomain: ByteArray? = null
+        for (srv in servers) {
             val (resp, err) = queryUdpRaw(srv, queryWire, timeoutMs = 1500)
-            if (resp != null) return resp
-            val qHost = DnsCodec.parseQuestion(queryWire)?.qName ?: "?"
-            AppSettings.logW("UDP", "Прямой DNS $srv не ответил для $qHost: $err")
+            if (resp == null) {
+                AppSettings.logW("UDP", "Прямой DNS $srv не ответил для $qHost: $err")
+                continue
+            }
+            val rcode = DnsCodec.getRcode(resp)
+            if (rcode == 3) {
+                if (!requireCleanAnswer) return resp
+                if (fallbackNxDomain == null) fallbackNxDomain = resp
+                AppSettings.logW("UDP", "Прямой DNS $srv вернул NXDOMAIN для $qHost")
+                continue
+            }
+            if (rcode != 0) {
+                AppSettings.logW("UDP", "Прямой DNS $srv вернул RCODE=$rcode для $qHost")
+                continue
+            }
+            if (qType == DnsCodec.TYPE_A && DnsCodec.hasSinkholeARecord(resp)) {
+                AppSettings.logW("UDP", "Прямой DNS $srv вернул sinkhole IP для $qHost")
+                continue
+            }
+            if (requireCleanAnswer && qType == DnsCodec.TYPE_A && DnsCodec.parseAnswerIpv4s(resp).isEmpty()) {
+                AppSettings.logW("UDP", "Прямой DNS $srv вернул пустой A-ответ для $qHost")
+                continue
+            }
+            return resp
         }
-        return null
+        if (requireCleanAnswer || qType == DnsCodec.TYPE_A) {
+            for (prov in cleanDirectDohProviders) {
+                val dohResp = queryDohOnce(prov, queryWire)
+                if (dohResp != null &&
+                    DnsCodec.getRcode(dohResp) == 0 &&
+                    !(qType == DnsCodec.TYPE_A && DnsCodec.hasSinkholeARecord(dohResp))
+                ) {
+                    if (!requireCleanAnswer || qType != DnsCodec.TYPE_A || DnsCodec.parseAnswerIpv4s(dohResp).isNotEmpty()) {
+                        return dohResp
+                    }
+                }
+            }
+        }
+        return fallbackNxDomain
     }
 
     companion object {
@@ -900,8 +963,9 @@ class SmartDnsResolver(
         }
 
         fun hasValidAAnswer(packet: ByteArray?, qType: Int): Boolean {
-            if (packet == null || packet.size < 12) return false
+            if (packet == null || packet.size < 12 || DnsCodec.getRcode(packet) != 0) return false
             if (qType != DnsCodec.TYPE_A) return true
+            if (DnsCodec.hasSinkholeARecord(packet)) return false
             val ips = DnsCodec.parseAnswerIpv4s(packet)
             if (ips.isEmpty()) return true
             return ips.any { !isBogusSinkholeIp(it) }

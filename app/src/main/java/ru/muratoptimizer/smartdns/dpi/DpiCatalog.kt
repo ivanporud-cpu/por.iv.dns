@@ -91,7 +91,7 @@ data class DpiScanReport(
 
 object DpiCatalog {
     const val DEFAULT_DPI_SNI = "google.com"
-    const val DEFAULT_DPI_COMMAND = "-d1 -d3:5:3+s -r1+s -a1"
+    const val DEFAULT_DPI_COMMAND = "-T1.5:16384 -W0.8:2:16384 -d1 -d3:5:3+s -r1+s -a1 -At,r,s,c -o1 -r1+s -a1"
 
     val SITE_PACKS: List<DpiSitePack> = listOf(
         DpiSitePack(
@@ -347,6 +347,8 @@ object DpiCatalog {
                 "youtu.be",
                 "i.ytimg.com",
                 "youtubei.googleapis.com",
+                "jnn-pa.googleapis.com",
+                "yt4.ggpht.com",
                 "redirector.googlevideo.com",
                 "rr1---sn-ug5onuxaxjvh-n8v6.googlevideo.com",
                 "discord.com",

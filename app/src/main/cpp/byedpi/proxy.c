@@ -517,7 +517,7 @@ int create_conn(struct poolhd *pool,
         return -1;
     }
     #ifdef __linux__
-    int syn_count = 1;
+    int syn_count = 2;
     if (setsockopt(sfd, IPPROTO_TCP,
             TCP_SYNCNT, (char *)&syn_count, sizeof(syn_count))) {
         uniperror("setsockopt TCP_SYNCNT");
@@ -606,7 +606,7 @@ int create_racer_conn(struct poolhd *pool,
         return -1;
     }
     #ifdef __linux__
-    int syn_count = 1;
+    int syn_count = 2;
     if (setsockopt(sfd, IPPROTO_TCP,
             TCP_SYNCNT, (char *)&syn_count, sizeof(syn_count))) {
         uniperror("setsockopt TCP_SYNCNT");

@@ -103,6 +103,42 @@ object DnsCodec {
         return ips
     }
 
+    fun getRcode(packet: ByteArray?): Int {
+        return if (packet == null || packet.size < 12) -1 else (packet[3].toInt() and 0x0F)
+    }
+
+    fun hasSinkholeARecord(packet: ByteArray?): Boolean {
+        if (packet == null || packet.size < 12 || getRcode(packet) != 0) return false
+        val qdCount = ((packet[4].toInt() and 0xFF) shl 8) or (packet[5].toInt() and 0xFF)
+        val anCount = ((packet[6].toInt() and 0xFF) shl 8) or (packet[7].toInt() and 0xFF)
+        var pos = 12
+        for (i in 0 until qdCount) {
+            pos = skipName(packet, pos)
+            if (pos < 0 || pos + 4 > packet.size) return false
+            pos += 4
+        }
+        for (i in 0 until anCount) {
+            pos = skipName(packet, pos)
+            if (pos < 0 || pos + 10 > packet.size) break
+            val rType = ((packet[pos].toInt() and 0xFF) shl 8) or (packet[pos + 1].toInt() and 0xFF)
+            val rClass = ((packet[pos + 2].toInt() and 0xFF) shl 8) or (packet[pos + 3].toInt() and 0xFF)
+            val rdLen = ((packet[pos + 8].toInt() and 0xFF) shl 8) or (packet[pos + 9].toInt() and 0xFF)
+            pos += 10
+            if (pos + rdLen > packet.size) break
+            if (rClass == 1 && rType == TYPE_A && rdLen == 4) {
+                val b0 = packet[pos].toInt() and 0xFF
+                val b1 = packet[pos + 1].toInt() and 0xFF
+                val b2 = packet[pos + 2].toInt() and 0xFF
+                val b3 = packet[pos + 3].toInt() and 0xFF
+                if (b0 == 0 || b0 == 127 || (b0 == 255 && b1 == 255 && b2 == 255 && b3 == 255)) {
+                    return true
+                }
+            }
+            pos += rdLen
+        }
+        return false
+    }
+
     fun buildQueryPacket(domain: String, qType: Int = TYPE_A): ByteArray {
         val out = ByteArrayOutputStream()
         val txId = ThreadLocalRandom.current().nextInt(1, 65534)
