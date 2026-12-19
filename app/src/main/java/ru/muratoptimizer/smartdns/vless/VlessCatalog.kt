@@ -1144,6 +1144,7 @@ object VlessCatalog {
             val tls = JSONObject().apply {
                 put("serverName", effectiveSni)
                 put("fingerprint", effectiveFp)
+                put("allowInsecure", true)
             }
             if (node.alpn.isNotEmpty()) {
                 val arr = JSONArray()

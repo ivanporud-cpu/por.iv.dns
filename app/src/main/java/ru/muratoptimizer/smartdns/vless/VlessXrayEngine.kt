@@ -403,6 +403,8 @@ class VlessXrayEngine(
                 pb.directory(context.cacheDir)
                 pb.redirectErrorStream(true)
                 pb.environment()["XRAY_LOCATION_ASSET"] = context.cacheDir.absolutePath
+                pb.environment()["GOMEMLIMIT"] = "48MiB"
+                pb.environment()["GOGC"] = "20"
                 val proc = pb.start()
                 xrayProcess = proc
 
@@ -648,6 +650,8 @@ class VlessXrayEngine(
                     pb.directory(context.cacheDir)
                     pb.redirectErrorStream(true)
                     pb.environment()["XRAY_LOCATION_ASSET"] = context.cacheDir.absolutePath
+                    pb.environment()["GOMEMLIMIT"] = "48MiB"
+                    pb.environment()["GOGC"] = "20"
                     proc = pb.start()
                     activeBatchProcess = proc
 

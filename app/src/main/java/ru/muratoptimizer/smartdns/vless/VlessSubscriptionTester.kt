@@ -407,7 +407,8 @@ object VlessSubscriptionTester {
 
         val dedup = LinkedHashMap<String, VlessNode>()
         for (n in allNodes) {
-            if (excludeRuNodes && n.isLikelyRussianServer()) continue
+            // Каскадные РФ-мосты (входной IP в белых облаках РФ, выход за рубежом) не отсекаем до проверки:
+            // фильтр excludeRuNodes применяется строго по реальной стране выхода (cloudflare/trace) при тесте.
             dedup.putIfAbsent(n.id, n)
         }
         return Triple(dedup.values.toList(), rawTotal.get(), okSources.get())
@@ -598,6 +599,8 @@ object VlessSubscriptionTester {
                 pb.directory(context.cacheDir)
                 pb.redirectErrorStream(true)
                 pb.environment()["XRAY_LOCATION_ASSET"] = context.cacheDir.absolutePath
+                pb.environment()["GOMEMLIMIT"] = "48MiB"
+                pb.environment()["GOGC"] = "20"
                 proc = pb.start()
 
                 val pRef = proc
