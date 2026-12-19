@@ -294,9 +294,18 @@ object VlessCatalog {
         return padded.lowercase()
     }
 
-    fun normalizeFlow(raw: String, network: String, security: String): String {
-        val allowFlow = (network == "raw" || network == "tcp") &&
-            (security == "reality" || security == "tls")
+    fun isVlessEncryptionValue(enc: String): Boolean {
+        val e = enc.trim()
+        if (e.isEmpty() || e.equals("none", ignoreCase = true)) return false
+        // Xray 25/26 VLESS Encryption: mlkem768x25519plus.<mode>.<rtt>.<key>...
+        return e.startsWith("mlkem768x25519plus.", ignoreCase = true) && e.length >= 24 && e.none { it.isWhitespace() }
+    }
+
+    fun normalizeFlow(raw: String, network: String, security: String, encryption: String = "none"): String {
+        val hasVlessEnc = isVlessEncryptionValue(encryption)
+        val allowFlow = ((network == "raw" || network == "tcp") &&
+            (security == "reality" || security == "tls" || hasVlessEnc)) ||
+            ((network == "xhttp" || network == "splithttp") && hasVlessEnc)
         if (!allowFlow) return ""
         val clean = raw.trim().lowercase()
         return when (clean) {
@@ -318,7 +327,9 @@ object VlessCatalog {
         when (node.protocol.lowercase()) {
             "vless" -> {
                 val enc = node.encryption.trim()
-                if (enc.isNotEmpty() && !enc.equals("none", ignoreCase = true)) return false
+                val hasVlessEnc = isVlessEncryptionValue(enc)
+                if (enc.isNotEmpty() && !enc.equals("none", ignoreCase = true) && !hasVlessEnc) return false
+                if (node.security == "none" && !hasVlessEnc) return false
                 if (!isValidVlessOrVmessId(node.credential)) return false
             }
             "vmess" -> {
@@ -374,12 +385,14 @@ object VlessCatalog {
                 "tls", "xtls" -> "tls"
                 else -> "none"
             }
-            if (proto == "vless" && security == "none") return null
-
-            val flow = normalizeFlow(params["flow"] ?: "", network, security)
             val rawEncryption = (params["encryption"] ?: "none").trim().ifEmpty { "none" }
-            if (proto == "vless" && !rawEncryption.equals("none", ignoreCase = true)) return null
-            val encryption = if (proto == "vless") "none" else rawEncryption
+            val hasVlessEnc = proto == "vless" && isVlessEncryptionValue(rawEncryption)
+            if (proto == "vless" && security == "none" && !hasVlessEnc) return null
+            if (proto == "vless" && !rawEncryption.equals("none", ignoreCase = true) && !hasVlessEnc) return null
+            val encryption = if (proto == "vless") {
+                if (hasVlessEnc) rawEncryption else "none"
+            } else rawEncryption
+            val flow = normalizeFlow(params["flow"] ?: "", network, security, encryption)
             val sni = (params["sni"] ?: params["peer"] ?: "").trim()
             val fp = normalizeFingerprint(params["fp"] ?: params["fingerprint"] ?: "")
             val pbk = (params["pbk"] ?: params["publicKey"] ?: "").trim()
@@ -610,7 +623,12 @@ object VlessCatalog {
         val realVerifiedBonus = if (node.isRealVerified()) 600 else 0
         val grpcPenalty = if (node.network == "grpc") -90 else 0
         val emptySidPenalty = if (node.security == "reality" && node.shortId.isEmpty()) -60 else 0
-        val xhttpRealityBonus = if ((node.network == "xhttp" || node.network == "splithttp") && node.security == "reality") 80 else 0
+        val xhttpRealityBonus = when {
+            (node.network == "xhttp" || node.network == "splithttp") && node.security == "reality" -> 160
+            (node.network == "xhttp" || node.network == "splithttp") && node.security == "tls" -> 110
+            isVlessEncryptionValue(node.encryption) -> 140
+            else -> 0
+        }
         return realVerifiedBonus + geminiBonus + dataBonus + ruExitPenalty + coveragePoints +
             baseTier + opTierDelta + sniBonus + cidrBonus + curatedBonus + staleGhostPenalty +
             pingPoints + grpcPenalty + emptySidPenalty + xhttpRealityBonus
@@ -979,9 +997,10 @@ object VlessCatalog {
     ): String {
         val root = JSONObject()
         root.put("log", JSONObject().put("loglevel", logLevel))
-        val effectiveLocalDnsPort = if (localNativeDnsPort in 1..65535) localNativeDnsPort else 1053
         val dnsArr = JSONArray()
-        dnsArr.put(JSONObject().put("address", "127.0.0.1").put("port", effectiveLocalDnsPort))
+        if (localNativeDnsPort in 1..65535) {
+            dnsArr.put(JSONObject().put("address", "127.0.0.1").put("port", localNativeDnsPort))
+        }
         for (ip in systemDnsIps.filter { isIpv4(it) && !it.startsWith("127.") }.distinct().take(2)) {
             dnsArr.put(ip)
         }
@@ -1059,10 +1078,11 @@ object VlessCatalog {
         when (node.protocol) {
             "vless" -> {
                 out.put("protocol", "vless")
+                val effEnc = if (isVlessEncryptionValue(node.encryption)) node.encryption.trim() else "none"
                 val user = JSONObject().apply {
                     put("id", node.credential)
-                    put("encryption", "none")
-                    val validFlow = normalizeFlow(node.flow, node.network, node.security)
+                    put("encryption", effEnc)
+                    val validFlow = normalizeFlow(node.flow, node.network, node.security, effEnc)
                     if (validFlow.isNotEmpty()) {
                         put("flow", validFlow)
                     }
@@ -1127,9 +1147,12 @@ object VlessCatalog {
         val effectiveSni = node.sni.ifBlank { node.hostHeader.ifBlank { node.host } }
         val effectiveFp = normalizeFingerprint(node.fingerprint)
 
+        val rawQueryParams = extractRawUriParams(node.rawUri)
+
         if (node.security == "reality") {
             val decodedSpx = urlDecodeMulti(node.spiderX)
             val safeSpx = if (decodedSpx.isBlank() || decodedSpx.contains("%25") || !decodedSpx.startsWith("/")) "/" else decodedSpx
+            val pqv = (rawQueryParams["pqv"] ?: rawQueryParams["mldsa65Verify"] ?: "").trim()
             ss.put(
                 "realitySettings",
                 JSONObject().apply {
@@ -1138,13 +1161,19 @@ object VlessCatalog {
                     put("publicKey", node.publicKey.trim())
                     put("shortId", normalizeShortId(node.shortId) ?: "")
                     put("spiderX", safeSpx)
+                    if (pqv.isNotEmpty()) put("mldsa65Verify", pqv)
                 }
             )
         } else if (node.security == "tls") {
+            // В Xray-core 26.2.6+ флаг allowInsecure жёстко удалён (с 2026-06-01 вызывает фатальную ошибку загрузки конфига).
+            // Вместо него используем поддерживаемые Xray 26 поля pinnedPeerCertSha256 (pcs) и verifyPeerCertByName (vcn).
+            val pcs = (rawQueryParams["pcs"] ?: rawQueryParams["pinnedPeerCertSha256"] ?: rawQueryParams["pinSHA256"] ?: "").trim()
+            val vcn = (rawQueryParams["vcn"] ?: rawQueryParams["verifyPeerCertByName"] ?: "").trim()
             val tls = JSONObject().apply {
                 put("serverName", effectiveSni)
                 put("fingerprint", effectiveFp)
-                put("allowInsecure", true)
+                if (pcs.isNotEmpty()) put("pinnedPeerCertSha256", pcs)
+                if (vcn.isNotEmpty()) put("verifyPeerCertByName", vcn)
             }
             if (node.alpn.isNotEmpty()) {
                 val arr = JSONArray()
@@ -1201,6 +1230,15 @@ object VlessCatalog {
             }
         }
         return ss
+    }
+
+    private fun extractRawUriParams(rawUri: String): Map<String, String> {
+        val u = rawUri.trim()
+        val qIdx = u.indexOf('?')
+        if (qIdx < 0) return emptyMap()
+        val hashIdx = u.indexOf('#', qIdx + 1)
+        val q = if (hashIdx > qIdx) u.substring(qIdx + 1, hashIdx) else u.substring(qIdx + 1)
+        return parseQueryParams(q)
     }
 
     private fun parseQueryParams(query: String): Map<String, String> {
@@ -1288,6 +1326,20 @@ object VlessCatalog {
             clean.put("scMaxBufferedPosts", it)
         }
 
+        parsePositiveLongOrRange(src.opt("scStreamUpServerSecs"))?.let { clean.put("scStreamUpServerSecs", it) }
+
+        val headersSrc = src.optJSONObject("headers")
+        if (headersSrc != null && headersSrc.length() > 0) {
+            val hClean = JSONObject()
+            val it = headersSrc.keys()
+            while (it.hasNext()) {
+                val hk = it.next()
+                val hv = headersSrc.optString(hk, "").trim()
+                if (hk.isNotBlank() && hv.isNotEmpty()) hClean.put(hk, hv)
+            }
+            if (hClean.length() > 0) clean.put("headers", hClean)
+        }
+
         val xmuxSrc = src.optJSONObject("xmux")
         if (xmuxSrc != null) {
             val xmuxOut = JSONObject()
@@ -1298,6 +1350,14 @@ object VlessCatalog {
                 xmuxOut.put("hKeepAlivePeriod", it)
             }
             if (xmuxOut.length() > 0) clean.put("xmux", xmuxOut)
+        }
+
+        // Сохраняем downloadSettings (split upstream/downstream XHTTP для CDN и БС), вычищая удалённое поле TLS
+        val dlSrc = src.optJSONObject("downloadSettings")
+        if (dlSrc != null && dlSrc.length() > 0) {
+            val dlCopy = JSONObject(dlSrc.toString())
+            dlCopy.optJSONObject("tlsSettings")?.remove("allowInsecure")
+            clean.put("downloadSettings", dlCopy)
         }
 
         return if (clean.length() > 0) clean else null

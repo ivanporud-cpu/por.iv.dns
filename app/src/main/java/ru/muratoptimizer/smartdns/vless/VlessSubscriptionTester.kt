@@ -206,15 +206,15 @@ object VlessSubscriptionTester {
             nodes = priorityNodes,
             preferMobileReality = preferMobileReality,
             operator = scoringOp,
-            maxPerEndpoint = 4,
-            maxTotal = 600
+            maxPerEndpoint = 1,
+            maxTotal = 650
         )
         val tierBCandidates = prioritizeCandidatesForScan(
             nodes = genericNodes,
             preferMobileReality = preferMobileReality,
             operator = scoringOp,
-            maxPerEndpoint = 2,
-            maxTotal = 250
+            maxPerEndpoint = 1,
+            maxTotal = 300
         )
 
         // Этап 1: Двухволновой TCP-пинг (сначала белые РФ-CIDR/SNI и профильные источники, потом общий пул)
@@ -292,7 +292,23 @@ object VlessSubscriptionTester {
         val failTlsReset = AtomicInteger(0)
         val failTlsTimeout = AtomicInteger(0)
         val failHttp = AtomicInteger(0)
-        val toVerify = tcpSorted.take(240)
+        // Гарантируем квоту для XHTTP/WS/HTTPUpgrade и VLESS Encryption (на БС Yota/МегаФон 2026 голый RAW+Reality часто режется ТСПУ)
+        val xhttpAndAlt = tcpSorted.filter {
+            it.network == "xhttp" || it.network == "splithttp" || it.network == "ws" || it.network == "httpupgrade" ||
+                VlessCatalog.isVlessEncryptionValue(it.encryption)
+        }
+        val rawRealityAndOther = tcpSorted.filterNot {
+            it.network == "xhttp" || it.network == "splithttp" || it.network == "ws" || it.network == "httpupgrade" ||
+                VlessCatalog.isVlessEncryptionValue(it.encryption)
+        }
+        val toVerify = buildList(240) {
+            var iA = 0
+            var iB = 0
+            while (size < 240 && (iA < xhttpAndAlt.size || iB < rawRealityAndOther.size)) {
+                if (iA < xhttpAndAlt.size) add(xhttpAndAlt[iA++])
+                if (size < 240 && iB < rawRealityAndOther.size) add(rawRealityAndOther[iB++])
+            }
+        }
         val batchSize = 12
         val verifiedDone = AtomicInteger(0)
         val totalToVerify = toVerify.size
@@ -407,8 +423,8 @@ object VlessSubscriptionTester {
 
         val dedup = LinkedHashMap<String, VlessNode>()
         for (n in allNodes) {
-            // Каскадные РФ-мосты (входной IP в белых облаках РФ, выход за рубежом) не отсекаем до проверки:
-            // фильтр excludeRuNodes применяется строго по реальной стране выхода (cloudflare/trace) при тесте.
+            // Каскадные РФ-мосты (вход в белых облаках/подсетях РФ, выход за рубежом) не отсекаем при скачивании:
+            // excludeRuNodes проверяется строго по реальной стране выхода (cloudflare/trace) во время Xray-теста.
             dedup.putIfAbsent(n.id, n)
         }
         return Triple(dedup.values.toList(), rawTotal.get(), okSources.get())
@@ -510,7 +526,7 @@ object VlessSubscriptionTester {
         val overflow = ArrayList<VlessNode>()
 
         for (n in sorted) {
-            val epKey = "${n.host}:${n.port}"
+            val epKey = "${n.host}:${n.port}:${n.network}"
             val cnt = perEndpoint[epKey] ?: 0
             if (cnt < maxPerEndpoint) {
                 perEndpoint[epKey] = cnt + 1
@@ -579,7 +595,10 @@ object VlessSubscriptionTester {
         val preResolved = preResolveBatchHosts(context, batch)
         val activeBatch = batch.toMutableList()
         var removedCount = 0
-        val maxRemovals = 3
+        val maxRemovals = (batch.size - 1).coerceAtLeast(3)
+        val localDnsIfRunning = if (VpnStateBus.isRunning()) {
+            ru.muratoptimizer.smartdns.SmartDnsLocalDnsServer.activeBoundPort
+        } else 0
 
         while (activeBatch.isNotEmpty() && !cancelFlag.get()) {
             var proc: Process? = null
@@ -592,6 +611,7 @@ object VlessSubscriptionTester {
                         basePort = VlessCatalog.BATCH_TEST_BASE_PORT,
                         systemDnsIps = sysDns,
                         preResolvedHosts = preResolved,
+                        localNativeDnsPort = localDnsIfRunning,
                         logLevel = "warning"
                     )
                 )
