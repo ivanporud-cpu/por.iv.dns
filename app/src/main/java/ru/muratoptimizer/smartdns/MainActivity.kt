@@ -1278,21 +1278,23 @@ class MainActivity : AppCompatActivity() {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        // AI strategies spinner -> auto-apply on user selection
+        // AI strategies spinner -> auto-apply on user selection (строго при активной вкладке AI)
         spinnerAiStrategies.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressAiSpinner || aiScanRunning) return
+                if (suppressAiSpinner || aiScanRunning || activeTabIndex != 1) return
                 val ev = aiResults.getOrNull(position) ?: return
+                if (ev.strategy.id == settings.activeStrategyId) return
                 applyDnsStrategy(ev, notifyUser = true)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        // Web strategies spinner -> auto-apply on user selection
+        // Web strategies spinner -> auto-apply on user selection (строго при активной вкладке Web)
         spinnerWebStrategies.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressWebSpinner || webScanRunning) return
+                if (suppressWebSpinner || webScanRunning || activeTabIndex != 2) return
                 val ev = webResults.getOrNull(position) ?: return
+                if (ev.strategy.id == settings.activeStrategyId) return
                 applyDnsStrategy(ev, notifyUser = true)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}

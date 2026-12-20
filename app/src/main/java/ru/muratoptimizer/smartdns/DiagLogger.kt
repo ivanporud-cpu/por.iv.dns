@@ -633,7 +633,7 @@ object DiagLogger {
             pkt.write(dnsQuery)
             val payload = pkt.toByteArray()
 
-            udp = DatagramSocket()
+            udp = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
             udp.soTimeout = 2800
             udp.send(DatagramPacket(payload, payload.size, InetAddress.getByName(relayHost), bndPort))
             val rx = ByteArray(1500)
@@ -816,7 +816,7 @@ object DiagLogger {
         sb.append("dpi_cmd='${settings.dpiCommand}' sni=${settings.dpiSni} ping=${settings.dpiActivePingMs}ms\n")
         sb.append("whitelist: enabled=${settings.useAppWhitelist} count=${settings.whitelistedApps.size} apps=${settings.whitelistedApps.take(15).joinToString(",")}\n")
         sb.append("plus_cfg: malwDot=${settings.plusAiMalwDotEnabled}('${settings.plusCustomAiDotEndpoint}') ruBypass=${settings.plusBypassRuApps} tgWs=${settings.plusTgWsEnabled}(run=${TgWsPlusManager.isRunning()} port=${TgWsPlusManager.state.port}) blobs=${settings.plusBlobsEnabled} hostAutolearn=${settings.plusHostAutolearnEnabled}(entries=${PlusBlobAndFlowsealManager.countHostCacheEntries(context)})\n")
-        sb.append("mirage_cfg: enabled=${settings.mirageEnabled} bypassRu=${settings.mirageBypassRu} isolatedTest=${settings.mirageIsolatedTestMode} tokenSet=${settings.mirageDiskToken.isNotBlank()} state='${ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot.statusText}'\n")
+        sb.append("mirage_cfg: enabled=${settings.mirageEnabled} bypassRu=${settings.mirageBypassRu} blockTrackers=${settings.mirageBlockTrackers} isolatedTest=${settings.mirageIsolatedTestMode} tokenSet=${settings.mirageDiskToken.isNotBlank()} dualDisk=${settings.mirageDiskDlToken.isNotBlank() && settings.mirageDiskDlToken != settings.mirageDiskToken} state='${ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot.statusText}'\n")
         sb.append("tg_cfg: mode=${settings.tgProxyMode} mediaGuard=${settings.tgMediaGuardEnabled} tgSnap='${TelegramStateBus.snapshot().statusText}'\n")
 
         sb.append("\n[SIM_AND_CARRIER]\n")

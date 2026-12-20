@@ -117,16 +117,18 @@ data class SettingsSnapshot(
     val anonymizeLogs: Boolean = false,
     val mirageEnabled: Boolean = false,
     val mirageDiskToken: String = "",
+    val mirageDiskDlToken: String = "",
     val mirageSecret: String = "",
-    val mirageBypassRu: Boolean = false,
-    val mirageIsolatedTestMode: Boolean = true
+    val mirageBypassRu: Boolean = true,
+    val mirageIsolatedTestMode: Boolean = true,
+    val mirageBlockTrackers: Boolean = true
 ) {
     fun tgProxyModeEnum(): TelegramProxyMode = TelegramProxyMode.fromCode(tgProxyMode)
 
     fun tunnelFingerprint(): String {
         val wl = if (useAppWhitelist) whitelistedApps.sorted().joinToString(",") else "ALL"
         // vlessOperatorCode не влияет на активный туннель (только на загрузку/сортировку списков) — исключён, чтобы не рвать VPN
-        return "vless=$vlessEnabled:$vlessBypassRuDirect:$vlessAutoFailover|mirage=$mirageEnabled:$mirageBypassRu:$mirageIsolatedTestMode:${mirageDiskToken.hashCode()}:${mirageSecret.hashCode()}|dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer|plus=$plusBypassRuApps:$plusBlobsEnabled:$plusHostAutolearnEnabled"
+        return "vless=$vlessEnabled:$vlessBypassRuDirect:$vlessAutoFailover|mirage=$mirageEnabled:$mirageBypassRu:$mirageIsolatedTestMode:$mirageBlockTrackers:${mirageDiskToken.hashCode()}:${mirageDiskDlToken.hashCode()}:${mirageSecret.hashCode()}|dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer|plus=$plusBypassRuApps:$plusBlobsEnabled:$plusHostAutolearnEnabled"
     }
 
     fun activeStrategyOrNull(): StrategyCandidate? {
@@ -536,9 +538,11 @@ object AppSettings {
     private const val KEY_ANONYMIZE_LOGS = "anonymize_logs_v1"
     private const val KEY_MIRAGE_ENABLED = "mirage_enabled_v1"
     private const val KEY_MIRAGE_DISK_TOKEN = "mirage_disk_token_v1"
+    private const val KEY_MIRAGE_DISK_DL_TOKEN = "mirage_disk_dl_token_v1"
     private const val KEY_MIRAGE_SECRET = "mirage_secret_v1"
-    private const val KEY_MIRAGE_BYPASS_RU = "mirage_bypass_ru_v2"
+    private const val KEY_MIRAGE_BYPASS_RU = "mirage_bypass_ru_v3"
     private const val KEY_MIRAGE_ISOLATED_TEST = "mirage_isolated_test_v1"
+    private const val KEY_MIRAGE_BLOCK_TRACKERS = "mirage_block_trackers_v1"
 
     val ANDROID_TELEMETRY_DIRECT = listOf(
         "play.googleapis.com",
@@ -916,9 +920,11 @@ object AppSettings {
                 anonymizeLogs = p.getBoolean(KEY_ANONYMIZE_LOGS, false),
                 mirageEnabled = p.getBoolean(KEY_MIRAGE_ENABLED, false),
                 mirageDiskToken = (p.getString(KEY_MIRAGE_DISK_TOKEN, "") ?: "").trim(),
+                mirageDiskDlToken = (p.getString(KEY_MIRAGE_DISK_DL_TOKEN, "") ?: "").trim(),
                 mirageSecret = (p.getString(KEY_MIRAGE_SECRET, "") ?: "").trim(),
-                mirageBypassRu = p.getBoolean(KEY_MIRAGE_BYPASS_RU, false),
-                mirageIsolatedTestMode = p.getBoolean(KEY_MIRAGE_ISOLATED_TEST, true)
+                mirageBypassRu = p.getBoolean(KEY_MIRAGE_BYPASS_RU, true),
+                mirageIsolatedTestMode = p.getBoolean(KEY_MIRAGE_ISOLATED_TEST, true),
+                mirageBlockTrackers = p.getBoolean(KEY_MIRAGE_BLOCK_TRACKERS, true)
             )
             cachedSnapshot = snap
             return snap
@@ -1019,9 +1025,11 @@ object AppSettings {
             .putBoolean(KEY_ANONYMIZE_LOGS, normalized.anonymizeLogs)
             .putBoolean(KEY_MIRAGE_ENABLED, normalized.mirageEnabled)
             .putString(KEY_MIRAGE_DISK_TOKEN, normalized.mirageDiskToken)
+            .putString(KEY_MIRAGE_DISK_DL_TOKEN, normalized.mirageDiskDlToken)
             .putString(KEY_MIRAGE_SECRET, normalized.mirageSecret)
             .putBoolean(KEY_MIRAGE_BYPASS_RU, normalized.mirageBypassRu)
             .putBoolean(KEY_MIRAGE_ISOLATED_TEST, normalized.mirageIsolatedTestMode)
+            .putBoolean(KEY_MIRAGE_BLOCK_TRACKERS, normalized.mirageBlockTrackers)
             .apply()
         syncSettingsToActiveProfileIfChanged(context, normalized)
     }
