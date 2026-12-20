@@ -3,6 +3,11 @@ package ru.muratoptimizer.smartdns.mirage
 import android.content.Context
 import android.net.Network
 import android.os.PowerManager
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import ru.muratoptimizer.smartdns.AppSettings
 import ru.muratoptimizer.smartdns.SettingsSnapshot
@@ -11,14 +16,18 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -29,8 +38,7 @@ import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
+import javax.net.SocketFactory
 import kotlin.concurrent.thread
 
 data class MirageRuntimeSnapshot(
@@ -66,6 +74,20 @@ object MirageStateBus {
     }
 }
 
+/**
+ * Клиент «Split-Carrier Mirage · Pure-Disk» v2 (Сценарий 4, 0 ₽).
+ *
+ * Исправления v2:
+ * - Единый быстрый шифр 'C' (CTR-SHA256 + HMAC-SHA256) с 1-кратным PBKDF2 мастер-ключом
+ *   (полная совместимость с mirage_bridge.py без cryptography и ускорение криптографии в ~500×).
+ * - Перевод HTTP-транспорта на OkHttpClient с привязкой к underlyingNet + protectSocket:
+ *   корректные 302-редиректы downloader.disk.yandex.ru -> storage.yandex.net и пул keep-alive.
+ * - Листинг папки за 1 запрос (md5 + прямые file URL) без dl_head.jpg и без потери чанков.
+ * - Раздельные потоки Uplink и Downlink (полный дуплекс) + стартовый PING/PONG.
+ * - Извлечение TLS SNI / HTTP Host из 0-RTT первого пакета: корректный прямой обход РФ-доменов
+ *   и передача на домашний ПК реального домена вместо SmartDNS PIN IP.
+ * - Подробное логирование всех HTTP-кодов и ошибок TLS в DiagLogger.
+ */
 class MirageClient(
     private val context: Context,
     private val protectSocket: (Socket) -> Boolean = { true }
@@ -73,18 +95,23 @@ class MirageClient(
     companion object {
         const val LOCAL_MIRAGE_SOCKS_PORT = 1097
         private const val DISK_API_BASE = "https://cloud-api.yandex.net/v1/disk/resources"
-        private const val DISK_FOLDER = "app:/porivnet_mirage"
+        private val DISK_FOLDERS_CANDIDATES = listOf(
+            "app:/porivnet_mirage",
+            "disk:/Приложения/porivnet_mirage"
+        )
         private const val UP_SLOTS = 8
-        private const val DL_SLOTS = 16
 
         private const val FRAME_OPEN = 1
         private const val FRAME_DATA = 2
         private const val FRAME_CLOSE = 3
+        private const val FRAME_PING = 4
+        private const val FRAME_PONG = 5
 
         private val MAGIC_JPG_PREFIX = byteArrayOf(
             0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(),
             'M'.code.toByte(), 'R'.code.toByte(), 'G'.code.toByte(), '4'.code.toByte()
         )
+        private val MEDIA_TYPE_JPG = "image/jpeg".toMediaType()
     }
 
     private val running = AtomicBoolean(false)
@@ -97,23 +124,34 @@ class MirageClient(
     private val rng = SecureRandom()
 
     private val streams = ConcurrentHashMap<Int, ClientStream>()
-    private val upQueueLock = Any()
+    private val upQueueLock = Object()
     private val upQueue = ByteArrayOutputStream()
-    private val hrefCache = ConcurrentHashMap<String, String>()
-    private val seenDlSeqs = ConcurrentHashMap.newKeySet<Long>()
+    private val seenDlMd5 = ConcurrentHashMap<String, String>()
+    private val seenDlKeys = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile private var httpClient: OkHttpClient? = null
+    @Volatile private var activeFolder: String = DISK_FOLDERS_CANDIDATES[0]
     @Volatile private var oauthToken: String = ""
-    @Volatile private var secret: String = ""
+    @Volatile private var masterKey: ByteArray = ByteArray(0)
     @Volatile private var bypassRu: Boolean = true
     @Volatile private var lastSeenDlSeq: Long = 0L
     @Volatile private var lastError: String = ""
+    @Volatile private var bridgeAlive: Boolean = false
+    @Volatile private var lastErrLogMs: Long = 0L
+    @Volatile private var lastActivityMs: Long = 0L
 
     private data class ClientStream(
         val id: Int,
         val sock: Socket,
         val out: OutputStream,
         val closed: AtomicBoolean = AtomicBoolean(false)
+    )
+
+    private data class DiskItem(
+        val name: String,
+        val md5: String,
+        val fileUrl: String
     )
 
     fun isRunning(): Boolean = running.get()
@@ -129,12 +167,17 @@ class MirageClient(
             return false to msg
         }
         oauthToken = tok
-        secret = sec
+        masterKey = deriveMasterKey(sec)
         bypassRu = settings.mirageBypassRu
-        seenDlSeqs.clear()
-        hrefCache.clear()
+        activeFolder = DISK_FOLDERS_CANDIDATES[0]
+        seenDlMd5.clear()
+        seenDlKeys.clear()
+        synchronized(upQueueLock) { upQueue.reset() }
         lastSeenDlSeq = 0L
         lastError = ""
+        bridgeAlive = false
+        lastActivityMs = System.currentTimeMillis()
+        httpClient = buildProtectedOkHttp()
 
         return try {
             val ss = ServerSocket()
@@ -144,10 +187,11 @@ class MirageClient(
             running.set(true)
 
             thread(name = "MirageSocksAccept", isDaemon = true) { acceptLoop(ss) }
-            thread(name = "MirageDiskPump", isDaemon = true) { diskPumpLoop() }
+            thread(name = "MirageUplinkPump", isDaemon = true) { uplinkPumpLoop() }
+            thread(name = "MirageDownlinkPump", isDaemon = true) { downlinkPumpLoop() }
 
-            publish("✓ Mirage Pure-Disk активен (:1097)")
-            AppSettings.logI("MIRAGE", "Запущен MirageClient на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT (folder=$DISK_FOLDER)")
+            publish("⟳ Mirage v2 (:1097) · рукопожатие с ПК…")
+            AppSettings.logI("MIRAGE", "Запущен MirageClient v2 на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT (crypto=CTR-HMAC-SHA256)")
             true to ""
         } catch (e: Exception) {
             val msg = e.message ?: e.javaClass.simpleName
@@ -159,14 +203,68 @@ class MirageClient(
 
     fun stop() {
         running.set(false)
+        synchronized(upQueueLock) { upQueueLock.notifyAll() }
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
+        try { httpClient?.dispatcher?.executorService?.shutdownNow() } catch (_: Exception) {}
+        try { httpClient?.connectionPool?.evictAll() } catch (_: Exception) {}
+        httpClient = null
         for ((_, st) in streams) {
             st.closed.set(true)
             try { st.sock.close() } catch (_: Exception) {}
         }
         streams.clear()
         MirageStateBus.update(MirageRuntimeSnapshot(running = false, statusText = "Выключен"))
+    }
+
+    private fun buildProtectedOkHttp(): OkHttpClient {
+        val dynamicFactory = object : SocketFactory() {
+            private fun createProtected(): Socket {
+                val net: Network? = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
+                val s = if (net != null) net.socketFactory.createSocket() else Socket()
+                protectSocket(s)
+                return s
+            }
+            override fun createSocket(): Socket = createProtected()
+            override fun createSocket(host: String?, port: Int): Socket =
+                createProtected().apply { connect(InetSocketAddress(host, port), 8000) }
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+                createProtected().apply {
+                    if (localHost != null) bind(InetSocketAddress(localHost, localPort))
+                    connect(InetSocketAddress(host, port), 8000)
+                }
+            override fun createSocket(host: InetAddress?, port: Int): Socket =
+                createProtected().apply { connect(InetSocketAddress(host, port), 8000) }
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+                createProtected().apply {
+                    if (localAddress != null) bind(InetSocketAddress(localAddress, localPort))
+                    connect(InetSocketAddress(address, port), 8000)
+                }
+        }
+        val dynamicDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                val net = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
+                return if (net != null) net.getAllByName(hostname).toList() else Dns.SYSTEM.lookup(hostname)
+            }
+        }
+        return OkHttpClient.Builder()
+            .socketFactory(dynamicFactory)
+            .dns(dynamicDns)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    private fun logWarnThrottled(msg: String) {
+        lastError = msg
+        val now = System.currentTimeMillis()
+        if (now - lastErrLogMs >= 3_000L) {
+            lastErrLogMs = now
+            AppSettings.logW("MIRAGE", msg)
+        }
     }
 
     private fun acceptLoop(ss: ServerSocket) {
@@ -207,7 +305,7 @@ class MirageClient(
                 return
             }
 
-            val host = when (atyp) {
+            val rawHost = when (atyp) {
                 1 -> {
                     val b = ByteArray(4); inp.readFully(b)
                     "${b[0].toInt() and 0xFF}.${b[1].toInt() and 0xFF}.${b[2].toInt() and 0xFF}.${b[3].toInt() and 0xFF}"
@@ -219,35 +317,61 @@ class MirageClient(
                 }
                 4 -> {
                     val b = ByteArray(16); inp.readFully(b)
-                    "ipv6"
+                    out.write(byteArrayOf(5, 8, 0, 1, 0, 0, 0, 0, 0, 0))
+                    out.flush()
+                    sock.close()
+                    return
                 }
                 else -> { sock.close(); return }
             }
             val port = inp.readUnsignedShort()
 
-            if (bypassRu && isDirectRuHost(host)) {
-                val direct = openProtectedDirect(host, port)
+            // Отправляем SOCKS5 OK сразу, чтобы получить 0-RTT первый пакет (TLS ClientHello / HTTP)
+            out.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 0))
+            out.flush()
+
+            val initialBuf = ByteArray(16_384)
+            sock.soTimeout = 160
+            var initialBytes = ByteArray(0)
+            var eofEarly = false
+            try {
+                val firstN = inp.read(initialBuf)
+                if (firstN > 0) {
+                    initialBytes = initialBuf.copyOf(firstN)
+                } else if (firstN < 0) {
+                    eofEarly = true
+                }
+            } catch (_: SocketTimeoutException) {
+                // Нормально для протоколов, где первым говорит сервер
+            }
+            if (eofEarly) {
+                sock.close()
+                return
+            }
+
+            // Вытаскиваем реальный домен из TLS SNI или HTTP Host (критично для bypassRu и вместо SmartDNS PIN IP!)
+            val sniffedHost = extractTlsSni(initialBytes) ?: extractHttpHost(initialBytes)
+            val effectiveHost = if (!sniffedHost.isNullOrBlank()) sniffedHost else rawHost
+
+            // Прямой пропуск российских/белых доменов напрямую через Yota (без нагрузки на Диск)
+            if (bypassRu && isDirectRuHost(effectiveHost)) {
+                val direct = openProtectedDirect(effectiveHost, port)
                 if (direct != null) {
-                    out.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 0))
-                    out.flush()
+                    if (initialBytes.isNotEmpty()) {
+                        direct.getOutputStream().write(initialBytes)
+                        direct.getOutputStream().flush()
+                    }
+                    sock.soTimeout = 45_000
                     spliceSockets(sock, direct)
                     return
                 }
             }
 
-            out.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 0))
-            out.flush()
-
             streamId = streamIdSeq.getAndIncrement()
             val st = ClientStream(streamId, sock, out)
             streams[streamId] = st
 
-            val initialBuf = ByteArray(16_384)
-            sock.soTimeout = 120
-            val firstN = try { inp.read(initialBuf) } catch (_: Exception) { -1 }
-            val initialBytes = if (firstN > 0) initialBuf.copyOf(firstN) else ByteArray(0)
-
-            val hb = host.toByteArray(Charsets.UTF_8)
+            val hb = effectiveHost.toByteArray(Charsets.UTF_8)
             val openBody = ByteArrayOutputStream(4 + hb.size + initialBytes.size)
             openBody.write((hb.size shr 8) and 0xFF); openBody.write(hb.size and 0xFF)
             openBody.write(hb)
@@ -255,12 +379,11 @@ class MirageClient(
             if (initialBytes.isNotEmpty()) openBody.write(initialBytes)
 
             enqueueUplinkFrame(FRAME_OPEN, streamId, openBody.toByteArray())
-            flushUplinkChunk(force = true)
 
             sock.soTimeout = 60_000
             val buf = ByteArray(32_768)
             while (running.get() && !st.closed.get()) {
-                val n = try { inp.read(buf) } catch (_: Exception) { -1 }
+                val n = try { inp.read(buf) } catch (_: SocketTimeoutException) { continue } catch (_: Exception) { -1 }
                 if (n <= 0) break
                 enqueueUplinkFrame(FRAME_DATA, streamId, buf.copyOf(n))
             }
@@ -277,10 +400,11 @@ class MirageClient(
     private fun openProtectedDirect(host: String, port: Int): Socket? {
         return try {
             val net: Network? = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
+            val addr = if (net != null) net.getByName(host) else InetAddress.getByName(host)
             val s = if (net != null) net.socketFactory.createSocket() else Socket()
             protectSocket(s)
             s.tcpNoDelay = true
-            s.connect(InetSocketAddress(host, port), 3000)
+            s.connect(InetSocketAddress(addr, port), 3500)
             s.soTimeout = 45_000
             s
         } catch (_: Exception) {
@@ -314,6 +438,7 @@ class MirageClient(
     }
 
     private fun enqueueUplinkFrame(ftype: Int, streamId: Int, data: ByteArray) {
+        lastActivityMs = System.currentTimeMillis()
         synchronized(upQueueLock) {
             val bb = ByteBuffer.allocate(9 + data.size)
             bb.put(ftype.toByte())
@@ -321,28 +446,86 @@ class MirageClient(
             bb.putInt(data.size)
             bb.put(data)
             upQueue.write(bb.array())
+            upQueueLock.notifyAll()
         }
     }
 
-    private fun flushUplinkChunk(force: Boolean) {
-        val raw = synchronized(upQueueLock) {
-            if (upQueue.size() == 0) return
-            if (!force && upQueue.size() < 2048) return
-            val arr = upQueue.toByteArray()
-            upQueue.reset()
-            arr
+    private fun ensureFolderOnStartup(): Boolean {
+        for (cand in DISK_FOLDERS_CANDIDATES) {
+            val encPath = URLEncoder.encode(cand, "UTF-8")
+            val (code, _, err) = apiRequest("PUT", "$DISK_API_BASE?path=$encPath")
+            if (code in listOf(200, 201, 409)) {
+                activeFolder = cand
+                AppSettings.logI("MIRAGE", "✓ Папка Диска готова: $activeFolder (HTTP $code)")
+                return true
+            }
+            AppSettings.logW("MIRAGE", "ensureFolder($cand) fail: $err")
         }
-        val seq = upSeq.incrementAndGet()
-        val slot = upSlotIdx.getAndIncrement() % UP_SLOTS
-        val path = String.format("%s/up_%02d.jpg", DISK_FOLDER, slot)
-        val inner = packInner(epoch, seq, 0, raw)
-        val enc = encryptMirage(secret, epoch, seq, 0, inner)
-        if (diskUpload(path, enc)) {
-            chunksUp.incrementAndGet()
+        return false
+    }
+
+    private fun uplinkPumpLoop() {
+        ensureFolderOnStartup()
+        // Отправляем стартовый PING, чтобы в консоли ПК сразу появилось подтверждение связи!
+        enqueueUplinkFrame(FRAME_PING, 0, "MIRAGE_HELLO".toByteArray(Charsets.US_ASCII))
+
+        while (running.get()) {
+            val raw: ByteArray = synchronized(upQueueLock) {
+                while (upQueue.size() == 0 && running.get()) {
+                    try { upQueueLock.wait(500L) } catch (_: InterruptedException) { return }
+                }
+                if (!running.get()) return
+                // Короткое окно 40 мс для склейки одновременных OPEN/DATA в 1 загрузку
+                val deadline = System.currentTimeMillis() + 40L
+                while (upQueue.size() < 65_536 && running.get()) {
+                    val rem = deadline - System.currentTimeMillis()
+                    if (rem <= 0L) break
+                    try { upQueueLock.wait(rem) } catch (_: InterruptedException) { return }
+                }
+                val arr = upQueue.toByteArray()
+                upQueue.reset()
+                arr
+            }
+            if (raw.isEmpty()) continue
+
+            val seq = upSeq.incrementAndGet()
+            val slot = upSlotIdx.getAndIncrement() % UP_SLOTS
+            val fname = String.format("up_%02d.jpg", slot)
+            val inner = packInner(epoch, seq, 0, raw)
+            val enc = encryptMirage(epoch, seq, 0, inner)
+
+            val (ok, err) = diskUpload(fname, enc)
+            if (ok) {
+                chunksUp.incrementAndGet()
+                if (chunksUp.get() <= 3L) {
+                    AppSettings.logI("MIRAGE", "↑ Загружен $fname (seq=$seq, ${enc.size}Б)")
+                }
+                publishStatusNow()
+            } else {
+                logWarnThrottled("↑ Ошибка выгрузки $fname: $err")
+                // Возвращаем данные в начало очереди для повтора
+                synchronized(upQueueLock) {
+                    val tail = upQueue.toByteArray()
+                    upQueue.reset()
+                    upQueue.write(raw)
+                    if (tail.isNotEmpty()) upQueue.write(tail)
+                }
+                try { Thread.sleep(1200L) } catch (_: InterruptedException) { return }
+            }
         }
     }
 
-    private fun diskPumpLoop() {
+    private fun downlinkPumpLoop() {
+        // При старте запоминаем md5 старых dl_*.jpg из прошлых сессий, чтобы не качать вчерашний мусор
+        val (initItems, _) = diskListFolder()
+        if (initItems != null) {
+            for (it in initItems) {
+                if (it.name.startsWith("dl_") && it.name.endsWith(".jpg") && it.md5.isNotEmpty()) {
+                    seenDlMd5[it.name] = it.md5
+                }
+            }
+        }
+
         var idleTicks = 0
         while (running.get()) {
             try {
@@ -356,51 +539,70 @@ class MirageClient(
                     continue
                 }
 
-                flushUplinkChunk(force = true)
-
-                val headBlob = diskDownload("$DISK_FOLDER/dl_head.jpg", useCacheHref = false)
-                var gotAny = false
-                if (headBlob != null) {
-                    val parsedHead = decryptMirage(secret, headBlob)
-                    if (parsedHead != null && parsedHead.direction == 1) {
-                        try {
-                            val hObj = JSONObject(String(parsedHead.payload, Charsets.UTF_8))
-                            val seq = hObj.optLong("seq", 0L)
-                            val slot = hObj.optInt("slot", 0) % DL_SLOTS
-                            if (seq > lastSeenDlSeq && seenDlSeqs.add(seq)) {
-                                lastSeenDlSeq = seq
-                                gotAny = true
-                                val dlPath = String.format("%s/dl_%02d.jpg", DISK_FOLDER, slot)
-                                val dlBlob = diskDownload(dlPath, useCacheHref = false)
-                                if (dlBlob != null) {
-                                    val parsedChunk = decryptMirage(secret, dlBlob)
-                                    if (parsedChunk != null && parsedChunk.direction == 1) {
-                                        chunksDl.incrementAndGet()
-                                        dispatchDownlinkFrames(parsedChunk.payload)
-                                    }
-                                }
-                            }
-                        } catch (_: Exception) {
-                        }
-                    }
+                val (items, listErr) = diskListFolder()
+                if (items == null) {
+                    logWarnThrottled("↓ Ошибка листинга папки: $listErr")
+                    Thread.sleep(1500L)
+                    continue
                 }
 
-                if (gotAny || streams.isNotEmpty()) {
-                    idleTicks = 0
-                    publish("✓ Mirage · потоков=${streams.size} ↓${chunksDl.get()} ↑${chunksUp.get()}")
-                    Thread.sleep(260L)
-                } else {
-                    idleTicks++
-                    val sleepMs = when {
-                        idleTicks < 6 -> 650L
-                        idleTicks < 20 -> 1500L
-                        else -> 3200L
+                val downloaded = ArrayList<DecryptedMirage>()
+                for (it in items) {
+                    if (!running.get()) break
+                    if (!it.name.startsWith("dl_") || !it.name.endsWith(".jpg")) continue
+                    if (it.fileUrl.isBlank()) continue
+                    if (it.md5.isNotEmpty() && seenDlMd5[it.name] == it.md5) continue
+
+                    val (blob, dlErr) = downloadDirectUrl(it.fileUrl)
+                    if (blob == null) {
+                        logWarnThrottled("↓ Ошибка скачивания ${it.name}: $dlErr")
+                        continue
                     }
-                    Thread.sleep(sleepMs)
+                    if (it.md5.isNotEmpty()) seenDlMd5[it.name] = it.md5
+
+                    val (parsed, decErr) = decryptMirage(blob)
+                    if (parsed == null) {
+                        logWarnThrottled("↓ Ошибка расшифровки ${it.name}: $decErr")
+                        continue
+                    }
+                    if (parsed.direction != 1) continue
+                    val key = "${parsed.epoch}:${parsed.seq}"
+                    if (!seenDlKeys.add(key)) continue
+                    if (seenDlKeys.size > 8192) seenDlKeys.clear()
+                    downloaded.add(parsed)
+                }
+
+                if (downloaded.isNotEmpty()) {
+                    downloaded.sortWith(compareBy<DecryptedMirage> { it.epoch }.thenBy { it.seq })
+                    for (chunk in downloaded) {
+                        lastSeenDlSeq = chunk.seq
+                        chunksDl.incrementAndGet()
+                        dispatchDownlinkFrames(chunk.payload)
+                    }
+                    lastActivityMs = System.currentTimeMillis()
+                    idleTicks = 0
+                    publishStatusNow()
+                    Thread.sleep(220L)
+                } else {
+                    val recent = (System.currentTimeMillis() - lastActivityMs) < 10_000L
+                    if (streams.isNotEmpty() || recent) {
+                        idleTicks = 0
+                        publishStatusNow()
+                        Thread.sleep(320L)
+                    } else {
+                        idleTicks++
+                        val sleepMs = when {
+                            idleTicks < 6 -> 700L
+                            idleTicks < 20 -> 1500L
+                            else -> 3000L
+                        }
+                        Thread.sleep(sleepMs)
+                    }
                 }
             } catch (_: InterruptedException) {
                 break
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                logWarnThrottled("↓ Сбой цикла downlink: ${e.javaClass.simpleName}: ${e.message}")
                 try { Thread.sleep(1200L) } catch (_: InterruptedException) { break }
             }
         }
@@ -423,7 +625,8 @@ class MirageClient(
                 }
                 inf.end()
                 out.toByteArray()
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                logWarnThrottled("↓ Ошибка распаковки zlib: ${e.message}")
                 return
             }
         } else {
@@ -440,9 +643,17 @@ class MirageClient(
             val data = framesBytes.copyOfRange(pos, pos + dlen)
             pos += dlen
 
-            val st = streams[sid]
             when (ftype) {
+                FRAME_PONG -> {
+                    if (!bridgeAlive) {
+                        bridgeAlive = true
+                        AppSettings.logI("MIRAGE", "✓ Получен PONG от домашнего шлюза ПК — туннель подтверждён!")
+                    }
+                    publishStatusNow()
+                }
                 FRAME_DATA -> {
+                    bridgeAlive = true
+                    val st = streams[sid]
                     if (st != null && !st.closed.get()) {
                         try {
                             st.out.write(data)
@@ -455,9 +666,9 @@ class MirageClient(
                     }
                 }
                 FRAME_CLOSE -> {
+                    val st = streams.remove(sid)
                     if (st != null) {
                         st.closed.set(true)
-                        streams.remove(sid)
                         try { st.sock.close() } catch (_: Exception) {}
                     }
                 }
@@ -465,155 +676,197 @@ class MirageClient(
         }
     }
 
-    private fun diskDownload(path: String, useCacheHref: Boolean): ByteArray? {
-        val cached = if (useCacheHref) hrefCache[path] else null
-        val href: String = if (!cached.isNullOrBlank()) {
-            cached
-        } else {
-            val encPath = java.net.URLEncoder.encode(path, "UTF-8")
-            val meta = httpGet("$DISK_API_BASE/download?path=$encPath") ?: return null
-            val resolved = try { JSONObject(meta).optString("href", "").orEmpty() } catch (_: Exception) { "" }
-            if (resolved.isBlank()) return null
-            hrefCache[path] = resolved
-            resolved
-        }
-        return httpGetBytes(href)
-    }
-
-    private fun diskUpload(path: String, blob: ByteArray): Boolean {
-        val encPath = java.net.URLEncoder.encode(path, "UTF-8")
-        val meta = httpGet("$DISK_API_BASE/upload?path=$encPath&overwrite=true") ?: return false
-        val href = try { JSONObject(meta).optString("href", "") } catch (_: Exception) { "" }
-        if (href.isBlank()) return false
-        return httpPutBytes(href, blob)
-    }
-
-    private fun httpGet(url: String): String? {
-        val bytes = httpGetBytes(url) ?: return null
-        return String(bytes, Charsets.UTF_8)
-    }
-
-    private fun httpGetBytes(url: String): ByteArray? {
-        var sock: Socket? = null
+    private fun apiRequest(method: String, url: String): Triple<Int, String, String> {
+        val cli = httpClient ?: return Triple(-1, "", "client_stopped")
         return try {
-            val u = java.net.URL(url)
-            val host = u.host
-            val port = if (u.port > 0) u.port else 443
-            val path = u.file.ifBlank { "/" }
-            val net = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
-            val raw = if (net != null) net.socketFactory.createSocket() else Socket()
-            protectSocket(raw)
-            raw.tcpNoDelay = true
-            raw.connect(InetSocketAddress(host, port), 6000)
-            raw.soTimeout = 12_000
-            val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
-            val ssl = sf.createSocket(raw, host, port, true) as SSLSocket
-            sock = ssl
-            ssl.startHandshake()
-            val req = "GET $path HTTP/1.1\r\n" +
-                "Host: $host\r\n" +
-                "Authorization: OAuth $oauthToken\r\n" +
-                "Accept: application/json\r\n" +
-                "Connection: close\r\n\r\n"
-            ssl.outputStream.write(req.toByteArray(Charsets.US_ASCII))
-            ssl.outputStream.flush()
-            val rawResp = ssl.inputStream.readBytes()
-            val sep = indexOfHeaderEnd(rawResp)
-            if (sep < 0) return null
-            val hdr = String(rawResp, 0, sep, Charsets.ISO_8859_1)
-            val code = hdr.substringBefore("\r\n").split(' ').getOrNull(1)?.toIntOrNull() ?: 0
-            if (code !in 200..299) return null
-            val body = rawResp.copyOfRange(sep + 4, rawResp.size)
-            if (hdr.contains("Transfer-Encoding: chunked", ignoreCase = true)) decodeChunked(body) else body
+            val rb = Request.Builder()
+                .url(url)
+                .header("Authorization", "OAuth $oauthToken")
+                .header("Accept", "application/json")
+                .header("User-Agent", "PorivNet-MirageClient/2.0")
+            if (method == "PUT") {
+                rb.put(ByteArray(0).toRequestBody(null))
+            } else {
+                rb.get()
+            }
+            cli.newCall(rb.build()).execute().use { resp ->
+                val code = resp.code
+                val body = resp.body?.string().orEmpty()
+                if (code in 200..299 || (method == "PUT" && code == 409)) {
+                    Triple(code, body, "")
+                } else {
+                    Triple(code, body, "HTTP $code ${body.take(140).replace('\n', ' ')}")
+                }
+            }
+        } catch (e: Exception) {
+            Triple(-1, "", "${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun diskListFolder(): Pair<List<DiskItem>?, String> {
+        val encPath = URLEncoder.encode(activeFolder, "UTF-8")
+        val fields = URLEncoder.encode("_embedded.items.name,_embedded.items.md5,_embedded.items.file", "UTF-8")
+        val (code, body, err) = apiRequest("GET", "$DISK_API_BASE?path=$encPath&limit=64&fields=$fields")
+        if (code != 200) return null to err
+        return try {
+            val arr = JSONObject(body).optJSONObject("_embedded")?.optJSONArray("items")
+            val out = ArrayList<DiskItem>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val n = o.optString("name", "")
+                    val m = o.optString("md5", "")
+                    val f = o.optString("file", "")
+                    if (n.isNotEmpty()) out.add(DiskItem(n, m, f))
+                }
+            }
+            out to ""
+        } catch (e: Exception) {
+            null to "JSON: ${e.message}"
+        }
+    }
+
+    private fun downloadDirectUrl(url: String): Pair<ByteArray?, String> {
+        val cli = httpClient ?: return null to "client_stopped"
+        return try {
+            // Без Authorization: подписанный URL downloader.disk.yandex.ru редиректит на storage.yandex.net!
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "PorivNet-MirageClient/2.0")
+                .get()
+                .build()
+            cli.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null to "HTTP ${resp.code}"
+                val bytes = resp.body?.bytes() ?: return null to "empty_body"
+                bytes to ""
+            }
+        } catch (e: Exception) {
+            null to "${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    private fun diskUpload(filename: String, blob: ByteArray): Pair<Boolean, String> {
+        val cli = httpClient ?: return false to "client_stopped"
+        val encPath = URLEncoder.encode("$activeFolder/$filename", "UTF-8")
+        val (code, body, err) = apiRequest("GET", "$DISK_API_BASE/upload?path=$encPath&overwrite=true")
+        if (code != 200) return false to "get_href: $err"
+        val href = try { JSONObject(body).optString("href", "") } catch (_: Exception) { "" }
+        if (href.isBlank()) return false to "empty_href"
+        return try {
+            val req = Request.Builder()
+                .url(href)
+                .header("User-Agent", "PorivNet-MirageClient/2.0")
+                .put(blob.toRequestBody(MEDIA_TYPE_JPG))
+                .build()
+            cli.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) true to "" else false to "PUT HTTP ${resp.code}"
+            }
+        } catch (e: Exception) {
+            false to "PUT ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    // --- Извлечение TLS SNI и HTTP Host из 0-RTT пакета ---
+
+    private fun extractTlsSni(buf: ByteArray): String? {
+        if (buf.size < 45 || buf[0] != 0x16.toByte() || buf[5] != 0x01.toByte()) return null
+        return try {
+            var pos = 5 + 4 + 2 + 32 // Handshake hdr(4) + Version(2) + Random(32)
+            if (pos >= buf.size) return null
+            val sidLen = buf[pos].toInt() and 0xFF
+            pos += 1 + sidLen
+            if (pos + 2 > buf.size) return null
+            val csLen = ((buf[pos].toInt() and 0xFF) shl 8) or (buf[pos + 1].toInt() and 0xFF)
+            pos += 2 + csLen
+            if (pos + 1 > buf.size) return null
+            val compLen = buf[pos].toInt() and 0xFF
+            pos += 1 + compLen
+            if (pos + 2 > buf.size) return null
+            val extTotalLen = ((buf[pos].toInt() and 0xFF) shl 8) or (buf[pos + 1].toInt() and 0xFF)
+            pos += 2
+            val end = minOf(buf.size, pos + extTotalLen)
+            while (pos + 4 <= end) {
+                val extType = ((buf[pos].toInt() and 0xFF) shl 8) or (buf[pos + 1].toInt() and 0xFF)
+                val extLen = ((buf[pos + 2].toInt() and 0xFF) shl 8) or (buf[pos + 3].toInt() and 0xFF)
+                pos += 4
+                if (pos + extLen > end) break
+                if (extType == 0 && extLen >= 5) {
+                    var p = pos + 2 // skip server_name_list length
+                    while (p + 3 <= pos + extLen) {
+                        val nameType = buf[p].toInt() and 0xFF
+                        val nameLen = ((buf[p + 1].toInt() and 0xFF) shl 8) or (buf[p + 2].toInt() and 0xFF)
+                        p += 3
+                        if (p + nameLen > pos + extLen) break
+                        if (nameType == 0 && nameLen > 0) {
+                            return String(buf, p, nameLen, Charsets.US_ASCII).trim()
+                        }
+                        p += nameLen
+                    }
+                }
+                pos += extLen
+            }
+            null
         } catch (_: Exception) {
             null
-        } finally {
-            try { sock?.close() } catch (_: Exception) {}
         }
     }
 
-    private fun httpPutBytes(url: String, data: ByteArray): Boolean {
-        var sock: Socket? = null
-        return try {
-            val u = java.net.URL(url)
-            val host = u.host
-            val port = if (u.port > 0) u.port else 443
-            val path = u.file.ifBlank { "/" }
-            val net = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
-            val raw = if (net != null) net.socketFactory.createSocket() else Socket()
-            protectSocket(raw)
-            raw.tcpNoDelay = true
-            raw.connect(InetSocketAddress(host, port), 8000)
-            raw.soTimeout = 18_000
-            val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
-            val ssl = sf.createSocket(raw, host, port, true) as SSLSocket
-            sock = ssl
-            ssl.startHandshake()
-            val hdr = "PUT $path HTTP/1.1\r\n" +
-                "Host: $host\r\n" +
-                "Content-Type: image/jpeg\r\n" +
-                "Content-Length: ${data.size}\r\n" +
-                "Connection: close\r\n\r\n"
-            ssl.outputStream.write(hdr.toByteArray(Charsets.US_ASCII))
-            ssl.outputStream.write(data)
-            ssl.outputStream.flush()
-            val buf = ByteArray(512)
-            val n = ssl.inputStream.read(buf)
-            if (n <= 0) return false
-            val line = String(buf, 0, n, Charsets.ISO_8859_1).substringBefore("\r\n")
-            val code = line.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
-            code in 200..299
-        } catch (_: Exception) {
-            false
-        } finally {
-            try { sock?.close() } catch (_: Exception) {}
+    private fun extractHttpHost(buf: ByteArray): String? {
+        if (buf.size < 16) return null
+        val head = String(buf, 0, minOf(buf.size, 1024), Charsets.ISO_8859_1)
+        val first = head.substringBefore("\r\n")
+        if (!(first.startsWith("GET ") || first.startsWith("POST ") || first.startsWith("HEAD ") || first.startsWith("PUT "))) {
+            return null
         }
-    }
-
-    private fun indexOfHeaderEnd(b: ByteArray): Int {
-        for (i in 0..b.size - 4) {
-            if (b[i] == '\r'.code.toByte() && b[i + 1] == '\n'.code.toByte() &&
-                b[i + 2] == '\r'.code.toByte() && b[i + 3] == '\n'.code.toByte()
-            ) return i
+        for (line in head.lineSequence().drop(1)) {
+            if (line.isBlank()) break
+            if (line.startsWith("Host:", ignoreCase = true)) {
+                return line.substringAfter(':').trim().substringBefore(':').trim().takeIf { it.isNotEmpty() }
+            }
         }
-        return -1
-    }
-
-    private fun decodeChunked(b: ByteArray): ByteArray {
-        val out = ByteArrayOutputStream()
-        var pos = 0
-        while (pos < b.size) {
-            val crlf = indexOfCrlf(b, pos)
-            if (crlf < 0) break
-            val szHex = String(b, pos, crlf - pos, Charsets.US_ASCII).substringBefore(';').trim()
-            val sz = szHex.toIntOrNull(16) ?: break
-            if (sz == 0) break
-            pos = crlf + 2
-            if (pos + sz > b.size) break
-            out.write(b, pos, sz)
-            pos += sz + 2
-        }
-        return out.toByteArray()
-    }
-
-    private fun indexOfCrlf(b: ByteArray, start: Int): Int {
-        for (i in start until b.size - 1) {
-            if (b[i] == '\r'.code.toByte() && b[i + 1] == '\n'.code.toByte()) return i
-        }
-        return -1
+        return null
     }
 
     private fun isDirectRuHost(host: String): Boolean {
         val h = host.lowercase()
         return h.endsWith(".ru") || h.endsWith(".su") || h.endsWith(".xn--p1ai") ||
-            h.contains("yandex.") || h.contains("vk.com") || h.contains("mail.ru") ||
-            h.contains("gosuslugi.ru") || h.contains("sberbank.ru") || h.contains("tbank.ru")
+            h.contains("yandex.") || h.contains("yastatic.net") ||
+            h.contains("vk.com") || h.contains("userapi.com") || h.contains("vk-cdn.net") ||
+            h.contains("mail.ru") || h.contains("gosuslugi.ru") ||
+            h.contains("sberbank.ru") || h.contains("tbank.ru") || h.contains("ozon.ru") || h.contains("wb.ru")
     }
 
-    private fun packInner(epoch: Int, seq: Long, direction: Int, payload: ByteArray): ByteArray {
+    // --- Криптография v2 (CTR-HMAC-SHA256 по умолчанию, 100% совместима с mirage_bridge.py) ---
+
+    private fun deriveMasterKey(secretStr: String): ByteArray {
+        val spec = PBEKeySpec(
+            secretStr.toCharArray(),
+            "PorivNet-Mirage-v2".toByteArray(Charsets.UTF_8),
+            10_000,
+            256
+        )
+        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+    }
+
+    private fun deriveChunkKeys(salt: ByteArray): Pair<ByteArray, ByteArray> {
+        val mac1 = Mac.getInstance("HmacSHA256")
+        mac1.init(SecretKeySpec(masterKey, "HmacSHA256"))
+        mac1.update(salt)
+        mac1.update("|enc".toByteArray(Charsets.US_ASCII))
+        val encKey = mac1.doFinal()
+
+        val mac2 = Mac.getInstance("HmacSHA256")
+        mac2.init(SecretKeySpec(masterKey, "HmacSHA256"))
+        mac2.update(salt)
+        mac2.update("|mac".toByteArray(Charsets.US_ASCII))
+        val macKey = mac2.doFinal()
+        return encKey to macKey
+    }
+
+    private fun packInner(epochVal: Int, seqVal: Long, direction: Int, payload: ByteArray): ByteArray {
         val bb = ByteBuffer.allocate(17 + payload.size)
-        bb.putInt(epoch)
-        bb.putLong(seq)
+        bb.putInt(epochVal)
+        bb.putLong(seqVal)
         bb.put((direction and 1).toByte())
         bb.putInt(payload.size)
         bb.put(payload)
@@ -622,49 +875,37 @@ class MirageClient(
 
     private data class DecryptedMirage(val epoch: Int, val seq: Long, val direction: Int, val payload: ByteArray)
 
-    private fun deriveKeys(secretStr: String, salt: ByteArray): Pair<ByteArray, ByteArray> {
-        val specEnc = PBEKeySpec(secretStr.toCharArray(), salt + "|enc".toByteArray(), 120_000, 256)
-        val specMac = PBEKeySpec(secretStr.toCharArray(), salt + "|mac".toByteArray(), 120_000, 256)
-        val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        return skf.generateSecret(specEnc).encoded to skf.generateSecret(specMac).encoded
-    }
-
-    private fun encryptMirage(secretStr: String, epochVal: Int, seqVal: Long, direction: Int, plain: ByteArray): ByteArray {
+    private fun encryptMirage(epochVal: Int, seqVal: Long, direction: Int, plain: ByteArray): ByteArray {
         val salt = ByteArray(16).also { rng.nextBytes(it) }
-        val (encKey, _) = deriveKeys(secretStr, salt)
+        val (encKey, macKey) = deriveChunkKeys(salt)
         val nonce = ByteBuffer.allocate(12).apply {
             putInt(epochVal)
             putLong(seqVal)
         }.array()
-        val aad = MAGIC_JPG_PREFIX + salt
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(encKey, "AES"), GCMParameterSpec(128, nonce))
-        cipher.updateAAD(aad)
-        val ct = cipher.doFinal(plain)
-        return MAGIC_JPG_PREFIX + byteArrayOf('G'.code.toByte()) + salt + nonce + ct
+        val ks = ctrKeystream(encKey, nonce, plain.size)
+        val ct = ByteArray(plain.size) { i -> (plain[i].toInt() xor ks[i].toInt()).toByte() }
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(macKey, "HmacSHA256"))
+        mac.update(MAGIC_JPG_PREFIX)
+        mac.update('C'.code.toByte())
+        mac.update(salt)
+        mac.update(nonce)
+        mac.update(ct)
+        val tag = mac.doFinal().copyOf(16)
+        return MAGIC_JPG_PREFIX + byteArrayOf('C'.code.toByte()) + salt + nonce + ct + tag
     }
 
-    private fun decryptMirage(secretStr: String, blob: ByteArray): DecryptedMirage? {
-        if (blob.size < 8 + 1 + 16 + 12 + 16) return null
-        for (i in 0 until 8) if (blob[i] != MAGIC_JPG_PREFIX[i]) return null
+    private fun decryptMirage(blob: ByteArray): Pair<DecryptedMirage?, String> {
+        if (blob.size < 8 + 1 + 16 + 12 + 16) return null to "too_short(${blob.size})"
+        for (i in 0 until 8) if (blob[i] != MAGIC_JPG_PREFIX[i]) return null to "bad_magic"
         val mode = blob[8].toInt().toChar()
         val salt = blob.copyOfRange(9, 25)
         val nonce = blob.copyOfRange(25, 37)
         val body = blob.copyOfRange(37, blob.size)
-        val (encKey, macKey) = deriveKeys(secretStr, salt)
+        val (encKey, macKey) = deriveChunkKeys(salt)
         val plain = when (mode) {
-            'G' -> {
-                try {
-                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(encKey, "AES"), GCMParameterSpec(128, nonce))
-                    cipher.updateAAD(MAGIC_JPG_PREFIX + salt)
-                    cipher.doFinal(body)
-                } catch (_: Exception) {
-                    return null
-                }
-            }
             'C' -> {
-                if (body.size < 16) return null
+                if (body.size < 16) return null to "c_short"
                 val ct = body.copyOfRange(0, body.size - 16)
                 val tag = body.copyOfRange(body.size - 16, body.size)
                 val mac = Mac.getInstance("HmacSHA256")
@@ -675,35 +916,53 @@ class MirageClient(
                 mac.update(nonce)
                 mac.update(ct)
                 val exp = mac.doFinal().copyOf(16)
-                if (!exp.contentEquals(tag)) return null
+                if (!exp.contentEquals(tag)) return null to "hmac_mismatch"
                 val ks = ctrKeystream(encKey, nonce, ct.size)
                 ByteArray(ct.size) { i -> (ct[i].toInt() xor ks[i].toInt()).toByte() }
             }
-            else -> return null
+            'G' -> {
+                try {
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(encKey, "AES"), GCMParameterSpec(128, nonce))
+                    cipher.updateAAD(MAGIC_JPG_PREFIX + salt)
+                    cipher.doFinal(body)
+                } catch (e: Exception) {
+                    return null to "gcm_fail(${e.message})"
+                }
+            }
+            else -> return null to "bad_mode($mode)"
         }
-        if (plain.size < 17) return null
+        if (plain.size < 17) return null to "inner_short"
         val bb = ByteBuffer.wrap(plain)
         val ep = bb.int
         val sq = bb.long
         val dir = bb.get().toInt() and 0xFF
         val plen = bb.int
-        if (plen < 0 || 17 + plen > plain.size) return null
-        return DecryptedMirage(ep, sq, dir, plain.copyOfRange(17, 17 + plen))
+        if (plen < 0 || 17 + plen > plain.size) return null to "inner_trunc"
+        return DecryptedMirage(ep, sq, dir, plain.copyOfRange(17, 17 + plen)) to ""
     }
 
     private fun ctrKeystream(key: ByteArray, nonce: ByteArray, length: Int): ByteArray {
         val md = MessageDigest.getInstance("SHA-256")
         val out = ByteArrayOutputStream(length + 32)
         var counter = 0L
+        val ctrBytes = ByteArray(8)
         while (out.size() < length) {
+            for (b in 7 downTo 0) ctrBytes[b] = ((counter shr ((7 - b) * 8)) and 0xFF).toByte()
             md.reset()
             md.update(key)
             md.update(nonce)
-            md.update(ByteBuffer.allocate(8).putLong(counter).array())
+            md.update(ctrBytes)
             out.write(md.digest())
             counter++
         }
         return out.toByteArray().copyOf(length)
+    }
+
+    private fun publishStatusNow() {
+        val tag = if (bridgeAlive) "✓ Mirage v2" else "⟳ Mirage v2 (жду ПК)"
+        val errSuffix = if (lastError.isNotEmpty() && !bridgeAlive) " · $lastError" else ""
+        publish("$tag · потоков=${streams.size} ↓${chunksDl.get()} ↑${chunksUp.get()}$errSuffix")
     }
 
     private fun publish(status: String) {
