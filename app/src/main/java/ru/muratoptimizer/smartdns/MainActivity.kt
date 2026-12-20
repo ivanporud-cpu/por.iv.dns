@@ -253,7 +253,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnVlessTestPool: TextView
     private lateinit var btnVlessClearCache: TextView
     private lateinit var btnVlessDownloadLog: TextView
-    private lateinit var btnVlessYotaXrayProbe: TextView
+    private lateinit var btnVlessMirageConfig: TextView
     private lateinit var pbVlessScan: ProgressBar
     private lateinit var tvVlessScanStatus: TextView
     private lateinit var btnVlessSortRating: TextView
@@ -1100,7 +1100,7 @@ class MainActivity : AppCompatActivity() {
         btnVlessTestPool = findViewById(R.id.btnVlessTestPool)
         btnVlessClearCache = findViewById(R.id.btnVlessClearCache)
         btnVlessDownloadLog = findViewById(R.id.btnVlessDownloadLog)
-        btnVlessYotaXrayProbe = findViewById(R.id.btnVlessYotaXrayProbe)
+        btnVlessMirageConfig = findViewById(R.id.btnVlessMirageConfig)
         pbVlessScan = findViewById(R.id.pbVlessScan)
         tvVlessScanStatus = findViewById(R.id.tvVlessScanStatus)
         btnVlessSortRating = findViewById(R.id.btnVlessSortRating)
@@ -1219,7 +1219,7 @@ class MainActivity : AppCompatActivity() {
                 tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnVless, btnSettingsHeader, btnSettingsBack,
                 btnVlessToggleMode, btnVlessCheckNow, btnVlessNextReserve, btnVlessPreferReality, btnVlessAutoFailover,
                 btnVlessBypassRu, btnVlessExcludeRu, btnVlessAutoNetSwitch, btnVlessWifiHourlySync,
-                btnVlessDownloadLists, btnVlessTestPool, btnVlessClearCache, btnVlessDownloadLog, btnVlessYotaXrayProbe,
+                btnVlessDownloadLists, btnVlessTestPool, btnVlessClearCache, btnVlessDownloadLog, btnVlessMirageConfig,
                 btnVlessSortRating, btnVlessSortPing, btnVlessSortCoverage, btnVlessManageSources, btnVlessAddCustomUrl,
                 btnManageProfiles, tvWifiStatusLine, btnAutoSetupCancel,
                 btnPower, btnHomeVlessToggle, btnHomeVlessNext, tvHomeVlessNodeStatus,
@@ -1275,7 +1275,6 @@ class MainActivity : AppCompatActivity() {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (suppressAiSpinner || aiScanRunning) return
                 val ev = aiResults.getOrNull(position) ?: return
-                if (ev.strategy.id == settings.activeStrategyId) return
                 applyDnsStrategy(ev, notifyUser = true)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -1286,7 +1285,6 @@ class MainActivity : AppCompatActivity() {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (suppressWebSpinner || webScanRunning) return
                 val ev = webResults.getOrNull(position) ?: return
-                if (ev.strategy.id == settings.activeStrategyId) return
                 applyDnsStrategy(ev, notifyUser = true)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -1318,7 +1316,6 @@ class MainActivity : AppCompatActivity() {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (suppressDpiSpinner || dpiScanRunning || dpiVideoScanRunning) return
                 val ev = dpiResults.getOrNull(position) ?: return
-                if (ev.command == settings.dpiCommand) return
                 applyDpiStrategy(ev, notifyUser = true)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -1362,7 +1359,6 @@ class MainActivity : AppCompatActivity() {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (suppressVlessSpinner || vlessScanRunning) return
                 val chosen = vlessPool.getOrNull(position) ?: return
-                if (chosen.id == settings.vlessActiveNodeId) return
                 applySelectedVlessNode(chosen, notifyUser = true)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -1951,7 +1947,7 @@ class MainActivity : AppCompatActivity() {
         btnVlessTestPool.setOnClickListener { toggleVlessTestLocalPool() }
         btnVlessClearCache.setOnClickListener { confirmClearVlessCache() }
         btnVlessDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnVlessDownloadLog, origLabel = "⬇ Лог") }
-        btnVlessYotaXrayProbe.setOnClickListener { ru.muratoptimizer.smartdns.mirage.YotaXrayProbeDialog.show(this) }
+        btnVlessMirageConfig.setOnClickListener { ru.muratoptimizer.smartdns.mirage.MirageConfigDialog.show(this) { renderVlessTab(selectActive = true) } }
         btnVlessSortRating.setOnClickListener {
             vlessSortMode = VlessSortMode.BY_RATING
             vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveScoringProfile(this, settings.vlessOperatorCode))
