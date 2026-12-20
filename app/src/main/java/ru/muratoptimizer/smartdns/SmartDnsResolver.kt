@@ -67,6 +67,7 @@ class SmartDnsResolver(
     private val livenessCache = ConcurrentHashMap<String, LivenessEntry>()
     private val livenessProbing = ConcurrentHashMap.newKeySet<String>()
     private val providerCooldownUntil = ConcurrentHashMap<String, Long>()
+    private val providerFailStreak = ConcurrentHashMap<String, Int>()
 
     @Volatile
     private var pinnedRoutes: Map<String, RankedHost> = emptyMap()
@@ -249,6 +250,7 @@ class SmartDnsResolver(
         dnsCache.clear()
         livenessCache.clear()
         providerCooldownUntil.clear()
+        providerFailStreak.clear()
     }
 
     fun resetConnections() {
@@ -722,7 +724,9 @@ class SmartDnsResolver(
             return RaceOutcome(null, "", "", false)
         }
 
-        val capped = providers.take(4)
+        val nowRace = System.currentTimeMillis()
+        val readyProviders = providers.filter { (providerCooldownUntil[it.name] ?: 0L) <= nowRace }
+        val capped = (if (readyProviders.isNotEmpty()) readyProviders else providers).take(4)
         val cs = ExecutorCompletionService<RaceOutcome>(racePool)
         val futures = ArrayList<Future<RaceOutcome>>(capped.size)
         var best = RaceOutcome(null, "", "", false)
@@ -834,11 +838,20 @@ class SmartDnsResolver(
                     return null
                 }
                 if (!resp.isSuccessful) {
-                    AppSettings.logW("DOH", "${provider.name} HTTP ${resp.code} для $qHost (${rMs}мс)")
+                    val streak = (providerFailStreak[provider.name] ?: 0) + 1
+                    providerFailStreak[provider.name] = streak
+                    val coolNote = if (streak >= 2) {
+                        val coolMs = if (streak >= 4) 10 * 60_000L else 5 * 60_000L
+                        providerCooldownUntil[provider.name] = System.currentTimeMillis() + coolMs
+                        " -> cooldown ${coolMs / 60_000L}м"
+                    } else ""
+                    AppSettings.logW("DOH", "${provider.name} HTTP ${resp.code} для $qHost (${rMs}мс)$coolNote")
                     return null
                 }
                 val body = resp.body?.bytes()
                 if (body != null && body.size >= 12) {
+                    providerFailStreak.remove(provider.name)
+                    providerCooldownUntil.remove(provider.name)
                     val ips = DnsCodec.parseAnswerIpv4s(body)
                     AppSettings.logD("DOH", "${provider.name} OK ${rMs}мс $qHost -> [${ips.joinToString(",")}]")
                     body
@@ -846,7 +859,14 @@ class SmartDnsResolver(
             }
         } catch (exc: Exception) {
             val rMs = ((System.nanoTime() - tReq) / 1_000_000L).toInt()
-            AppSettings.logW("DOH", "${provider.name} ошибка для $qHost (${rMs}мс): ${exc.javaClass.simpleName}: ${exc.message}")
+            val streak = (providerFailStreak[provider.name] ?: 0) + 1
+            providerFailStreak[provider.name] = streak
+            val coolNote = if (streak >= 2) {
+                val coolMs = if (streak >= 4) 10 * 60_000L else 5 * 60_000L
+                providerCooldownUntil[provider.name] = System.currentTimeMillis() + coolMs
+                " -> cooldown ${coolMs / 60_000L}м"
+            } else ""
+            AppSettings.logW("DOH", "${provider.name} ошибка для $qHost (${rMs}мс): ${exc.javaClass.simpleName}: ${exc.message}$coolNote")
             null
         } finally {
             dohSemaphore.release()

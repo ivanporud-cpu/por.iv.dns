@@ -1415,6 +1415,11 @@ object AppSettings {
         return loadProfiles(context).firstOrNull { it.autoMatchMobile }
     }
 
+    fun findDefaultWifiProfile(context: Context): ProviderProfile? {
+        val all = loadProfiles(context)
+        return all.firstOrNull { it.id == "home" } ?: all.firstOrNull { !it.autoMatchMobile }
+    }
+
     fun renameProfile(context: Context, profileId: String, newName: String) {
         val clean = newName.trim()
         if (clean.isEmpty()) return
@@ -2305,6 +2310,40 @@ object AppSettings {
         return list
     }
 
+    fun clearVlessCacheAndPool(context: Context) {
+        val appCtx = context.applicationContext
+        synchronized(cacheLock) {
+            cachedVlessPool = emptyList()
+            cachedVlessDownloadedCount = 0
+        }
+        try {
+            val filesDir = appCtx.filesDir
+            File(filesDir, "vless_downloaded_cache.json").delete()
+            File(filesDir, "vless_pool_global.json").delete()
+            File(filesDir, "hxehex_cidrwhitelist.txt").delete()
+            File(filesDir, "hxehex_sniwhitelist.txt").delete()
+            filesDir.listFiles { f ->
+                f.isFile && f.name.startsWith("vless_pool_") && f.name.endsWith(".json")
+            }?.forEach { runCatching { it.delete() } }
+        } catch (e: Exception) {
+            logW("VLESS", "Ошибка удаления файлов кэша VLESS: ${e.message}")
+        }
+        try {
+            val cacheDir = appCtx.cacheDir
+            File(cacheDir, "xray_active.json").delete()
+            File(cacheDir, "xray_batch_test.json").delete()
+            File(cacheDir, "xray_quick_pick.json").delete()
+        } catch (_: Exception) {
+        }
+        ru.muratoptimizer.smartdns.vless.WhitelistCidrCache.clearInMemory()
+        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_VLESS_CACHE_COUNT, 0)
+            .putLong(KEY_VLESS_LAST_SYNC_MS, 0L)
+            .apply()
+        logI("VLESS", "Принудительно очищены офлайн-кэш, резерв VLESS, база CIDR/SNI и временные конфиги Xray")
+    }
+
     fun mergeDownloadedIntoCacheAndReserve(
         context: Context,
         downloaded: List<VlessNode>,
@@ -2342,7 +2381,7 @@ object AppSettings {
         for (n in sortedCache) {
             val ep = "${n.host}:${n.port}"
             val c = cachePerEp[ep] ?: 0
-            if (c < 8) {
+            if (c < 3) {
                 cachePerEp[ep] = c + 1
                 mergedCache.add(n)
                 if (mergedCache.size >= 3500) break
@@ -2355,7 +2394,7 @@ object AppSettings {
         }
         saveVlessDownloadedCache(context, mergedCache)
 
-        // Сохраняем в резерве ТОЛЬКО реально проверенные узлы; остальные слоты до 500 заполняем свежими приоритетными БС-кандидатами
+        // Сохраняем в резерве ТОЛЬКО реально проверенные узлы; остальные слоты до 500 заполняем с разнообразием (1 на host:port -> 2 -> остаток)
         val existingReserve = loadVlessPool(context)
         val verifiedExisting = existingReserve.filter { it.isRealVerified() && VlessCatalog.isValidForXray26(it) }
         val reserveMap = LinkedHashMap<String, VlessNode>()
@@ -2368,17 +2407,32 @@ object AppSettings {
             val ep = "${n.host}:${n.port}"
             perEp[ep] = (perEp[ep] ?: 0) + 1
         }
-        val reserveOverflow = ArrayList<VlessNode>()
+        val reservePass2 = ArrayList<VlessNode>()
         for (n in mergedCache) {
             if (reserveMap.size >= 500) break
             if (reserveMap.containsKey(n.id)) continue
             val ep = "${n.host}:${n.port}"
             val c = perEp[ep] ?: 0
-            if (c < 4) {
+            if (c < 1) {
                 perEp[ep] = c + 1
                 reserveMap[n.id] = n
             } else {
-                reserveOverflow.add(n)
+                reservePass2.add(n)
+            }
+        }
+        val reserveOverflow = ArrayList<VlessNode>()
+        if (reserveMap.size < 500 && reservePass2.isNotEmpty()) {
+            for (n in reservePass2) {
+                if (reserveMap.size >= 500) break
+                if (reserveMap.containsKey(n.id)) continue
+                val ep = "${n.host}:${n.port}"
+                val c = perEp[ep] ?: 0
+                if (c < 2) {
+                    perEp[ep] = c + 1
+                    reserveMap[n.id] = n
+                } else {
+                    reserveOverflow.add(n)
+                }
             }
         }
         if (reserveMap.size < 500 && reserveOverflow.isNotEmpty()) {

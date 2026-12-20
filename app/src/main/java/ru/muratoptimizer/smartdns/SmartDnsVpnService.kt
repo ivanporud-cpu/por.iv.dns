@@ -698,12 +698,16 @@ class SmartDnsVpnService : VpnService() {
             val autoSwitchBlocked = netKey.isNotEmpty() && AppSettings.isAutoSwitchBlockedForNetwork(this, netKey)
 
             // 1. Автопереключение профиля провайдера
+            val curId = AppSettings.getActiveProfileId(this)
             val matched = when (id.kind) {
-                ActiveNetKind.WIFI -> if (id.wifiSsid.isNotBlank()) AppSettings.findProfileForWifi(this, id.wifiSsid) else null
+                ActiveNetKind.WIFI -> when {
+                    id.wifiSsid.isNotBlank() -> AppSettings.findProfileForWifi(this, id.wifiSsid)
+                    curId == "mobile" -> AppSettings.findDefaultWifiProfile(this)
+                    else -> null
+                }
                 ActiveNetKind.MOBILE -> AppSettings.findMobileProfile(this)
                 else -> null
             }
-            val curId = AppSettings.getActiveProfileId(this)
             var needReload = false
             if (!autoSwitchBlocked && matched != null && matched.id != curId) {
                 AppSettings.logI("WIFI", "Автопереключение профиля (${id.displayLabel()}) → ${matched.name}")

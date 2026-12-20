@@ -121,11 +121,14 @@ data class VlessNode(
     val lastCheckedMs: Long = 0L,
     val geminiOk: Boolean = false,
     val dataVerified: Boolean = false,
-    val exitCountry: String = ""
+    val exitCountry: String = "",
+    val verifiedNet: String = ""
 ) {
     fun effectivePingMs(): Int = if (realPingMs in 1..8999) realPingMs else tcpPingMs
 
     fun isRealVerified(): Boolean = ok && realPingMs in 1..8999 && passedTargets > 0
+
+    fun isVerifiedForMobile(): Boolean = isRealVerified() && verifiedNet.equals("MOBILE", ignoreCase = true)
 
     fun isRussianExitCountry(): Boolean = exitCountry.trim().uppercase().let { it == "RU" || it == "BY" }
 
@@ -202,6 +205,11 @@ data class VlessNode(
         val flags = buildList {
             if (hasGeminiAccess()) add("Gemini✓")
             if (hasRealData()) add("24КБ✓")
+            if (verifiedNet.equals("MOBILE", ignoreCase = true)) {
+                add("LTE✓")
+            } else if (verifiedNet.equals("WIFI", ignoreCase = true)) {
+                add("Wi-Fi")
+            }
         }.joinToString(" · ")
         appendLine("Пинг: реальный $rPing · TCP $tPing · Рейтинг: $score" + if (flags.isNotEmpty()) " · $flags" else "")
         if (targetDetails.isNotEmpty()) {
@@ -248,6 +256,7 @@ data class VlessNode(
         put("gem", geminiOk)
         put("data", dataVerified)
         put("cc", exitCountry)
+        put("vnet", verifiedNet)
     }
 
     companion object {
@@ -292,7 +301,8 @@ data class VlessNode(
                 lastCheckedMs = o.optLong("ts", 0L),
                 geminiOk = o.optBoolean("gem", det.contains("Gemini✓")),
                 dataVerified = o.optBoolean("data", det.contains("24КБ✓")),
-                exitCountry = o.optString("cc", "").trim().uppercase()
+                exitCountry = o.optString("cc", "").trim().uppercase(),
+                verifiedNet = o.optString("vnet", "").trim().uppercase()
             )
         }
     }

@@ -180,6 +180,14 @@ object VlessCatalog {
             category = "Reality БС / LTE",
             enabled = true,
             operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "hardvpn_wl_best",
+            name = "HardVPN — vpn-lte best_keys (Топ БС/LTE)",
+            url = "https://raw.githubusercontent.com/ksenkovsolo/HardVPN-bypass-WhiteLists-/main/vpn-lte/best_keys.txt",
+            category = "Reality БС / LTE",
+            enabled = true,
+            operators = emptySet()
         )
     )
 
@@ -400,7 +408,7 @@ object VlessCatalog {
             val sid = if (security == "reality") (normalizeShortId(rawSid) ?: return null) else rawSid
             val decodedSpx = urlDecodeMulti(params["spx"] ?: params["spiderX"] ?: "")
             val spx = if (decodedSpx.isBlank() || decodedSpx.contains("%25") || !decodedSpx.startsWith("/")) "/" else decodedSpx
-            val alpn = (params["alpn"] ?: "").trim()
+            val alpn = urlDecodeMulti(params["alpn"] ?: "").trim()
             val rawPath = urlDecodeMulti(params["path"] ?: params["serviceName"] ?: "")
             val path = if (rawPath.isNotEmpty() && network in setOf("xhttp", "ws", "httpupgrade") && !rawPath.startsWith("/")) {
                 "/$rawPath"
@@ -409,7 +417,7 @@ object VlessCatalog {
             }
             val hostHeader = (params["host"] ?: "").trim()
             val mode = (params["mode"] ?: "").trim()
-            val rawExtra = (params["extra"] ?: "").trim()
+            val rawExtra = urlDecodeMulti(params["extra"] ?: "").trim()
             val extraJson = if (!rawExtra.equals("null", ignoreCase = true) && rawExtra.startsWith("{") && rawExtra.endsWith("}")) rawExtra else ""
 
             if (security == "reality" && !VALID_REALITY_PBK.matches(pbk)) return null
@@ -1363,7 +1371,7 @@ object VlessCatalog {
         return if (clean.length() > 0) clean else null
     }
 
-    private fun urlDecodeMulti(s: String, maxPasses: Int = 4): String {
+    private fun urlDecodeMulti(s: String, maxPasses: Int = 16): String {
         var cur = s
         for (i in 0 until maxPasses) {
             if (!cur.contains('%')) break

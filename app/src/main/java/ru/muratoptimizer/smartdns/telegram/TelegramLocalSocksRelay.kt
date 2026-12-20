@@ -93,6 +93,10 @@ class TelegramLocalSocksRelay(
 
     @Volatile
     private var activeProxy: TelegramSocksProxy? = null
+    @Volatile
+    private var lastWatchdogOkLogMs: Long = 0L
+    @Volatile
+    private var lastWatchdogOkKey: String = ""
 
     @Volatile
     private var currentMode: TelegramProxyMode = TelegramProxyMode.AUTO_VPN_TRANSPARENT
@@ -459,7 +463,12 @@ class TelegramLocalSocksRelay(
                             consecutiveConnectFails.set(0)
                         }
                     }
-                    AppSettings.logD("TG_RELAY", "Watchdog TLS OK: ${cur.host}:${cur.port} (${ping}мс)")
+                    val nowLogMs = System.currentTimeMillis()
+                    if (cur.key() != lastWatchdogOkKey || (nowLogMs - lastWatchdogOkLogMs) >= 10 * 60_000L) {
+                        lastWatchdogOkKey = cur.key()
+                        lastWatchdogOkLogMs = nowLogMs
+                        AppSettings.logD("TG_RELAY", "Watchdog TLS OK: ${cur.host}:${cur.port} (${ping}мс)")
+                    }
                     pushState("Активен: ${updated.displayLabel()}")
                     if (hotPool.size >= 3) return
                 } else {

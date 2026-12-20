@@ -251,6 +251,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnVlessWifiHourlySync: TextView
     private lateinit var btnVlessDownloadLists: TextView
     private lateinit var btnVlessTestPool: TextView
+    private lateinit var btnVlessClearCache: TextView
     private lateinit var btnVlessDownloadLog: TextView
     private lateinit var pbVlessScan: ProgressBar
     private lateinit var tvVlessScanStatus: TextView
@@ -1096,6 +1097,7 @@ class MainActivity : AppCompatActivity() {
         btnVlessWifiHourlySync = findViewById(R.id.btnVlessWifiHourlySync)
         btnVlessDownloadLists = findViewById(R.id.btnVlessDownloadLists)
         btnVlessTestPool = findViewById(R.id.btnVlessTestPool)
+        btnVlessClearCache = findViewById(R.id.btnVlessClearCache)
         btnVlessDownloadLog = findViewById(R.id.btnVlessDownloadLog)
         pbVlessScan = findViewById(R.id.pbVlessScan)
         tvVlessScanStatus = findViewById(R.id.tvVlessScanStatus)
@@ -1215,7 +1217,7 @@ class MainActivity : AppCompatActivity() {
                 tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnVless, btnSettingsHeader, btnSettingsBack,
                 btnVlessToggleMode, btnVlessCheckNow, btnVlessNextReserve, btnVlessPreferReality, btnVlessAutoFailover,
                 btnVlessBypassRu, btnVlessExcludeRu, btnVlessAutoNetSwitch, btnVlessWifiHourlySync,
-                btnVlessDownloadLists, btnVlessTestPool, btnVlessDownloadLog,
+                btnVlessDownloadLists, btnVlessTestPool, btnVlessClearCache, btnVlessDownloadLog,
                 btnVlessSortRating, btnVlessSortPing, btnVlessSortCoverage, btnVlessManageSources, btnVlessAddCustomUrl,
                 btnManageProfiles, tvWifiStatusLine, btnAutoSetupCancel,
                 btnPower, btnHomeVlessToggle, btnHomeVlessNext, tvHomeVlessNodeStatus,
@@ -1941,6 +1943,7 @@ class MainActivity : AppCompatActivity() {
         }
         btnVlessDownloadLists.setOnClickListener { toggleVlessDownloadLists(silentBackground = false) }
         btnVlessTestPool.setOnClickListener { toggleVlessTestLocalPool() }
+        btnVlessClearCache.setOnClickListener { confirmClearVlessCache() }
         btnVlessDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnVlessDownloadLog, origLabel = "⬇ Лог") }
         btnVlessSortRating.setOnClickListener {
             vlessSortMode = VlessSortMode.BY_RATING
@@ -5670,6 +5673,42 @@ class MainActivity : AppCompatActivity() {
                 ).show()
             }
         }
+    }
+
+    private fun confirmClearVlessCache() {
+        if (vlessDownloadRunning || vlessScanRunning) {
+            Toast.makeText(this, "Сначала остановите загрузку или проверку", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Очистить кэш и резерв БС/VLESS?")
+            .setMessage("Будут удалены все загруженные ключи (офлайн-кэш), резервный пул, локальная база CIDR/SNI и временные конфиги Xray.\n\nПосле очистки нажмите «📥 Загрузить списки».")
+            .setPositiveButton("🧹 Очистить") { _, _ ->
+                uiScope.launch {
+                    withContext(Dispatchers.IO) {
+                        AppSettings.clearVlessCacheAndPool(this@MainActivity)
+                    }
+                    vlessPool = emptyList()
+                    updateSettings(settings.copy(vlessActiveNodeId = ""), reloadVpn = false)
+                    if (!VpnStateBus.isRunning() || !VlessStateBus.snapshot.running) {
+                        VlessStateBus.update(
+                            VlessStateBus.snapshot.copy(
+                                reserveCount = 0,
+                                activeNode = null,
+                                activeIndex = -1,
+                                statusText = "Кэш очищен"
+                            )
+                        )
+                    }
+                    pbVlessScan.progress = 0
+                    tvVlessScanStatus.text = "🧹 Кэш и резерв очищены — нажмите «📥 Загрузить списки»"
+                    renderVlessTab(selectActive = false)
+                    renderHomeVlessWidget(VlessStateBus.snapshot)
+                    Toast.makeText(this@MainActivity, "✓ Кэш и резерв VLESS очищены", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .showTv()
     }
 
     /**
