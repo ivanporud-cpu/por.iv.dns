@@ -74,6 +74,7 @@ class SmartDnsVpnService : VpnService() {
     @Volatile private var dpiClient: DpiNativeClient? = null
     @Volatile private var remoteServerBridge: RemoteServerTunnelBridge? = null
     @Volatile private var vlessEngine: VlessXrayEngine? = null
+    @Volatile private var mirageClient: ru.muratoptimizer.smartdns.mirage.MirageClient? = null
     @Volatile private var startedTgWsByService: Boolean = false
 
     private val vlessBgSyncRunning = AtomicBoolean(false)
@@ -296,6 +297,7 @@ class SmartDnsVpnService : VpnService() {
 
         val snapDpi = dpiClient; dpiClient = null
         val snapVless = vlessEngine; vlessEngine = null
+        val snapMirage = mirageClient; mirageClient = null
         val snapDns = localDnsServer; localDnsServer = null
         val snapTg = telegramRelay; telegramRelay = null
         val snapBridge = remoteServerBridge; remoteServerBridge = null
@@ -305,6 +307,7 @@ class SmartDnsVpnService : VpnService() {
         vpnWorkExecutor.execute {
             try { snapBridge?.stop() } catch (_: Exception) {}
             try { snapVless?.stop() } catch (_: Exception) {}
+            try { snapMirage?.stop() } catch (_: Exception) {}
             try { snapDpi?.stopBlocking() } catch (_: Exception) {}
             try { snapDns?.stop() } catch (_: Exception) {}
             try { snapTg?.stop() } catch (_: Exception) {}
@@ -509,7 +512,7 @@ class SmartDnsVpnService : VpnService() {
 
             if (vpnGeneration.get() != gen) return
 
-            if (cfg.vlessEnabled || cfg.dpiEnabled) {
+            if (cfg.mirageEnabled || cfg.vlessEnabled || cfg.dpiEnabled) {
                 startSimultaneousDpiAndDns(cfg, gen)
             } else {
                 startDnsOnlyVpn(cfg, gen)
@@ -995,6 +998,21 @@ class SmartDnsVpnService : VpnService() {
         var useVlessXray = false
         val wantVlessXray = cfg.vlessEnabled
 
+        var useMirageDisk = false
+        if (cfg.mirageEnabled && !wantVlessXray) {
+            val mCli = ru.muratoptimizer.smartdns.mirage.MirageClient(this) { sock -> protect(sock) }
+            val (mOk, mErr) = mCli.start(cfg)
+            if (mOk) {
+                mirageClient = mCli
+                targetProxyHost = "127.0.0.1"
+                targetProxyPort = ru.muratoptimizer.smartdns.mirage.MirageClient.LOCAL_MIRAGE_SOCKS_PORT
+                useMirageDisk = true
+                AppSettings.logI("MIRAGE", "Mirage Pure-Disk готов на 127.0.0.1:$targetProxyPort")
+            } else {
+                AppSettings.logW("MIRAGE", "Не удалось запустить Mirage Pure-Disk: $mErr")
+            }
+        }
+
         // ШАГ 1: Если включён VLESS — гасим лишний Telegram-релей (чтобы не шёл фоновый TG_SCAN) и поднимаем Xray ДО открытия TUN 0.0.0.0/0
         if (wantVlessXray) {
             if (effectiveTelegramModeFor(cfg) == TelegramProxyMode.OFF) {
@@ -1153,7 +1171,7 @@ class SmartDnsVpnService : VpnService() {
         if (vpnGeneration.get() != gen) return
 
         // ШАГ 4: Теперь поднимаем TUN (всё готово к приёму пакетов, без простоя)
-        var establishedMtu = if (useVlessXray) 1420 else 8500
+        var establishedMtu = if (useVlessXray || useMirageDisk) 1420 else 8500
         fun establishWithMtu(mtu: Int): ParcelFileDescriptor? {
             val builder = Builder()
                 .setSession(if (useVlessXray) "PorivNet · VLESS БС" else "PorivNet")
@@ -1286,7 +1304,7 @@ class SmartDnsVpnService : VpnService() {
             blockQuic = cfg.blockIpv6OnSmartDns,
             tgRelayPort = if (useVlessXray) 0 else activeTgRelayPort,
             tunFd = dupFd,
-            skipByeDpi = useVlessXray,
+            skipByeDpi = useVlessXray || useMirageDisk,
             tunMtu = establishedMtu,
             timeoutMs = 9_000L
         )
@@ -1515,6 +1533,10 @@ class SmartDnsVpnService : VpnService() {
         val vEng = vlessEngine
         vlessEngine = null
         try { vEng?.stop() } catch (_: Exception) {}
+
+        val mCliStop = mirageClient
+        mirageClient = null
+        try { mCliStop?.stop() } catch (_: Exception) {}
 
         if (prevSess != null && prevSess.sessionSecret.isNotBlank()) {
             val ep = (currentSettings?.remoteApiEndpoints ?: ExtensionProtocolClient.PRIMARY_API_BASE)

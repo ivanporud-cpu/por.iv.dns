@@ -764,6 +764,7 @@ object DiagLogger {
         sb.append("dpi_cmd='${settings.dpiCommand}' sni=${settings.dpiSni} ping=${settings.dpiActivePingMs}ms\n")
         sb.append("whitelist: enabled=${settings.useAppWhitelist} count=${settings.whitelistedApps.size} apps=${settings.whitelistedApps.take(15).joinToString(",")}\n")
         sb.append("plus_cfg: malwDot=${settings.plusAiMalwDotEnabled}('${settings.plusCustomAiDotEndpoint}') ruBypass=${settings.plusBypassRuApps} tgWs=${settings.plusTgWsEnabled}(run=${TgWsPlusManager.isRunning()} port=${TgWsPlusManager.state.port}) blobs=${settings.plusBlobsEnabled} hostAutolearn=${settings.plusHostAutolearnEnabled}(entries=${PlusBlobAndFlowsealManager.countHostCacheEntries(context)})\n")
+        sb.append("mirage_cfg: enabled=${settings.mirageEnabled} bypassRu=${settings.mirageBypassRu} tokenSet=${settings.mirageDiskToken.isNotBlank()} state='${ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot.statusText}'\n")
         sb.append("tg_cfg: mode=${settings.tgProxyMode} mediaGuard=${settings.tgMediaGuardEnabled} tgSnap='${TelegramStateBus.snapshot().statusText}'\n")
 
         sb.append("\n[SIM_AND_CARRIER]\n")
@@ -929,14 +930,6 @@ object DiagLogger {
         for (ln in liveProbes) sb.append("  $ln\n")
 
         appendVlessDeepSection(sb, context, settings)
-
-        val yotaProbeTxt = ru.muratoptimizer.smartdns.mirage.YotaXrayProbeRunner.lastReportText
-        if (yotaProbeTxt.isNotBlank()) {
-            sb.append("\n========================================================================\n")
-            sb.append("  [YOTA_XRAY_8_PROBES]\n")
-            sb.append("========================================================================\n")
-            sb.append(yotaProbeTxt).append('\n')
-        }
 
         sb.append("\n========================================================================\n")
         sb.append("  [APP_EVENT_LOG_RING (${logLines.size} lines)]\n")
