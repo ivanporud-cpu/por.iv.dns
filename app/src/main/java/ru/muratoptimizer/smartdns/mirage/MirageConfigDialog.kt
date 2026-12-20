@@ -83,7 +83,7 @@ object MirageConfigDialog {
         val etToken = styledEdit("OAuth-токен Яндекс Диска (y0__...)", cur.mirageDiskToken, isSecret = true)
         val etSecret = styledEdit("Секретный ключ шифрования Mirage", cur.mirageSecret, isSecret = true)
         val cbBypassRu = CheckBox(activity).apply {
-            text = "Пропускать .ru / банки / Госуслуги напрямую (без Диска)"
+            text = "Пропускать .ru напрямую (ВЫКЛ = ВЕСЬ трафик через Mirage без отсеиваний)"
             isChecked = cur.mirageBypassRu
             setTextColor(Color.parseColor("#E2E8F0"))
             textSize = 12.5f

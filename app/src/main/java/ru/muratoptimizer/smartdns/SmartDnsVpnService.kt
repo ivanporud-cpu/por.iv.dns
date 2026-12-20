@@ -363,9 +363,9 @@ class SmartDnsVpnService : VpnService() {
             }
             AppSettings.logW("VPN", "Белый список включён, но ни одного установленного приложения не найдено — пропускаю весь трафик")
         }
-        val mirageIsolated = cfg.mirageEnabled && !cfg.vlessEnabled && cfg.mirageIsolatedTestMode
-        if (mirageIsolated) {
-            AppSettings.logI("MIRAGE", "🧪 Изолированный тест Mirage: автообход РФ-приложений, плитки, SmartDNS(AI/Web) и DPIOff отключены")
+        val mirageAllApps = cfg.mirageEnabled && !cfg.vlessEnabled && (cfg.mirageIsolatedTestMode || !cfg.mirageBypassRu)
+        if (mirageAllApps) {
+            AppSettings.logI("MIRAGE", "🌐 Режим Mirage (весь трафик): все приложения телефона идут через туннель без исключений")
         } else if (cfg.plusBypassRuApps) {
             var ruBypassed = 0
             for (pkg in RuAppBypassCatalog.RU_BYPASS_PACKAGES) {

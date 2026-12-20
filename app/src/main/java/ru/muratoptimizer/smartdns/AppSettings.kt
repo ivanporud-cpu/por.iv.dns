@@ -118,7 +118,7 @@ data class SettingsSnapshot(
     val mirageEnabled: Boolean = false,
     val mirageDiskToken: String = "",
     val mirageSecret: String = "",
-    val mirageBypassRu: Boolean = true,
+    val mirageBypassRu: Boolean = false,
     val mirageIsolatedTestMode: Boolean = true
 ) {
     fun tgProxyModeEnum(): TelegramProxyMode = TelegramProxyMode.fromCode(tgProxyMode)
@@ -537,7 +537,7 @@ object AppSettings {
     private const val KEY_MIRAGE_ENABLED = "mirage_enabled_v1"
     private const val KEY_MIRAGE_DISK_TOKEN = "mirage_disk_token_v1"
     private const val KEY_MIRAGE_SECRET = "mirage_secret_v1"
-    private const val KEY_MIRAGE_BYPASS_RU = "mirage_bypass_ru_v1"
+    private const val KEY_MIRAGE_BYPASS_RU = "mirage_bypass_ru_v2"
     private const val KEY_MIRAGE_ISOLATED_TEST = "mirage_isolated_test_v1"
 
     val ANDROID_TELEMETRY_DIRECT = listOf(
@@ -917,7 +917,7 @@ object AppSettings {
                 mirageEnabled = p.getBoolean(KEY_MIRAGE_ENABLED, false),
                 mirageDiskToken = (p.getString(KEY_MIRAGE_DISK_TOKEN, "") ?: "").trim(),
                 mirageSecret = (p.getString(KEY_MIRAGE_SECRET, "") ?: "").trim(),
-                mirageBypassRu = p.getBoolean(KEY_MIRAGE_BYPASS_RU, true),
+                mirageBypassRu = p.getBoolean(KEY_MIRAGE_BYPASS_RU, false),
                 mirageIsolatedTestMode = p.getBoolean(KEY_MIRAGE_ISOLATED_TEST, true)
             )
             cachedSnapshot = snap
