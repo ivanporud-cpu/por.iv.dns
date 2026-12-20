@@ -967,7 +967,10 @@ class SmartDnsVpnService : VpnService() {
         val dnsSrv = SmartDnsLocalDnsServer(
             port = DpiProtocol.LOCAL_SMARTDNS_PORT,
             resolver = resolver,
-            settingsProvider = { currentSettings ?: AppSettings.load(this) }
+            settingsProvider = {
+                val base = currentSettings ?: AppSettings.load(this)
+                if (base.mirageEnabled && !base.vlessEnabled) base.copy(dnsEnabled = false) else base
+            }
         )
         if (!dnsSrv.start()) {
             if (cfg.dnsEnabled) {
