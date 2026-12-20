@@ -930,6 +930,14 @@ object DiagLogger {
 
         appendVlessDeepSection(sb, context, settings)
 
+        val yotaProbeTxt = ru.muratoptimizer.smartdns.mirage.YotaXrayProbeRunner.lastReportText
+        if (yotaProbeTxt.isNotBlank()) {
+            sb.append("\n========================================================================\n")
+            sb.append("  [YOTA_XRAY_8_PROBES]\n")
+            sb.append("========================================================================\n")
+            sb.append(yotaProbeTxt).append('\n')
+        }
+
         sb.append("\n========================================================================\n")
         sb.append("  [APP_EVENT_LOG_RING (${logLines.size} lines)]\n")
         sb.append("========================================================================\n")

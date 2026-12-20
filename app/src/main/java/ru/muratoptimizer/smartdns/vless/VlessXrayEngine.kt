@@ -87,6 +87,7 @@ class VlessXrayEngine(
     }
 
     private val running = AtomicBoolean(false)
+    @Volatile private var tunnelVerifiedReady: Boolean = false
     private val switching = AtomicBoolean(false)
     private val processLock = Any()
     private val reservePool = CopyOnWriteArrayList<VlessNode>()
@@ -180,14 +181,30 @@ class VlessXrayEngine(
                 MobileOperatorProfile.matchesOperatorSni(sni, scoringOp) ||
                 WhitelistCidrCache.isWhitelistedSni(sni)
         }
+        val expandedNodes = if (validNodes.size < 40) {
+            val seenIds = validNodes.mapTo(HashSet()) { it.id }
+            val extra = AppSettings.loadVlessDownloadedCache(context)
+                .asSequence()
+                .filter { VlessCatalog.isValidForXray26(it) && seenIds.add(it.id) }
+                .sortedWith(
+                    compareByDescending<VlessNode> { isMobileFriendly(it) }
+                        .thenByDescending { it.isCuratedWhitelistSource() }
+                        .thenByDescending { it.score }
+                )
+                .take(200)
+                .toList()
+            validNodes + extra
+        } else {
+            validNodes
+        }
         val verifiedFirst = if (isMobileStrict) {
-            validNodes.sortedWith(
+            expandedNodes.sortedWith(
                 compareByDescending<VlessNode> { it.isVerifiedForMobile() }
                     .thenByDescending { isMobileFriendly(it) }
                     .thenByDescending { it.isRealVerified() }
             )
         } else {
-            validNodes.filter { it.isRealVerified() } + validNodes.filterNot { it.isRealVerified() }
+            expandedNodes.filter { it.isRealVerified() } + expandedNodes.filterNot { it.isRealVerified() }
         }
         reservePool.clear()
         reservePool.addAll(verifiedFirst)
@@ -196,6 +213,7 @@ class VlessXrayEngine(
         autoFailoverEnabled = autoFailover
         bypassRuDirect = bypassRu
         localDnsPort = if (localNativeDnsPort in 1..65535) localNativeDnsPort else SmartDnsLocalDnsServer.activeBoundPort
+        tunnelVerifiedReady = false
         running.set(true)
 
         val startIdx = if (preferredNodeId.isNotBlank()) {
@@ -229,13 +247,21 @@ class VlessXrayEngine(
                 quickTcpCheck(prefNode.host, prefNode.port, 1100) > 0
             }
             if (prefProbeOk && running.get()) {
-                val (ok, err) = launchXrayForNode(bin, prefNode, startIdx)
+                val (ok, err) = launchXrayForNode(bin, prefNode, startIdx, publishReadyState = false)
                 if (ok && running.get()) {
-                    val h = probeTunnelHealth(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, 3800, checkGeminiAndData = true)
+                    // Увеличенный таймаут 5500мс под медленный LTE + проверка Gemini вынесена в фоновый Watchdog
+                    val h = probeTunnelHealth(
+                        port = VlessCatalog.LOCAL_VLESS_SOCKS_PORT,
+                        timeoutMs = 5500,
+                        checkGeminiAndData = true,
+                        checkGemini = false
+                    )
                     if (h.ok && h.dataOk) {
                         applyHealth(h)
+                        tunnelVerifiedReady = true
                         launched = true
                         publishState(formatActiveBanner(startIdx, prefNode, h))
+                        try { onActiveNodeChanged?.invoke(prefNode) } catch (_: Exception) {}
                     } else {
                         AppSettings.logW("VLESS", "Узел #${startIdx + 1} (${prefNode.host}:${prefNode.port}) отсеян: ok=${h.ok}, data16k=${h.dataOk}")
                         failedCooldownUntil[prefNode.id] = System.currentTimeMillis() + 90_000L
@@ -293,11 +319,14 @@ class VlessXrayEngine(
             val batchWinner = if (tcpLive.isNotEmpty() && running.get()) findFirstRealWorkingByBatch(bin, tcpLive) else null
             if (batchWinner != null && running.get()) {
                 val (winIdx, winHealth) = batchWinner
-                val (ok, err) = launchXrayForNode(bin, reservePool[winIdx], winIdx)
+                val winNode = reservePool[winIdx]
+                val (ok, err) = launchXrayForNode(bin, winNode, winIdx, publishReadyState = false)
                 if (ok) {
                     applyHealth(winHealth)
+                    tunnelVerifiedReady = true
                     launched = true
-                    publishState(formatActiveBanner(winIdx, reservePool[winIdx], winHealth))
+                    publishState(formatActiveBanner(winIdx, winNode, winHealth))
+                    try { onActiveNodeChanged?.invoke(winNode) } catch (_: Exception) {}
                 } else {
                     lastErr = err
                 }
@@ -393,6 +422,7 @@ class VlessXrayEngine(
 
     fun stop() {
         running.set(false)
+        tunnelVerifiedReady = false
         try { watchdogThread?.interrupt() } catch (_: Exception) {}
         watchdogThread = null
         killBatchProcess()
@@ -417,7 +447,7 @@ class VlessXrayEngine(
         )
     }
 
-    private fun launchXrayForNode(bin: File, node: VlessNode, idx: Int): Pair<Boolean, String> {
+    private fun launchXrayForNode(bin: File, node: VlessNode, idx: Int, publishReadyState: Boolean = true): Pair<Boolean, String> {
         synchronized(processLock) {
             killCurrentProcessLocked()
             waitForPortClosed(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, maxWaitMs = 900L)
@@ -502,8 +532,11 @@ class VlessXrayEngine(
                     "VLESS",
                     "✓ Xray запущен [#${idx + 1}/${reservePool.size}]: ${node.name} (${node.tier.badge}, ${node.host}:${node.port})"
                 )
-                publishState("✓ Активен #${idx + 1}/${reservePool.size} · ${node.tier.badge}")
-                try { onActiveNodeChanged?.invoke(node) } catch (_: Exception) {}
+                if (publishReadyState) {
+                    tunnelVerifiedReady = true
+                    publishState("✓ Активен #${idx + 1}/${reservePool.size} · ${node.tier.badge}")
+                    try { onActiveNodeChanged?.invoke(node) } catch (_: Exception) {}
+                }
                 true to ""
             } catch (e: Exception) {
                 killCurrentProcessLocked()
@@ -618,13 +651,15 @@ class VlessXrayEngine(
             if (batchWinner != null && running.get()) {
                 val (winIdx, winHealth) = batchWinner
                 val cand = reservePool[winIdx]
-                val (ok, _) = launchXrayForNode(bin, cand, winIdx)
+                val (ok, _) = launchXrayForNode(bin, cand, winIdx, publishReadyState = false)
                 if (ok) {
                     applyHealth(winHealth)
+                    tunnelVerifiedReady = true
                     val cnt = failoversCount.incrementAndGet()
                     val gemTag = if (winHealth.geminiOk) " Gem✓" else ""
                     AppSettings.logI("VLESS_WD", "✓ Автопереключение #$cnt -> #${winIdx + 1} ${cand.name} (${winHealth.pingMs}мс$gemTag)")
                     publishState("✓ Резерв #${winIdx + 1}/$total · ${winHealth.pingMs} мс$gemTag · перекл.: $cnt")
+                    try { onActiveNodeChanged?.invoke(cand) } catch (_: Exception) {}
                     switched = true
                 }
             }
@@ -681,7 +716,7 @@ class VlessXrayEngine(
             val preMap = preResolveHostsMap(activePairs.map { it.second })
             val activeLocalDnsPort = SmartDnsLocalDnsServer.activeBoundPort.takeIf { it in 1..65535 } ?: localDnsPort
             var removedCount = 0
-            val maxRemovals = 3
+            val maxRemovals = (activePairs.size - 1).coerceAtLeast(3)
 
             while (activePairs.isNotEmpty() && running.get()) {
                 var proc: Process? = null
@@ -731,7 +766,7 @@ class VlessXrayEngine(
                             val tasks = activePairs.mapIndexed { pos, (poolIdx, _) ->
                                 Callable {
                                     if (!running.get()) return@Callable
-                                    val h = probeTunnelHealth(basePort + pos, 3800, checkGeminiAndData = true)
+                                    val h = probeTunnelHealth(basePort + pos, 5000, checkGeminiAndData = true, checkGemini = true)
                                     if (h.ok && h.dataOk) {
                                         hits.add(poolIdx to h)
                                     } else {
@@ -741,7 +776,7 @@ class VlessXrayEngine(
                                     }
                                 }
                             }
-                            ex.invokeAll(tasks, 14, TimeUnit.SECONDS)
+                            ex.invokeAll(tasks, 20, TimeUnit.SECONDS)
                         } finally {
                             ex.shutdownNow()
                         }
@@ -910,7 +945,12 @@ class VlessXrayEngine(
         return "✓ Активен #${idx + 1}/${reservePool.size} · ${h.pingMs} мс$ccTag$gemTag$dataTag · ${node.tier.badge}"
     }
 
-    private fun probeTunnelHealth(port: Int, timeoutMs: Int, checkGeminiAndData: Boolean): TunnelHealth {
+    private fun probeTunnelHealth(
+        port: Int,
+        timeoutMs: Int,
+        checkGeminiAndData: Boolean,
+        checkGemini: Boolean = true
+    ): TunnelHealth {
         val (tracePing, cc) = probeCloudflareTrace(port, timeoutMs)
         val basePing = if (tracePing > 0) {
             tracePing
@@ -923,13 +963,17 @@ class VlessXrayEngine(
             return TunnelHealth(pingMs = basePing, dataOk = tracePing > 0, exitCountry = cc)
         }
 
-        val dataOk = probeReal24KbPayload(port, minOf(timeoutMs, 3000))
+        val dataOk = probeReal24KbPayload(port, maxOf(timeoutMs, 5500))
+        if (!dataOk) {
+            // Не тратим лишние секунды на проверку Gemini, если 16/24 КБ не прошли
+            return TunnelHealth(pingMs = basePing, geminiOk = false, dataOk = false, exitCountry = cc)
+        }
         val isRu = cc.equals("RU", true) || cc.equals("BY", true)
-        val gemOk = if (!isRu) {
-            probeSingleHostViaSocks5(port, "gemini.google.com", "/app", minOf(timeoutMs, 2800), checkGeoblock = true) > 0
+        val gemOk = if (checkGemini && !isRu) {
+            probeSingleHostViaSocks5(port, "gemini.google.com", "/app", minOf(timeoutMs, 3500), checkGeoblock = true) > 0
         } else false
 
-        return TunnelHealth(pingMs = basePing, geminiOk = gemOk, dataOk = dataOk, exitCountry = cc)
+        return TunnelHealth(pingMs = basePing, geminiOk = gemOk, dataOk = true, exitCountry = cc)
     }
 
     private fun probeCloudflareTrace(port: Int, timeoutMs: Int): Pair<Int, String> {
@@ -974,7 +1018,7 @@ class VlessXrayEngine(
         if (downloadBodyBytes(port, "speed.cloudflare.com", "/__down?bytes=24576", 16_384, timeoutMs) >= 16_384) {
             return true
         }
-        return downloadBodyBytes(port, "www.google.com", "/", 16_384, minOf(timeoutMs, 3200)) >= 16_384
+        return downloadBodyBytes(port, "www.google.com", "/", 16_384, maxOf(timeoutMs, 5000)) >= 16_384
     }
 
     private fun downloadBodyBytes(port: Int, targetHost: String, path: String, minNeeded: Int, timeoutMs: Int): Int {
@@ -1165,7 +1209,7 @@ class VlessXrayEngine(
     private fun publishState(status: String) {
         VlessStateBus.update(
             VlessRuntimeSnapshot(
-                running = running.get(),
+                running = running.get() && tunnelVerifiedReady,
                 activeNode = activeNode,
                 activeIndex = activeIdx,
                 reserveCount = reservePool.size,

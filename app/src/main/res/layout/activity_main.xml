@@ -2689,6 +2689,20 @@
                         android:textSize="11.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>
+                <TextView
+                    android:id="@+id/btnVlessYotaXrayProbe"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_focus_item"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:padding="9dp"
+                    android:text="🔬 Зонд вышки Yota (8 тестов · 0 ₽)"
+                    android:textColor="#A78BFA"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
                 <ProgressBar
                     android:id="@+id/pbVlessScan"
                     style="?android:attr/progressBarStyleHorizontal"
