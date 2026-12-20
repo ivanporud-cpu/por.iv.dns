@@ -466,13 +466,16 @@ class MirageClient(
     }
 
     private fun diskDownload(path: String, useCacheHref: Boolean): ByteArray? {
-        var href = if (useCacheHref) hrefCache[path] else null
-        if (href == null) {
+        val cached = if (useCacheHref) hrefCache[path] else null
+        val href: String = if (!cached.isNullOrBlank()) {
+            cached
+        } else {
             val encPath = java.net.URLEncoder.encode(path, "UTF-8")
             val meta = httpGet("$DISK_API_BASE/download?path=$encPath") ?: return null
-            href = try { JSONObject(meta).optString("href", "") } catch (_: Exception) { "" }
-            if (href.isBlank()) return null
-            hrefCache[path] = href
+            val resolved = try { JSONObject(meta).optString("href", "").orEmpty() } catch (_: Exception) { "" }
+            if (resolved.isBlank()) return null
+            hrefCache[path] = resolved
+            resolved
         }
         return httpGetBytes(href)
     }
