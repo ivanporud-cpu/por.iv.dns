@@ -791,7 +791,7 @@ class SmartDnsVpnService : VpnService() {
     private fun runAiWatchdogTickAsync(manual: Boolean) {
         if (!running.get()) return
         val cfg = currentSettings ?: AppSettings.load(this)
-        if (!cfg.dnsEnabled || cfg.vlessEnabled) return
+        if (!cfg.dnsEnabled || cfg.vlessEnabled || cfg.mirageEnabled) return
         val isDpiMode = cfg.dpiEnabled || cfg.vlessEnabled
         val activeLocalDnsPort = localDnsServer?.boundPort ?: DpiProtocol.LOCAL_SMARTDNS_PORT
         thread(name = "AiWatchdogTick", isDaemon = true) {
@@ -823,7 +823,7 @@ class SmartDnsVpnService : VpnService() {
     private fun runAiSwitchNextAsync(reason: String) {
         if (!running.get()) return
         val cfg = currentSettings ?: AppSettings.load(this)
-        if (!cfg.dnsEnabled || cfg.vlessEnabled) return
+        if (!cfg.dnsEnabled || cfg.vlessEnabled || cfg.mirageEnabled) return
         postAlertNotification("SmartDNS", "Переключаю на следующий рабочий DNS для Gemini…")
         thread(name = "AiSwitchNextDns", isDaemon = true) {
             aiWatchdog.switchToNextWorkingDns(
@@ -1145,7 +1145,7 @@ class SmartDnsVpnService : VpnService() {
         if (vpnGeneration.get() != gen) return
 
         // ШАГ 3: Telegram-релей (НЕ запускаем при режиме VLESS, в т.ч. при откате на БС-сети)
-        val effTgMode = if (wantVlessXray) TelegramProxyMode.OFF else effectiveTelegramModeFor(cfg.copy(vlessEnabled = useVlessXray))
+        val effTgMode = if (wantVlessXray || useMirageDisk) TelegramProxyMode.OFF else effectiveTelegramModeFor(cfg.copy(vlessEnabled = useVlessXray))
         var activeTgRelayPort = 0
         if (effTgMode != TelegramProxyMode.OFF) {
             val existingRelay = telegramRelay
@@ -1245,7 +1245,9 @@ class SmartDnsVpnService : VpnService() {
             context = this,
             hostCacheFilePath = hostCachePath
         )
-        val effectiveBanner = if (wantVlessXray && !useVlessXray) {
+        val effectiveBanner = if (useMirageDisk) {
+            "Mirage Pure-Disk"
+        } else if (wantVlessXray && !useVlessXray) {
             "DPIOff (VLESS: нет живых)"
         } else {
             cfg.activeEngineSummary()
@@ -1656,7 +1658,7 @@ class SmartDnsVpnService : VpnService() {
             .setContentText(sub)
             .setOngoing(true)
             .setContentIntent(openIntent)
-        if (!cfg.vlessEnabled && cfg.dnsEnabled) {
+        if (!cfg.vlessEnabled && !cfg.mirageEnabled && cfg.dnsEnabled) {
             nb.addAction(0, "⏭ След. DNS", nextDnsIntent)
         }
         return nb.addAction(0, "Выключить", stopIntent).build()
