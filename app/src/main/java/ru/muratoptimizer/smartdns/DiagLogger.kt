@@ -81,6 +81,7 @@ object DiagLogger {
     private val notifyHandler = Handler(notifyThread.looper)
     private val notifyScheduled = AtomicBoolean(false)
     private val lastNotifyUptimeMs = AtomicLong(0L)
+    private val logcatClearedAtMs = AtomicLong(0L)
 
     private val dispatchRunnable = Runnable {
         notifyScheduled.set(false)
@@ -138,6 +139,27 @@ object DiagLogger {
         lastNotifyUptimeMs.set(SystemClock.uptimeMillis())
         for (cb in listeners) {
             try { cb(emptyList(), 0) } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Полная очистка диагностического кольца, журнала DNS и отсечка старого Android logcat
+     * перед новым тестом, чтобы выгрузка не содержала лишней истории.
+     */
+    fun clearAll() {
+        logcatClearedAtMs.set(System.currentTimeMillis())
+        clear()
+        VpnStateBus.resetStats()
+        Thread({
+            try {
+                val p = ProcessBuilder("logcat", "-c").redirectErrorStream(true).start()
+                p.waitFor(1200L, TimeUnit.MILLISECONDS)
+                try { p.destroy() } catch (_: Exception) {}
+            } catch (_: Exception) {
+            }
+        }, "LogcatClear").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -413,6 +435,7 @@ object DiagLogger {
             "DPIOff_SOCKS5:1080" to DpiProtocol.VPN_PROXY_PORT,
             "TgRelay:1083" to TelegramProxyCatalog.LOCAL_TRANSPARENT_ROUTER_PORT,
             "Xray_SOCKS5:1095" to VlessCatalog.LOCAL_VLESS_SOCKS_PORT,
+            "Mirage_SOCKS5:1097" to ru.muratoptimizer.smartdns.mirage.MirageClient.LOCAL_MIRAGE_SOCKS_PORT,
             "PlusTgWs:1443" to 1443
         )) {
             val idx = ord++
@@ -430,36 +453,51 @@ object DiagLogger {
             })
         }
 
-        for (dnsHost in listOf("yandex.ru", "google.com")) {
-            val idx = ord++
-            tasks.add(idx to {
-                val res = probeSocks5UdpDns(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, "10.215.0.2", 53, dnsHost)
-                val note = if (!vSnap.running || activeNode?.isRealVerified() != true) {
-                    " [proxy_unverified=${activeNode?.realPingMs ?: -1}ms]"
-                } else ""
-                "$res$note"
-            })
-        }
-        // Независимая диагностика прямого DoH (развязана с proxy-0)
-        for ((dohLabel, dohIp, dohHost, dohPath) in listOf(
-            arrayOf("dns.yandex.ru", "77.88.8.8", "common.dot.dns.yandex.net", "/dns-query"),
-            arrayOf("1.1.1.1", "1.1.1.1", "cloudflare-dns.com", "/dns-query")
-        )) {
-            val idx = ord++
-            tasks.add(idx to { probeDirectDohTcp(underNet, dohLabel, dohIp, dohHost, dohPath) })
-        }
-        for ((host, path, note) in listOf(
-            Triple("yandex.ru", "/", "expect_direct"),
-            Triple("www.gosuslugi.ru", "/", "expect_direct"),
-            Triple("cloudflare.com", "/cdn-cgi/trace", "expect_proxy"),
-            Triple("www.gstatic.com", "/generate_204", "expect_proxy"),
-            Triple("cp.cloudflare.com", "/generate_204", "expect_proxy"),
-            Triple("gemini.google.com", "/app", "expect_proxy")
-        )) {
-            val idx = ord++
-            tasks.add(idx to {
-                probeSocks5Https(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, host, path, note)
-            })
+        val mirageActive = settings.mirageEnabled && !settings.vlessEnabled
+        if (mirageActive) {
+            for (dnsHost in listOf("yandex.ru", "google.com")) {
+                val idx = ord++
+                tasks.add(idx to {
+                    probeSocks5UdpDns(
+                        ru.muratoptimizer.smartdns.mirage.MirageClient.LOCAL_MIRAGE_SOCKS_PORT,
+                        "10.215.0.2",
+                        53,
+                        dnsHost
+                    ).replace("PROBE_XRAY_UDP_DNS", "PROBE_MIRAGE_UDP_DNS")
+                })
+            }
+        } else {
+            for (dnsHost in listOf("yandex.ru", "google.com")) {
+                val idx = ord++
+                tasks.add(idx to {
+                    val res = probeSocks5UdpDns(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, "10.215.0.2", 53, dnsHost)
+                    val note = if (!vSnap.running || activeNode?.isRealVerified() != true) {
+                        " [proxy_unverified=${activeNode?.realPingMs ?: -1}ms]"
+                    } else ""
+                    "$res$note"
+                })
+            }
+            // Независимая диагностика прямого DoH (развязана с proxy-0)
+            for ((dohLabel, dohIp, dohHost, dohPath) in listOf(
+                arrayOf("dns.yandex.ru", "77.88.8.8", "common.dot.dns.yandex.net", "/dns-query"),
+                arrayOf("1.1.1.1", "1.1.1.1", "cloudflare-dns.com", "/dns-query")
+            )) {
+                val idx = ord++
+                tasks.add(idx to { probeDirectDohTcp(underNet, dohLabel, dohIp, dohHost, dohPath) })
+            }
+            for ((host, path, note) in listOf(
+                Triple("yandex.ru", "/", "expect_direct"),
+                Triple("www.gosuslugi.ru", "/", "expect_direct"),
+                Triple("cloudflare.com", "/cdn-cgi/trace", "expect_proxy"),
+                Triple("www.gstatic.com", "/generate_204", "expect_proxy"),
+                Triple("cp.cloudflare.com", "/generate_204", "expect_proxy"),
+                Triple("gemini.google.com", "/app", "expect_proxy")
+            )) {
+                val idx = ord++
+                tasks.add(idx to {
+                    probeSocks5Https(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, host, path, note)
+                })
+            }
         }
 
         val ex = Executors.newFixedThreadPool(10)
@@ -692,8 +730,21 @@ object DiagLogger {
         }
     }
 
+    private fun isLogcatLineAfterCutoff(ln: String, cutoffMs: Long): Boolean {
+        if (cutoffMs <= 0L) return true
+        if (ln.length < 18 || ln[2] != '-' || ln[5] != ' ' || ln[8] != ':') return true
+        return try {
+            val year = SimpleDateFormat("yyyy", Locale.US).format(Date(cutoffMs))
+            val dt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).parse("$year-${ln.substring(0, 18)}")
+            dt == null || dt.time >= cutoffMs
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     private fun collectAndroidLogcatTail(): List<String> {
         val out = mutableListOf<String>()
+        val cutoffMs = logcatClearedAtMs.get()
         var proc: Process? = null
         try {
             val pb = ProcessBuilder("logcat", "-d", "-v", "time", "-t", "350").redirectErrorStream(true)
@@ -704,6 +755,7 @@ object DiagLogger {
                 try {
                     pRef.inputStream.bufferedReader().useLines { seq ->
                         for (ln in seq) {
+                            if (!isLogcatLineAfterCutoff(ln, cutoffMs)) continue
                             if (ln.contains("PorivNet", true) || ln.contains("SmartDNS", true) ||
                                 ln.contains("XRAY", true) ||
                                 ln.contains("VLESS", true) ||
@@ -764,7 +816,7 @@ object DiagLogger {
         sb.append("dpi_cmd='${settings.dpiCommand}' sni=${settings.dpiSni} ping=${settings.dpiActivePingMs}ms\n")
         sb.append("whitelist: enabled=${settings.useAppWhitelist} count=${settings.whitelistedApps.size} apps=${settings.whitelistedApps.take(15).joinToString(",")}\n")
         sb.append("plus_cfg: malwDot=${settings.plusAiMalwDotEnabled}('${settings.plusCustomAiDotEndpoint}') ruBypass=${settings.plusBypassRuApps} tgWs=${settings.plusTgWsEnabled}(run=${TgWsPlusManager.isRunning()} port=${TgWsPlusManager.state.port}) blobs=${settings.plusBlobsEnabled} hostAutolearn=${settings.plusHostAutolearnEnabled}(entries=${PlusBlobAndFlowsealManager.countHostCacheEntries(context)})\n")
-        sb.append("mirage_cfg: enabled=${settings.mirageEnabled} bypassRu=${settings.mirageBypassRu} tokenSet=${settings.mirageDiskToken.isNotBlank()} state='${ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot.statusText}'\n")
+        sb.append("mirage_cfg: enabled=${settings.mirageEnabled} bypassRu=${settings.mirageBypassRu} isolatedTest=${settings.mirageIsolatedTestMode} tokenSet=${settings.mirageDiskToken.isNotBlank()} state='${ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot.statusText}'\n")
         sb.append("tg_cfg: mode=${settings.tgProxyMode} mediaGuard=${settings.tgMediaGuardEnabled} tgSnap='${TelegramStateBus.snapshot().statusText}'\n")
 
         sb.append("\n[SIM_AND_CARRIER]\n")

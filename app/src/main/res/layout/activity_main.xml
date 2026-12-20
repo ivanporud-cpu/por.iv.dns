@@ -3898,6 +3898,24 @@
                 </LinearLayout>
                 
                 <LinearLayout
+                    android:id="@+id/rowMirageTestMode"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_focus_item"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:padding="11dp">
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="🧪 Чистый тест Mirage (откл. плитки, DNS AI/Web, DPIOff)" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="При активном Mirage гасит плитки, SmartDNS, DPIOff, TG-релей и обход РФ-прил." android:textColor="@color/text_secondary" android:textSize="11sp" />
+                    </LinearLayout>
+                    <TextView android:id="@+id/tvMirageTestModeState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВКЛ" android:textColor="#34D399" android:textSize="12.5sp" android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
                     android:id="@+id/rowAnonymizeLogs"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -3925,6 +3943,7 @@
                         <TextView android:id="@+id/btnDownloadJournal" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center" android:padding="10dp" android:text="⬇ Журнал DNS" android:textColor="#34D399" android:textSize="12sp" android:textStyle="bold" />
                         <TextView android:id="@+id/btnDownloadLog" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="8dp" android:layout_weight="1" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center" android:padding="10dp" android:text="⬇ Полный лог" android:textColor="#38BDF8" android:textSize="12sp" android:textStyle="bold" />
                     </LinearLayout>
+                    <TextView android:id="@+id/btnClearLog" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center" android:padding="10dp" android:text="🗑 Очистить лог и журнал DNS" android:textColor="#F87171" android:textSize="12sp" android:textStyle="bold" />
                     <TextView android:id="@+id/tvDnsLogsHeader" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="ПОСЛЕДНИЕ DNS-ЗАПРОСЫ" android:textColor="@color/text_secondary" android:textSize="10.5sp" android:textStyle="bold" />
                     <TextView android:id="@+id/tvDnsLogs" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:fontFamily="monospace" android:text="Ожидание включения…" android:textColor="@color/text_secondary" android:textSize="10.5sp" />
                     <TextView android:id="@+id/tvDiagLogsHeader" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="ДИАГНОСТИЧЕСКИЙ ЛОГ" android:textColor="@color/text_secondary" android:textSize="10.5sp" android:textStyle="bold" />

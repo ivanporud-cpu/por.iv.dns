@@ -363,7 +363,10 @@ class SmartDnsVpnService : VpnService() {
             }
             AppSettings.logW("VPN", "Белый список включён, но ни одного установленного приложения не найдено — пропускаю весь трафик")
         }
-        if (cfg.plusBypassRuApps) {
+        val mirageIsolated = cfg.mirageEnabled && !cfg.vlessEnabled && cfg.mirageIsolatedTestMode
+        if (mirageIsolated) {
+            AppSettings.logI("MIRAGE", "🧪 Изолированный тест Mirage: автообход РФ-приложений, плитки, SmartDNS(AI/Web) и DPIOff отключены")
+        } else if (cfg.plusBypassRuApps) {
             var ruBypassed = 0
             for (pkg in RuAppBypassCatalog.RU_BYPASS_PACKAGES) {
                 if (pkg == packageName) continue
@@ -502,7 +505,8 @@ class SmartDnsVpnService : VpnService() {
             startHourlyWifiVlessSyncLoop()
             startAiWatchdogLoop()
 
-            if (cfg.plusTgWsEnabled && !TgWsPlusManager.isRunning() && TgWsPlusManager.isAvailable()) {
+            val skipExtrasForMirage = cfg.mirageEnabled && !cfg.vlessEnabled && cfg.mirageIsolatedTestMode
+            if (!skipExtrasForMirage && cfg.plusTgWsEnabled && !TgWsPlusManager.isRunning() && TgWsPlusManager.isAvailable()) {
                 startedTgWsByService = true
                 TgWsPlusManager.startAsync(this)
             }
@@ -1249,7 +1253,7 @@ class SmartDnsVpnService : VpnService() {
             hostCacheFilePath = hostCachePath
         )
         val effectiveBanner = if (useMirageDisk) {
-            "Mirage Pure-Disk"
+            if (cfg.mirageIsolatedTestMode) "Mirage Pure-Disk (Тест)" else "Mirage Pure-Disk"
         } else if (wantVlessXray && !useVlessXray) {
             "DPIOff (VLESS: нет живых)"
         } else {

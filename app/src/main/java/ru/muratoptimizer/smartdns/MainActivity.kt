@@ -389,6 +389,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvVlessAutoDetectWlState: TextView
     private lateinit var rowCatafoteAnim: LinearLayout
     private lateinit var tvCatafoteAnimState: TextView
+    private lateinit var rowMirageTestMode: LinearLayout
+    private lateinit var tvMirageTestModeState: TextView
     private lateinit var rowAnonymizeLogs: LinearLayout
     private lateinit var tvAnonymizeLogsState: TextView
     private lateinit var rowLoggingToggle: LinearLayout
@@ -397,6 +399,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var layoutLogsContainer: LinearLayout
     private lateinit var btnDownloadJournal: TextView
     private lateinit var btnDownloadLog: TextView
+    private lateinit var btnClearLog: TextView
     private lateinit var tvDnsLogsHeader: TextView
     private lateinit var tvDnsLogs: TextView
     private lateinit var tvDiagLogsHeader: TextView
@@ -477,6 +480,7 @@ class MainActivity : AppCompatActivity() {
             settings.autoCloseGuiOnMinimize && VpnStateBus.isRunning() &&
             !isAnyScanRunning() && !updateBusy && !awaitingExternalResult
         ) {
+            ru.muratoptimizer.smartdns.mirage.MirageConfigDialog.dismissIfShowing()
             AppSettings.logI("APP", "Свёрнуто при активном VPN — выгружаю интерфейс (GUI) для экономии ОЗУ и батареи")
             finish()
         }
@@ -511,7 +515,7 @@ class MainActivity : AppCompatActivity() {
                 val pm = getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
                 pm?.isInteractive ?: true
             } catch (_: Exception) { true }
-            if (screenOn && activeTabIndex == 0 && !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning) {
+            if (screenOn && activeTabIndex == 0 && !isMirageIsolatedActive() && !fullAutoSetupRunning && !aiScanRunning && !webScanRunning && !dpiScanRunning) {
                 val keys = if (VpnStateBus.isRunning() && settings.vlessEnabled) ServiceTileProber.VLESS_CAROUSEL_KEYS else ServiceTileProber.CAROUSEL_KEYS
                 if (keys.isNotEmpty()) {
                     val key = keys[tileCarouselIndex % keys.size]
@@ -837,6 +841,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        ru.muratoptimizer.smartdns.mirage.MirageConfigDialog.dismissIfShowing()
         guiCloseHandler.removeCallbacks(autoCloseGuiRunnable)
         pendingTileBurstRunnable?.let { speedHandler.removeCallbacks(it) }
         pendingTileBurstRunnable = null
@@ -1199,6 +1204,8 @@ class MainActivity : AppCompatActivity() {
         tvVlessAutoDetectWlState = findViewById(R.id.tvVlessAutoDetectWlState)
         rowCatafoteAnim = findViewById(R.id.rowCatafoteAnim)
         tvCatafoteAnimState = findViewById(R.id.tvCatafoteAnimState)
+        rowMirageTestMode = findViewById(R.id.rowMirageTestMode)
+        tvMirageTestModeState = findViewById(R.id.tvMirageTestModeState)
         rowAnonymizeLogs = findViewById(R.id.rowAnonymizeLogs)
         tvAnonymizeLogsState = findViewById(R.id.tvAnonymizeLogsState)
         rowLoggingToggle = findViewById(R.id.rowLoggingToggle)
@@ -1207,6 +1214,7 @@ class MainActivity : AppCompatActivity() {
         layoutLogsContainer = findViewById(R.id.layoutLogsContainer)
         btnDownloadJournal = findViewById(R.id.btnDownloadJournal)
         btnDownloadLog = findViewById(R.id.btnDownloadLog)
+        btnClearLog = findViewById(R.id.btnClearLog)
         tvDnsLogsHeader = findViewById(R.id.tvDnsLogsHeader)
         tvDnsLogs = findViewById(R.id.tvDnsLogs)
         tvDiagLogsHeader = findViewById(R.id.tvDiagLogsHeader)
@@ -1236,7 +1244,7 @@ class MainActivity : AppCompatActivity() {
                 rowPlusBlobs, btnPlusFlowsealUpdate,
                 rowPlusHostAutolearn, btnPlusApplyMaxStrategy, btnPlusClearHostCache,
                 btnResetStrategy, rowCustomDomains, rowAutoBoot, rowAutoCloseGui, btnRemoteServersFetch, btnRemoteServersPing, btnRemoteServersImportFile, btnRemoteServerAdd, btnRemoteServerApi, btnRemoteSessionLimit, btnRemoteAutoReconnectSame, rowIpv6Block, rowTgMediaGuard, rowQuickTile, rowUpdates,
-                rowLoggingToggle, btnDownloadJournal, btnDownloadLog
+                rowLoggingToggle, rowMirageTestMode, btnDownloadJournal, btnDownloadLog, btnClearLog
             ))
             addAll(serviceTiles.values.map { it.box })
         }
@@ -1864,6 +1872,19 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_SHORT
             ).show()
         }
+        rowMirageTestMode.setOnClickListener {
+            val next = !settings.mirageIsolatedTestMode
+            updateSettings(settings.copy(mirageIsolatedTestMode = next), reloadVpn = VpnStateBus.isRunning() && settings.mirageEnabled)
+            if (next && settings.mirageEnabled) {
+                clearLiveTileProbes()
+                updateServiceStatusTiles()
+            }
+            Toast.makeText(
+                this,
+                if (next) "🧪 Чистый тест Mirage ВКЛ (плитки, DNS AI/Web, DPIOff на паузе)" else "Чистый тест Mirage ВЫКЛ",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
         rowAnonymizeLogs.setOnClickListener {
             val next = !settings.anonymizeLogs
             updateSettings(settings.copy(anonymizeLogs = next), reloadVpn = false)
@@ -1947,7 +1968,14 @@ class MainActivity : AppCompatActivity() {
         btnVlessTestPool.setOnClickListener { toggleVlessTestLocalPool() }
         btnVlessClearCache.setOnClickListener { confirmClearVlessCache() }
         btnVlessDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnVlessDownloadLog, origLabel = "⬇ Лог") }
-        btnVlessMirageConfig.setOnClickListener { ru.muratoptimizer.smartdns.mirage.MirageConfigDialog.show(this) { renderVlessTab(selectActive = true) } }
+        btnVlessMirageConfig.setOnClickListener {
+            ru.muratoptimizer.smartdns.mirage.MirageConfigDialog.show(this) {
+                settings = AppSettings.load(this)
+                renderSettings()
+                renderVlessTab(selectActive = true)
+                updateServiceStatusTiles()
+            }
+        }
         btnVlessSortRating.setOnClickListener {
             vlessSortMode = VlessSortMode.BY_RATING
             vlessPool = VlessCatalog.sortPool(vlessPool, vlessSortMode, settings.vlessPreferMobileReality, MobileOperatorProfile.resolveScoringProfile(this, settings.vlessOperatorCode))
@@ -2067,6 +2095,12 @@ class MainActivity : AppCompatActivity() {
 
         btnDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false, triggerBtn = btnDownloadJournal, origLabel = "⬇ Журнал DNS") }
         btnDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDownloadLog, origLabel = "⬇ Полный лог") }
+        btnClearLog.setOnClickListener {
+            DiagLogger.clearAll()
+            tvDnsLogs.text = "Журнал очищен…"
+            tvDiagLogs.text = "Лог очищен…"
+            Toast.makeText(this, "✓ Лог и журнал DNS очищены", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun selectTab(idx: Int, animated: Boolean = true) {
@@ -2488,8 +2522,11 @@ class MainActivity : AppCompatActivity() {
         btnToggleDpi.setBackgroundResource(if (settings.dpiEnabled) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnToggleDpi.text = if (settings.dpiEnabled) "DPIOff: ВКЛ" else "DPIOff: ВЫКЛ"
 
+        val mirageIso = isMirageIsolatedActive()
         val dnsStrat = settings.activeStrategyOrNull()
-        tvActiveDnsSummary.text = if (!settings.dnsEnabled) {
+        tvActiveDnsSummary.text = if (mirageIso) {
+            "DNS: пауза (🧪 чистый тест Mirage · прямой DNS)"
+        } else if (!settings.dnsEnabled) {
             "DNS: выключен (прямой системный DNS)"
         } else if (dnsStrat != null) {
             val pingTxt = if (settings.activeStrategyPingMs in 1..8999) " · ${settings.activeStrategyPingMs} мс" else ""
@@ -2500,7 +2537,9 @@ class MainActivity : AppCompatActivity() {
         tvActiveDnsSummary.setTextColor(Color.parseColor(if (settings.dnsEnabled) "#34D399" else "#667B9C"))
 
         val dpiPingTxt = if (settings.dpiActivePingMs in 1..8999) " (${settings.dpiActivePingMs} мс)" else ""
-        tvActiveDpiSummary.text = if (settings.dpiEnabled) {
+        tvActiveDpiSummary.text = if (mirageIso) {
+            "DPIOff: пауза (🧪 чистый тест Mirage :1097)"
+        } else if (settings.dpiEnabled) {
             "DPIOff$dpiPingTxt: ${settings.dpiCommand}"
         } else {
             "DPIOff: выключен (только перехват DNS)"
@@ -2570,6 +2609,7 @@ class MainActivity : AppCompatActivity() {
         setToggleLabel(tvLoggingState, settings.loggingEnabled)
         if (::tvVlessAutoDetectWlState.isInitialized) setToggleLabel(tvVlessAutoDetectWlState, settings.vlessAutoDetectWhitelist)
         if (::tvCatafoteAnimState.isInitialized) setToggleLabel(tvCatafoteAnimState, settings.catafoteAnimEnabled)
+        if (::tvMirageTestModeState.isInitialized) setToggleLabel(tvMirageTestModeState, settings.mirageIsolatedTestMode)
         if (::tvAnonymizeLogsState.isInitialized) setToggleLabel(tvAnonymizeLogsState, settings.anonymizeLogs)
         tvLoggingSub.text = if (settings.loggingEnabled) {
             "ВКЛ — запись DNS-запросов и событий для диагностики"
@@ -2680,7 +2720,15 @@ class MainActivity : AppCompatActivity() {
         ServiceTileProber.clearCache()
     }
 
+    private fun isMirageIsolatedActive(): Boolean =
+        settings.mirageEnabled && !settings.vlessEnabled && settings.mirageIsolatedTestMode
+
     private fun probeAllTilesNow(silentToast: Boolean = false) {
+        if (isMirageIsolatedActive()) {
+            if (!silentToast) Toast.makeText(this, "Плитки отключены в режиме чистого теста Mirage", Toast.LENGTH_SHORT).show()
+            updateServiceStatusTiles()
+            return
+        }
         if (fullAutoSetupRunning) {
             if (!silentToast) Toast.makeText(this, "Дождитесь завершения автонастройки", Toast.LENGTH_SHORT).show()
             return
@@ -2711,6 +2759,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun probeSingleTileAsync(key: String, isManualTap: Boolean) {
+        if (isMirageIsolatedActive()) {
+            if (isManualTap) Toast.makeText(this, "Плитки на паузе (режим теста Mirage)", Toast.LENGTH_SHORT).show()
+            return
+        }
         val gen: Long
         if (isManualTap) {
             pulseTileTap(key)
@@ -2759,6 +2811,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateServiceStatusTiles() {
+        if (isMirageIsolatedActive()) {
+            for (key in serviceTiles.keys) {
+                applyTileVisual(key, 0, "🧪", "Mirage-тест")
+            }
+            return
+        }
         val activeDpi = if (settings.dpiEnabled) {
             dpiResults.firstOrNull { it.command == settings.dpiCommand && it.siteResults.isNotEmpty() }
                 ?: dpiResults.firstOrNull { it.siteResults.isNotEmpty() }
@@ -3338,6 +3396,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleTileProbeBurst(delayMs: Long, requireVlessRunning: Boolean = false) {
         pendingTileBurstRunnable?.let { speedHandler.removeCallbacks(it) }
+        if (isMirageIsolatedActive()) return
         val task = Runnable {
             pendingTileBurstRunnable = null
             if (!isFinishing && !isDestroyed && isActivityVisible && activeTabIndex == 0 &&

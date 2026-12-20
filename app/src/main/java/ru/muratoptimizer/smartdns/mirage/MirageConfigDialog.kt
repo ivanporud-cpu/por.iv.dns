@@ -18,8 +18,24 @@ import ru.muratoptimizer.smartdns.SmartDnsVpnService
 import ru.muratoptimizer.smartdns.VpnStateBus
 
 object MirageConfigDialog {
+    @Volatile
+    private var activeDialog: AlertDialog? = null
+
+    fun dismissIfShowing() {
+        try {
+            val d = activeDialog
+            activeDialog = null
+            if (d != null && d.isShowing) {
+                d.dismiss()
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     fun show(activity: Activity, onSaved: (() -> Unit)? = null) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        dismissIfShowing()
+
         val density = activity.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
         val cur = AppSettings.load(activity)
@@ -72,6 +88,12 @@ object MirageConfigDialog {
             setTextColor(Color.parseColor("#E2E8F0"))
             textSize = 12.5f
         }
+        val cbIsolated = CheckBox(activity).apply {
+            text = "🧪 Чистый тест Mirage (откл. плитки, DNS AI/Web, DPIOff и обход РФ-прил.)"
+            isChecked = cur.mirageIsolatedTestMode
+            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 12.5f
+        }
         val cbEnabled = CheckBox(activity).apply {
             text = "Включить транспорт Mirage Pure-Disk (:1097)"
             isChecked = cur.mirageEnabled
@@ -84,9 +106,10 @@ object MirageConfigDialog {
         root.addView(etToken)
         root.addView(etSecret)
         root.addView(cbBypassRu)
+        root.addView(cbIsolated)
         root.addView(cbEnabled)
 
-        AlertDialog.Builder(activity, R.style.TvDarkDialog)
+        val dlg = AlertDialog.Builder(activity, R.style.TvDarkDialog)
             .setTitle("☁ Mirage Pure-Disk (Яндекс Диск · 0 ₽)")
             .setView(root)
             .setPositiveButton("Сохранить") { _, _ ->
@@ -96,6 +119,7 @@ object MirageConfigDialog {
                     mirageDiskToken = tok,
                     mirageSecret = sec,
                     mirageBypassRu = cbBypassRu.isChecked,
+                    mirageIsolatedTestMode = cbIsolated.isChecked,
                     mirageEnabled = cbEnabled.isChecked && tok.isNotEmpty() && sec.isNotEmpty()
                 )
                 AppSettings.save(activity, next)
@@ -110,6 +134,11 @@ object MirageConfigDialog {
                 ).show()
             }
             .setNegativeButton("Отмена", null)
-            .show()
+            .create()
+        dlg.setOnDismissListener {
+            if (activeDialog === dlg) activeDialog = null
+        }
+        activeDialog = dlg
+        dlg.show()
     }
 }

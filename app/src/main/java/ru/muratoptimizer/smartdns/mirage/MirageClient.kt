@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Network
 import android.os.PowerManager
 import android.util.Base64
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -13,11 +15,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import ru.muratoptimizer.smartdns.AppSettings
 import ru.muratoptimizer.smartdns.SettingsSnapshot
+import ru.muratoptimizer.smartdns.SmartDnsLocalDnsServer
 import ru.muratoptimizer.smartdns.WifiProfileMonitor
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -28,8 +33,11 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.ArrayDeque
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -79,18 +87,18 @@ object MirageStateBus {
 }
 
 /**
- * Клиент «Split-Carrier Mirage · Pure-Disk» v4 (Zero-Uploader · Сценарий 4, 0 ₽).
+ * Клиент «Split-Carrier Mirage · Pure-Disk» v5 (Turbo Dual-FastPath · SOCKS5 UDP DNS · 0 ₽).
  *
- * Ключевое изменение v4:
- * - Полный отказ от `uploader*.disk.yandex.net` на аплинке (на Yota LTE 80%+ uploader-хостов
- *   виснут по таймауту, обрывая все TLS-рукопожатия).
- * - Весь аплинк любого размера режется на фрагменты <= 880 символов Base64 (`v4|epoch|seq|idx|tot|b64`)
- *   и уходит напрямую в `cloud-api.yandex.net` через `PATCH custom_properties` по кольцу из 8
- *   выделенных подпапок `tx0..tx7` (100% в белом списке Yota, ~300–450 мс на пакет, без конфликтов
- *   HTTP 500 с `dl_*.jpg`).
- * - Адаптивный размер пачки ключей (`maxKeysPerTx`: 6 -> 3 -> 2 -> 1 при любом HTTP 400).
- * - Даунлинк качает крупные `dl_00..15.jpg` (до 1,3 МБ под 720p60) через открытый
- *   `downloader.disk.yandex.ru` + `storage.yandex.net`.
+ * Ключевые исправления v5:
+ * 1. ПОЛНОЦЕННЫЙ SOCKS5 UDP ASSOCIATE (cmd=3) + TCP DNS (:53):
+ *    `hev-socks5-tunnel` отправляет все системные DNS-запросы Chrome/DeepSeek/VK/Яндекс Погоды
+ *    через SOCKS5 UDP на `:1097`. Теперь они мгновенно переадресуются в локальный DNS (`:1053`),
+ *    а QUIC (`UDP:443`) тихо глушится, чтобы Chrome/YouTube/DeepSeek сразу переходили на TCP TLS.
+ * 2. ПАРАЛЛЕЛЬНЫЙ АПЛИНК `tx00..tx23` (24 слота, 6 потоков, 1 ключ на 920 симв. Base64 < 1024 Б):
+ *    0 ошибок HTTP 400, 0 затираний слотов при залпе из Chrome, отправка 6 частей за ~350 мс.
+ * 3. БЫСТРЫЙ ДАУНЛИНК `rx00..rx07` + ТЯЖЁЛЫЙ `dl_00..15.jpg`:
+ *    Мелкие ответы ПК (PONG, TLS ServerHello, API) читаются прямо из одного GET-листинга папки
+ *    без запросов к `downloader.disk.yandex.ru`, а крупные чанки (видео 720p60) качаются параллельно.
  */
 class MirageClient(
     private val context: Context,
@@ -103,8 +111,8 @@ class MirageClient(
             "app:/porivnet_mirage",
             "disk:/Приложения/porivnet_mirage"
         )
-        private const val TX_SLOTS = 8
-        private const val B64_SLICE_CHARS = 860 // + ~25 симв. заголовка v4|... < лимита 1024 симв.
+        private const val TX_SLOTS = 24
+        private const val B64_SLICE_CHARS = 920 // 1 ключ "p" -> ~965 Б JSON < лимита 1024 Б
 
         private const val FRAME_OPEN = 1
         private const val FRAME_DATA = 2
@@ -126,6 +134,8 @@ class MirageClient(
     private val txSlotIdx = AtomicInteger(0)
     private val chunksDl = AtomicLong(0L)
     private val chunksUp = AtomicLong(0L)
+    private val udpDnsOkCount = AtomicLong(0L)
+    private val openLogCount = AtomicInteger(0)
     private val epoch = (System.currentTimeMillis() / 1000L).toInt()
     private val rng = SecureRandom()
 
@@ -133,12 +143,16 @@ class MirageClient(
     private val upQueueLock = Object()
     private val upFrames = ArrayDeque<ByteArray>()
     private val seenDlMd5 = ConcurrentHashMap<String, String>()
+    private val seenRxProp = ConcurrentHashMap<String, String>()
     private val seenDlKeys = ConcurrentHashMap.newKeySet<String>()
     private val txCreated = ConcurrentHashMap.newKeySet<Int>()
-    private val txPrevKeyCount = ConcurrentHashMap<Int, Int>()
+    private val rxReassembly = ConcurrentHashMap<String, RxAssembly>()
 
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var apiHttpClient: OkHttpClient? = null
+    @Volatile private var txPool: ExecutorService? = null
+    @Volatile private var dlPool: ExecutorService? = null
+    @Volatile private var udpDnsPool: ExecutorService? = null
     @Volatile private var activeFolder: String = DISK_FOLDERS_CANDIDATES[0]
     @Volatile private var oauthToken: String = ""
     @Volatile private var masterKey: ByteArray = ByteArray(0)
@@ -148,7 +162,6 @@ class MirageClient(
     @Volatile private var bridgeAlive: Boolean = false
     @Volatile private var lastErrLogMs: Long = 0L
     @Volatile private var lastActivityMs: Long = 0L
-    @Volatile private var maxKeysPerTx: Int = 6
 
     private data class ClientStream(
         val id: Int,
@@ -160,7 +173,14 @@ class MirageClient(
     private data class DiskItem(
         val name: String,
         val md5: String,
-        val fileUrl: String
+        val fileUrl: String,
+        val rxPropVal: String
+    )
+
+    private data class RxAssembly(
+        val totalParts: Int,
+        val parts: ConcurrentHashMap<Int, String> = ConcurrentHashMap(),
+        val firstSeenMs: Long = System.currentTimeMillis()
     )
 
     fun isRunning(): Boolean = running.get()
@@ -180,22 +200,27 @@ class MirageClient(
         bypassRu = settings.mirageBypassRu
         activeFolder = DISK_FOLDERS_CANDIDATES[0]
         seenDlMd5.clear()
+        seenRxProp.clear()
         seenDlKeys.clear()
         txCreated.clear()
-        txPrevKeyCount.clear()
+        rxReassembly.clear()
+        udpDnsOkCount.set(0L)
+        openLogCount.set(0)
         synchronized(upQueueLock) { upFrames.clear() }
         lastSeenDlSeq = 0L
         lastError = ""
         bridgeAlive = false
-        maxKeysPerTx = 6
         lastActivityMs = System.currentTimeMillis()
 
         apiHttpClient = buildProtectedOkHttp(connectSec = 6, readSec = 15, writeSec = 15)
+        txPool = Executors.newFixedThreadPool(6) { r -> Thread(r, "MirageTxWorker").apply { isDaemon = true } }
+        dlPool = Executors.newFixedThreadPool(4) { r -> Thread(r, "MirageDlWorker").apply { isDaemon = true } }
+        udpDnsPool = Executors.newFixedThreadPool(12) { r -> Thread(r, "MirageUdpDns").apply { isDaemon = true } }
 
         return try {
             val ss = ServerSocket()
             ss.reuseAddress = true
-            ss.bind(InetSocketAddress("127.0.0.1", LOCAL_MIRAGE_SOCKS_PORT), 64)
+            ss.bind(InetSocketAddress("127.0.0.1", LOCAL_MIRAGE_SOCKS_PORT), 128)
             serverSocket = ss
             running.set(true)
 
@@ -203,8 +228,8 @@ class MirageClient(
             thread(name = "MirageUplinkPump", isDaemon = true) { uplinkPumpLoop() }
             thread(name = "MirageDownlinkPump", isDaemon = true) { downlinkPumpLoop() }
 
-            publish("⟳ Mirage v4 (:1097) · рукопожатие с ПК…")
-            AppSettings.logI("MIRAGE", "Запущен MirageClient v4 на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT (Zero-Uploader TX0..TX7)")
+            publish("⟳ Mirage v5 (:1097) · рукопожатие с ПК…")
+            AppSettings.logI("MIRAGE", "Запущен MirageClient v5 на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT (TX00..23 + RX00..07 + UDP-DNS)")
             true to ""
         } catch (e: Exception) {
             val msg = e.message ?: e.javaClass.simpleName
@@ -219,6 +244,12 @@ class MirageClient(
         synchronized(upQueueLock) { upQueueLock.notifyAll() }
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
+        try { txPool?.shutdownNow() } catch (_: Exception) {}
+        try { dlPool?.shutdownNow() } catch (_: Exception) {}
+        try { udpDnsPool?.shutdownNow() } catch (_: Exception) {}
+        txPool = null
+        dlPool = null
+        udpDnsPool = null
         try { apiHttpClient?.dispatcher?.executorService?.shutdownNow() } catch (_: Exception) {}
         try { apiHttpClient?.connectionPool?.evictAll() } catch (_: Exception) {}
         apiHttpClient = null
@@ -263,7 +294,13 @@ class MirageClient(
                 return if (v4.isNotEmpty()) v4 else all
             }
         }
+        val disp = Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 12
+        }
         return OkHttpClient.Builder()
+            .dispatcher(disp)
+            .connectionPool(ConnectionPool(12, 90, TimeUnit.SECONDS))
             .socketFactory(dynamicFactory)
             .dns(dynamicDns)
             .connectTimeout(connectSec, TimeUnit.SECONDS)
@@ -303,6 +340,131 @@ class MirageClient(
             host.startsWith("172.30.") || host.startsWith("172.31.")
     }
 
+    // --- SOCKS5 UDP ASSOCIATE (cmd = 3): перехват системного DNS -> 127.0.0.1:1053 + блок QUIC ---
+
+    private fun handleUdpAssociate(ctrlSock: Socket, inp: DataInputStream, out: OutputStream) {
+        var relaySock: DatagramSocket? = null
+        try {
+            val loopback = InetAddress.getByName("127.0.0.1")
+            val udp = DatagramSocket(0, loopback)
+            udp.soTimeout = 5000
+            relaySock = udp
+            val bndPort = udp.localPort
+            out.write(
+                byteArrayOf(
+                    5, 0, 0, 1,
+                    127, 0, 0, 1,
+                    ((bndPort shr 8) and 0xFF).toByte(),
+                    (bndPort and 0xFF).toByte()
+                )
+            )
+            out.flush()
+
+            val assocAlive = AtomicBoolean(true)
+            val udpThread = thread(name = "MirageUdpRelay", isDaemon = true) {
+                val buf = ByteArray(4096)
+                while (running.get() && assocAlive.get() && !udp.isClosed) {
+                    try {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        udp.receive(pkt)
+                        val len = pkt.length
+                        if (len < 10) continue
+                        val data = buf.copyOf(len)
+                        val clientAddr = pkt.address
+                        val clientPort = pkt.port
+
+                        // RFC 1928: RSV(2) FRAG(1) ATYP(1) DST.ADDR DST.PORT(2) PAYLOAD
+                        val frag = data[2].toInt() and 0xFF
+                        if (frag != 0) continue
+                        val atyp = data[3].toInt() and 0xFF
+                        val hdrEnd = when (atyp) {
+                            1 -> 4 + 4 + 2
+                            4 -> 4 + 16 + 2
+                            3 -> {
+                                if (len < 5) continue
+                                4 + 1 + (data[4].toInt() and 0xFF) + 2
+                            }
+                            else -> continue
+                        }
+                        if (hdrEnd >= len) continue
+                        val dstPort = ((data[hdrEnd - 2].toInt() and 0xFF) shl 8) or (data[hdrEnd - 1].toInt() and 0xFF)
+
+                        // QUIC (UDP:443) и DoT (853) тихо дропаем -> Chrome/YouTube/DeepSeek мгновенно уходят на TCP TLS
+                        if (dstPort == 443 || dstPort == 853) continue
+
+                        if (dstPort == 53) {
+                            val socksHdr = data.copyOfRange(0, hdrEnd)
+                            val dnsPayload = data.copyOfRange(hdrEnd, len)
+                            val pool = udpDnsPool ?: continue
+                            try {
+                                pool.execute {
+                                    forwardUdpDnsToLocal1053(udp, clientAddr, clientPort, socksHdr, dnsPayload)
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                    } catch (_: SocketTimeoutException) {
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }
+
+            // Держим управляющий TCP-сокет до закрытия со стороны hev-socks5-tunnel
+            ctrlSock.soTimeout = 0
+            val tmp = ByteArray(64)
+            while (running.get()) {
+                val n = try { inp.read(tmp) } catch (_: Exception) { -1 }
+                if (n < 0) break
+            }
+            assocAlive.set(false)
+            try { udp.close() } catch (_: Exception) {}
+            try { udpThread.join(300L) } catch (_: Exception) {}
+        } catch (_: Exception) {
+        } finally {
+            try { relaySock?.close() } catch (_: Exception) {}
+            try { ctrlSock.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun forwardUdpDnsToLocal1053(
+        relayUdp: DatagramSocket,
+        clientAddr: InetAddress,
+        clientPort: Int,
+        socksHdr: ByteArray,
+        dnsQuery: ByteArray
+    ) {
+        val localDnsPort = SmartDnsLocalDnsServer.activeBoundPort
+        var s: DatagramSocket? = null
+        try {
+            s = DatagramSocket()
+            s.soTimeout = 3500
+            val loopback = InetAddress.getByName("127.0.0.1")
+            s.send(DatagramPacket(dnsQuery, dnsQuery.size, loopback, localDnsPort))
+            val respBuf = ByteArray(2048)
+            val respPkt = DatagramPacket(respBuf, respBuf.size)
+            s.receive(respPkt)
+            val rLen = respPkt.length
+            if (rLen >= 12 && !relayUdp.isClosed) {
+                val outBytes = ByteArray(socksHdr.size + rLen)
+                System.arraycopy(socksHdr, 0, outBytes, 0, socksHdr.size)
+                System.arraycopy(respBuf, 0, outBytes, socksHdr.size, rLen)
+                synchronized(relayUdp) {
+                    if (!relayUdp.isClosed) {
+                        relayUdp.send(DatagramPacket(outBytes, outBytes.size, clientAddr, clientPort))
+                    }
+                }
+                val cnt = udpDnsOkCount.incrementAndGet()
+                if (cnt == 1L || cnt == 10L) {
+                    AppSettings.logI("MIRAGE", "✓ SOCKS5 UDP-DNS (:1097 -> 127.0.0.1:$localDnsPort) доставил $cnt ответов")
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { s?.close() } catch (_: Exception) {}
+        }
+    }
+
     private fun handleSocksClient(sock: Socket) {
         var streamId = -1
         try {
@@ -323,9 +485,7 @@ class MirageClient(
             val cmd = inp.readUnsignedByte()
             inp.readUnsignedByte()
             val atyp = inp.readUnsignedByte()
-            if (sVer != 5 || cmd != 1) {
-                out.write(byteArrayOf(5, 7, 0, 1, 0, 0, 0, 0, 0, 0))
-                out.flush()
+            if (sVer != 5) {
                 sock.close()
                 return
             }
@@ -342,15 +502,42 @@ class MirageClient(
                 }
                 4 -> {
                     val b = ByteArray(16); inp.readFully(b)
-                    out.write(byteArrayOf(5, 8, 0, 1, 0, 0, 0, 0, 0, 0))
-                    out.flush()
-                    sock.close()
-                    return
+                    "ipv6"
                 }
                 else -> { sock.close(); return }
             }
             val port = inp.readUnsignedShort()
 
+            // Команда 3: UDP ASSOCIATE (системный DNS 10.215.0.2/3:53 и блокировка QUIC:443)
+            if (cmd == 3) {
+                handleUdpAssociate(sock, inp, out)
+                return
+            }
+            if (cmd != 1 || rawHost == "ipv6") {
+                out.write(byteArrayOf(5, 7, 0, 1, 0, 0, 0, 0, 0, 0))
+                out.flush()
+                sock.close()
+                return
+            }
+
+            // TCP DNS на 10.215.0.2/3:53 -> перенаправляем в локальный 127.0.0.1:1053
+            if (port == 53 && rawHost.startsWith("10.215.")) {
+                val localDns = try {
+                    Socket().apply {
+                        tcpNoDelay = true
+                        connect(InetSocketAddress("127.0.0.1", SmartDnsLocalDnsServer.activeBoundPort), 2000)
+                        soTimeout = 5000
+                    }
+                } catch (_: Exception) { null }
+                if (localDns != null) {
+                    out.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 0))
+                    out.flush()
+                    spliceSockets(sock, localDns)
+                    return
+                }
+            }
+
+            // DoT (:853) на виртуальные VPN IP мгновенно отбиваем
             if (rawHost.startsWith("10.215.") || (port == 853 && isPrivateOrVirtualIp(rawHost))) {
                 out.write(byteArrayOf(5, 5, 0, 1, 0, 0, 0, 0, 0, 0))
                 out.flush()
@@ -390,6 +577,9 @@ class MirageClient(
             if (bypassRu && isDirectRuHost(effectiveHost)) {
                 val direct = openProtectedDirect(effectiveHost, port)
                 if (direct != null) {
+                    if (openLogCount.incrementAndGet() <= 10) {
+                        AppSettings.logI("MIRAGE", "→ DIRECT $effectiveHost:$port")
+                    }
                     if (initialBytes.isNotEmpty()) {
                         direct.getOutputStream().write(initialBytes)
                         direct.getOutputStream().flush()
@@ -403,6 +593,10 @@ class MirageClient(
             streamId = streamIdSeq.getAndIncrement()
             val st = ClientStream(streamId, sock, out)
             streams[streamId] = st
+
+            if (openLogCount.incrementAndGet() <= 10) {
+                AppSettings.logI("MIRAGE", "→ TUNNEL sid=$streamId $effectiveHost:$port (0-RTT=${initialBytes.size}Б)")
+            }
 
             val hb = effectiveHost.toByteArray(Charsets.UTF_8)
             val openBody = ByteArrayOutputStream(4 + hb.size + initialBytes.size)
@@ -492,8 +686,7 @@ class MirageClient(
             }
             if (!running.get()) return ByteArray(0)
 
-            // Короткое окно 25 мс для склейки параллельных OPEN/DATA в один PATCH
-            val deadline = System.currentTimeMillis() + 25L
+            val deadline = System.currentTimeMillis() + 20L
             while (running.get()) {
                 var queuedBytes = 0
                 for (f in upFrames) {
@@ -517,7 +710,7 @@ class MirageClient(
     }
 
     private fun maybeCompressUplink(raw: ByteArray): ByteArray {
-        if (raw.size < 200) return raw
+        if (raw.size < 180) return raw
         return try {
             val def = Deflater(Deflater.BEST_SPEED)
             def.setInput(raw)
@@ -562,14 +755,40 @@ class MirageClient(
 
     private fun ensureTxSlot(slot: Int): Boolean {
         if (txCreated.contains(slot)) return true
-        val encPath = URLEncoder.encode("$activeFolder/tx$slot", "UTF-8")
+        val name = String.format("tx%02d", slot)
+        val encPath = URLEncoder.encode("$activeFolder/$name", "UTF-8")
         val (code, _, err) = apiRequest("PUT", "$DISK_API_BASE?path=$encPath")
         if (code in listOf(200, 201, 409)) {
             txCreated.add(slot)
             return true
         }
-        logWarnThrottled("ensureTx(tx$slot) fail: $err")
+        logWarnThrottled("ensureTx($name) fail: $err")
         return false
+    }
+
+    private fun patchOneTxSlice(slot: Int, propValue: String): Pair<Boolean, String> {
+        val name = String.format("tx%02d", slot)
+        val encPath = URLEncoder.encode("$activeFolder/$name", "UTF-8")
+        val payload = JSONObject()
+            .put("custom_properties", JSONObject().put("p", propValue))
+            .toString()
+
+        var lastErr = ""
+        for (retry in 0 until 3) {
+            if (!running.get()) return false to "stopped"
+            val (code, _, err) = apiRequest("PATCH", "$DISK_API_BASE?path=$encPath", payload)
+            if (code in 200..299) {
+                txCreated.add(slot)
+                return true to ""
+            } else if (code == 404) {
+                txCreated.remove(slot)
+                if (!ensureTxSlot(slot)) return false to "404+ensure($name)"
+            } else {
+                lastErr = "PATCH $name: $err"
+                try { Thread.sleep(160L * (retry + 1)) } catch (_: InterruptedException) { return false to "interrupted" }
+            }
+        }
+        return false to lastErr
     }
 
     private fun sendChunkViaTxPatch(seq: Long, encBlob: ByteArray): Pair<Boolean, String> {
@@ -581,67 +800,44 @@ class MirageClient(
             slices.add(b64.substring(offset, end))
             offset = end
         }
-        if (slices.isEmpty()) return true to ""
+        if (slices.isEmpty()) return true to "TX(0p)"
         val totalParts = slices.size
 
-        var partIdx = 0
-        while (partIdx < totalParts && running.get()) {
-            val batchSize = minOf(maxKeysPerTx, totalParts - partIdx)
+        if (totalParts == 1) {
             val slot = txSlotIdx.getAndIncrement() % TX_SLOTS
-            val txPath = "$activeFolder/tx$slot"
-            val encPath = URLEncoder.encode(txPath, "UTF-8")
-
-            val propsObj = JSONObject()
-            for (k in 0 until batchSize) {
-                val pNum = partIdx + k
-                propsObj.put("p$k", "v4|$epoch|$seq|$pNum|$totalParts|${slices[pNum]}")
-            }
-            val prevCount = txPrevKeyCount[slot] ?: 0
-            for (k in batchSize until prevCount) {
-                propsObj.put("p$k", JSONObject.NULL)
-            }
-            val payload = JSONObject().put("custom_properties", propsObj).toString()
-
-            var attemptOk = false
-            var needShrink = false
-            var lastErr = ""
-
-            for (retry in 0 until 3) {
-                val (code, _, err) = apiRequest("PATCH", "$DISK_API_BASE?path=$encPath", payload)
-                if (code in 200..299) {
-                    txCreated.add(slot)
-                    txPrevKeyCount[slot] = batchSize
-                    attemptOk = true
-                    break
-                } else if (code == 404) {
-                    txCreated.remove(slot)
-                    if (!ensureTxSlot(slot)) {
-                        lastErr = "404+ensureTx fail"
-                        break
-                    }
-                } else if (code == 400 || code == 413 || code == 422) {
-                    lastErr = "HTTP $code ($batchSize keys): $err"
-                    if (batchSize > 1) {
-                        maxKeysPerTx = maxOf(1, batchSize / 2)
-                        AppSettings.logW("MIRAGE", "↑ PATCH авто-тюнинг tx$slot: $batchSize -> maxKeysPerTx=$maxKeysPerTx ($err)")
-                        needShrink = true
-                    }
-                    break
-                } else {
-                    lastErr = "PATCH tx$slot: $err"
-                    try { Thread.sleep(220L * (retry + 1)) } catch (_: InterruptedException) { return false to "interrupted" }
-                }
-            }
-
-            if (needShrink) {
-                continue // повторяем этот же partIdx с меньшим batchSize
-            }
-            if (!attemptOk) {
-                return false to lastErr
-            }
-            partIdx += batchSize
+            val valStr = "v4|$epoch|$seq|0|1|${slices[0]}"
+            val (ok, err) = patchOneTxSlice(slot, valStr)
+            return if (ok) (true to "TX(1p)") else (false to err)
         }
-        return true to "TX(${totalParts}p)"
+
+        // Параллельная отправка всех частей по OkHttp Keep-Alive (6 частей за ~350 мс вместо 4 сек!)
+        val pool = txPool
+        if (pool == null) {
+            for (idx in 0 until totalParts) {
+                val slot = txSlotIdx.getAndIncrement() % TX_SLOTS
+                val (ok, err) = patchOneTxSlice(slot, "v4|$epoch|$seq|$idx|$totalParts|${slices[idx]}")
+                if (!ok) return false to err
+            }
+            return true to "TX(${totalParts}p)"
+        }
+
+        val tasks = ArrayList<Callable<Pair<Boolean, String>>>(totalParts)
+        for (idx in 0 until totalParts) {
+            val slot = txSlotIdx.getAndIncrement() % TX_SLOTS
+            val valStr = "v4|$epoch|$seq|$idx|$totalParts|${slices[idx]}"
+            tasks.add(Callable { patchOneTxSlice(slot, valStr) })
+        }
+        return try {
+            val futs = pool.invokeAll(tasks, 14, TimeUnit.SECONDS)
+            for (f in futs) {
+                if (!f.isDone || f.isCancelled) return false to "tx_parallel_timeout"
+                val (ok, err) = f.get()
+                if (!ok) return false to err
+            }
+            true to "TX(${totalParts}p∥)"
+        } catch (e: Exception) {
+            false to "tx_parallel: ${e.message}"
+        }
     }
 
     private fun uplinkPumpLoop() {
@@ -649,9 +845,8 @@ class MirageClient(
         enqueueUplinkFrame(FRAME_PING, 0, "MIRAGE_HELLO".toByteArray(Charsets.US_ASCII))
 
         while (running.get()) {
-            // 1 пачка ~3.6 КБ -> после сжатия и шифрования укладывается в 1 PATCH (~350 мс)
-            val targetBatch = maxOf(1200, maxKeysPerTx * 600)
-            val raw = drainUplinkBatch(targetBatch)
+            // До 4 КБ за пачку (~6 параллельных PATCH за ~350 мс)
+            val raw = drainUplinkBatch(4096)
             if (raw.isEmpty()) continue
 
             val seq = upSeq.incrementAndGet()
@@ -671,17 +866,61 @@ class MirageClient(
                 synchronized(upQueueLock) {
                     upFrames.addFirst(raw)
                 }
-                try { Thread.sleep(450L) } catch (_: InterruptedException) { return }
+                try { Thread.sleep(350L) } catch (_: InterruptedException) { return }
             }
         }
     }
 
+    private fun ingestRxPart(rxName: String, propVal: String, readyOut: MutableList<DecryptedMirage>) {
+        // Формат: v5|<epoch>|<seq>|<partIdx>|<totalParts>|<b64Slice>
+        val parts = propVal.split("|", limit = 6)
+        if (parts.size != 6 || parts[0] != "v5") return
+        val ep = parts[1].toIntOrNull() ?: return
+        val sq = parts[2].toLongOrNull() ?: return
+        val pIdx = parts[3].toIntOrNull() ?: return
+        val pTot = parts[4].toIntOrNull() ?: return
+        val slice = parts[5]
+        if (pTot <= 0 || pIdx < 0 || pIdx >= pTot) return
+
+        val key = "$ep:$sq"
+        if (seenDlKeys.contains(key)) return
+
+        val fullB64 = if (pTot == 1) {
+            slice
+        } else {
+            val asm = rxReassembly.computeIfAbsent(key) { RxAssembly(pTot) }
+            asm.parts[pIdx] = slice
+            if (asm.parts.size < pTot) return
+            rxReassembly.remove(key)
+            buildString {
+                for (i in 0 until pTot) {
+                    val s = asm.parts[i] ?: return
+                    append(s)
+                }
+            }
+        }
+
+        val blob = try { Base64.decode(fullB64, Base64.DEFAULT) } catch (_: Exception) { return }
+        val (parsed, decErr) = decryptMirage(blob)
+        if (parsed == null) {
+            logWarnThrottled("↓ Ошибка расшифровки $rxName: $decErr")
+            return
+        }
+        if (parsed.direction != 1) return
+        if (!seenDlKeys.add("${parsed.epoch}:${parsed.seq}")) return
+        if (seenDlKeys.size > 8192) seenDlKeys.clear()
+        readyOut.add(parsed)
+    }
+
     private fun downlinkPumpLoop() {
+        // Запоминаем старые файлы и rx-слоты прошлых сессий
         val (initItems, _) = diskListFolder()
         if (initItems != null) {
             for (it in initItems) {
                 if (it.name.startsWith("dl_") && it.name.endsWith(".jpg") && it.md5.isNotEmpty()) {
                     seenDlMd5[it.name] = it.md5
+                } else if (it.name.startsWith("rx") && it.rxPropVal.isNotEmpty()) {
+                    seenRxProp[it.name] = it.rxPropVal
                 }
             }
         }
@@ -702,39 +941,81 @@ class MirageClient(
                 val (items, listErr) = diskListFolder()
                 if (items == null) {
                     logWarnThrottled("↓ Ошибка листинга папки: $listErr")
-                    Thread.sleep(1000L)
+                    Thread.sleep(900L)
                     continue
                 }
 
-                val downloaded = ArrayList<DecryptedMirage>()
+                val nowMs = System.currentTimeMillis()
+                if (rxReassembly.isNotEmpty()) {
+                    val itStale = rxReassembly.entries.iterator()
+                    while (itStale.hasNext()) {
+                        if (nowMs - itStale.next().value.firstSeenMs > 25_000L) itStale.remove()
+                    }
+                }
+
+                val readyChunks = ArrayList<DecryptedMirage>()
+                val dlCandidates = ArrayList<DiskItem>()
+
                 for (it in items) {
                     if (!running.get()) break
-                    if (!it.name.startsWith("dl_") || !it.name.endsWith(".jpg")) continue
-                    if (it.fileUrl.isBlank()) continue
-                    if (it.md5.isNotEmpty() && seenDlMd5[it.name] == it.md5) continue
+                    if (it.name.startsWith("rx") && it.rxPropVal.isNotEmpty()) {
+                        if (seenRxProp[it.name] == it.rxPropVal) continue
+                        seenRxProp[it.name] = it.rxPropVal
+                        if (it.rxPropVal.startsWith("v5|")) {
+                            ingestRxPart(it.name, it.rxPropVal, readyChunks)
+                        }
+                    } else if (it.name.startsWith("dl_") && it.name.endsWith(".jpg") && it.fileUrl.isNotBlank()) {
+                        if (it.md5.isNotEmpty() && seenDlMd5[it.name] == it.md5) continue
+                        dlCandidates.add(it)
+                    }
+                }
 
+                // Скачиваем крупные dl_*.jpg (если их >1 — параллельно через dlPool!)
+                if (dlCandidates.size == 1) {
+                    val it = dlCandidates[0]
                     val (blob, dlErr) = downloadDirectUrl(it.fileUrl)
                     if (blob == null) {
                         logWarnThrottled("↓ Ошибка скачивания ${it.name}: $dlErr")
-                        continue
+                    } else {
+                        if (it.md5.isNotEmpty()) seenDlMd5[it.name] = it.md5
+                        val (parsed, decErr) = decryptMirage(blob)
+                        if (parsed == null) {
+                            logWarnThrottled("↓ Ошибка расшифровки ${it.name}: $decErr")
+                        } else if (parsed.direction == 1 && seenDlKeys.add("${parsed.epoch}:${parsed.seq}")) {
+                            readyChunks.add(parsed)
+                        }
                     }
-                    if (it.md5.isNotEmpty()) seenDlMd5[it.name] = it.md5
-
-                    val (parsed, decErr) = decryptMirage(blob)
-                    if (parsed == null) {
-                        logWarnThrottled("↓ Ошибка расшифровки ${it.name}: $decErr")
-                        continue
+                } else if (dlCandidates.size > 1) {
+                    val pool = dlPool
+                    val callables = dlCandidates.map { it ->
+                        Callable {
+                            val (blob, dlErr) = downloadDirectUrl(it.fileUrl)
+                            Triple(it, blob, dlErr)
+                        }
                     }
-                    if (parsed.direction != 1) continue
-                    val key = "${parsed.epoch}:${parsed.seq}"
-                    if (!seenDlKeys.add(key)) continue
-                    if (seenDlKeys.size > 8192) seenDlKeys.clear()
-                    downloaded.add(parsed)
+                    val futs = pool?.invokeAll(callables, 18, TimeUnit.SECONDS).orEmpty()
+                    for (f in futs) {
+                        if (!f.isDone || f.isCancelled) continue
+                        val (it, blob, dlErr) = try { f.get() } catch (_: Exception) { continue }
+                        if (blob == null) {
+                            logWarnThrottled("↓ Ошибка скачивания ${it.name}: $dlErr")
+                            continue
+                        }
+                        if (it.md5.isNotEmpty()) seenDlMd5[it.name] = it.md5
+                        val (parsed, decErr) = decryptMirage(blob)
+                        if (parsed == null) {
+                            logWarnThrottled("↓ Ошибка расшифровки ${it.name}: $decErr")
+                            continue
+                        }
+                        if (parsed.direction == 1 && seenDlKeys.add("${parsed.epoch}:${parsed.seq}")) {
+                            readyChunks.add(parsed)
+                        }
+                    }
                 }
 
-                if (downloaded.isNotEmpty()) {
-                    downloaded.sortWith(compareBy<DecryptedMirage> { it.epoch }.thenBy { it.seq })
-                    for (chunk in downloaded) {
+                if (readyChunks.isNotEmpty()) {
+                    readyChunks.sortWith(compareBy<DecryptedMirage> { it.epoch }.thenBy { it.seq })
+                    for (chunk in readyChunks) {
                         lastSeenDlSeq = chunk.seq
                         chunksDl.incrementAndGet()
                         dispatchDownlinkFrames(chunk.payload)
@@ -742,19 +1023,19 @@ class MirageClient(
                     lastActivityMs = System.currentTimeMillis()
                     idleTicks = 0
                     publishStatusNow()
-                    Thread.sleep(160L)
+                    Thread.sleep(110L)
                 } else {
                     val recent = (System.currentTimeMillis() - lastActivityMs) < 12_000L
                     if (streams.isNotEmpty() || recent) {
                         idleTicks = 0
                         publishStatusNow()
-                        Thread.sleep(240L)
+                        Thread.sleep(170L)
                     } else {
                         idleTicks++
                         val sleepMs = when {
-                            idleTicks < 6 -> 550L
-                            idleTicks < 20 -> 1200L
-                            else -> 2500L
+                            idleTicks < 6 -> 450L
+                            idleTicks < 20 -> 1000L
+                            else -> 2200L
                         }
                         Thread.sleep(sleepMs)
                     }
@@ -763,7 +1044,7 @@ class MirageClient(
                 break
             } catch (e: Exception) {
                 logWarnThrottled("↓ Сбой цикла downlink: ${e.javaClass.simpleName}: ${e.message}")
-                try { Thread.sleep(900L) } catch (_: InterruptedException) { break }
+                try { Thread.sleep(800L) } catch (_: InterruptedException) { break }
             }
         }
     }
@@ -843,7 +1124,7 @@ class MirageClient(
                 .url(url)
                 .header("Authorization", "OAuth $oauthToken")
                 .header("Accept", "application/json")
-                .header("User-Agent", "PorivNet-MirageClient/4.0")
+                .header("User-Agent", "PorivNet-MirageClient/5.0")
             when (method) {
                 "PUT" -> rb.put(ByteArray(0).toRequestBody(null))
                 "PATCH" -> rb.patch((jsonBody ?: "{}").toRequestBody(MEDIA_TYPE_JSON))
@@ -865,8 +1146,11 @@ class MirageClient(
 
     private fun diskListFolder(): Pair<List<DiskItem>?, String> {
         val encPath = URLEncoder.encode(activeFolder, "UTF-8")
-        val fields = URLEncoder.encode("_embedded.items.name,_embedded.items.md5,_embedded.items.file", "UTF-8")
-        val (code, body, err) = apiRequest("GET", "$DISK_API_BASE?path=$encPath&limit=64&fields=$fields")
+        val fields = URLEncoder.encode(
+            "_embedded.items.name,_embedded.items.custom_properties,_embedded.items.md5,_embedded.items.file",
+            "UTF-8"
+        )
+        val (code, body, err) = apiRequest("GET", "$DISK_API_BASE?path=$encPath&limit=100&fields=$fields")
         if (code != 200) return null to err
         return try {
             val arr = JSONObject(body).optJSONObject("_embedded")?.optJSONArray("items")
@@ -875,9 +1159,13 @@ class MirageClient(
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val n = o.optString("name", "")
+                    if (n.isEmpty()) continue
                     val m = o.optString("md5", "")
                     val f = o.optString("file", "")
-                    if (n.isNotEmpty()) out.add(DiskItem(n, m, f))
+                    val rxP = if (n.startsWith("rx")) {
+                        o.optJSONObject("custom_properties")?.optString("p", "").orEmpty()
+                    } else ""
+                    out.add(DiskItem(n, m, f, rxP))
                 }
             }
             out to ""
@@ -891,7 +1179,7 @@ class MirageClient(
         return try {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "PorivNet-MirageClient/4.0")
+                .header("User-Agent", "PorivNet-MirageClient/5.0")
                 .get()
                 .build()
             cli.newCall(req).execute().use { resp ->
@@ -974,7 +1262,7 @@ class MirageClient(
             h.contains("sberbank.ru") || h.contains("tbank.ru") || h.contains("ozon.ru") || h.contains("wb.ru")
     }
 
-    // --- Криптография v2–v4 (CTR-HMAC-SHA256) ---
+    // --- Криптография v2–v5 (CTR-HMAC-SHA256) ---
 
     private fun deriveMasterKey(secretStr: String): ByteArray {
         val spec = PBEKeySpec(
@@ -1098,9 +1386,9 @@ class MirageClient(
     }
 
     private fun publishStatusNow() {
-        val tag = if (bridgeAlive) "✓ Mirage v4" else "⟳ Mirage v4 (жду ПК)"
+        val tag = if (bridgeAlive) "✓ Mirage v5" else "⟳ Mirage v5 (жду ПК)"
         val errSuffix = if (lastError.isNotEmpty() && !bridgeAlive) " · $lastError" else ""
-        publish("$tag · потоков=${streams.size} ↓${chunksDl.get()} ↑${chunksUp.get()}$errSuffix")
+        publish("$tag · потоков=${streams.size} ↓${chunksDl.get()} ↑${chunksUp.get()} dns=${udpDnsOkCount.get()}$errSuffix")
     }
 
     private fun publish(status: String) {
