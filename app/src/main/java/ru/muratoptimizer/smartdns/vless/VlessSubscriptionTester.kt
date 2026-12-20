@@ -18,6 +18,10 @@ import java.net.Proxy
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.Collections
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
@@ -25,10 +29,16 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManager
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
 data class VlessDownloadSummary(
     val downloadedRaw: Int,
@@ -83,6 +93,118 @@ object VlessSubscriptionTester {
         httpClient.newBuilder()
             .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", VlessCatalog.LOCAL_VLESS_SOCKS_PORT)))
             .build()
+    }
+
+    internal data class TlsSniProbeResult(
+        val tcpMs: Int,
+        val tlsOk: Boolean,
+        val tlsMs: Int,
+        val autoPinnedSha256: String = ""
+    )
+
+    private val trustAllSslFactory: SSLSocketFactory by lazy {
+        val tm = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+            override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        })
+        SSLContext.getInstance("TLS").apply {
+            init(null, tm, SecureRandom())
+        }.socketFactory
+    }
+
+    private val systemTrustManager: X509TrustManager? by lazy {
+        try {
+            TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(null as KeyStore?)
+            }.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun probeTlsSniForNode(
+        net: android.net.Network?,
+        node: VlessNode,
+        connectTimeoutMs: Int = 1100,
+        tlsTimeoutMs: Int = 1500
+    ): TlsSniProbeResult {
+        val t0 = System.nanoTime()
+        var rawSock: Socket? = null
+        var sslSock: SSLSocket? = null
+        var tcpMs = -1
+        return try {
+            val addr = if (net != null && !VlessCatalog.isIpv4(node.host) && !node.host.contains(':')) {
+                net.getAllByName(node.host).firstOrNull { it is Inet4Address } ?: InetAddress.getByName(node.host)
+            } else {
+                InetAddress.getByName(node.host)
+            }
+            val rs: Socket = if (net != null) {
+                net.socketFactory.createSocket() ?: Socket()
+            } else {
+                Socket()
+            }
+            rawSock = rs
+            rs.connect(InetSocketAddress(addr, node.port), connectTimeoutMs)
+            tcpMs = maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
+
+            if (node.security != "reality" && node.security != "tls") {
+                return TlsSniProbeResult(tcpMs, true, tcpMs)
+            }
+
+            val sni = node.sni.ifBlank { node.hostHeader.ifBlank { node.host } }
+            val ss = (trustAllSslFactory.createSocket(rs, sni, node.port, true) as? SSLSocket)
+                ?: return TlsSniProbeResult(tcpMs, false, -1)
+            sslSock = ss
+            ss.soTimeout = tlsTimeoutMs
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                sni.contains('.') && !VlessCatalog.isIpv4(sni) && !sni.contains(':')
+            ) {
+                runCatching {
+                    val params = ss.sslParameters
+                    params.serverNames = listOf(SNIHostName(sni))
+                    ss.sslParameters = params
+                }
+            }
+            ss.startHandshake()
+            val tlsMs = maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt())
+            var autoPin = ""
+            if (node.security == "tls" && node.pinnedCertSha256.isBlank()) {
+                val chain = runCatching {
+                    ss.session?.peerCertificates?.filterIsInstance<X509Certificate>()?.toTypedArray()
+                }.getOrNull()
+                if (!chain.isNullOrEmpty()) {
+                    val systemValid = try {
+                        val tm = systemTrustManager
+                        if (tm != null) {
+                            tm.checkServerTrusted(chain, "RSA")
+                            HttpsURLConnection.getDefaultHostnameVerifier().verify(sni, ss.session)
+                        } else false
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!systemValid) {
+                        autoPin = runCatching {
+                            val digest = MessageDigest.getInstance("SHA-256").digest(chain[0].encoded)
+                            digest.joinToString("") { "%02x".format(it) }
+                        }.getOrDefault("")
+                    }
+                }
+            }
+            TlsSniProbeResult(tcpMs, true, tlsMs, autoPin)
+        } catch (e: SSLException) {
+            val msg = (e.message ?: "").lowercase()
+            if (tcpMs > 0 && msg.contains("alert")) {
+                TlsSniProbeResult(tcpMs, true, maxOf(1, ((System.nanoTime() - t0) / 1_000_000L).toInt()))
+            } else {
+                TlsSniProbeResult(tcpMs, false, -1)
+            }
+        } catch (_: Exception) {
+            TlsSniProbeResult(tcpMs, false, -1)
+        } finally {
+            try { sslSock?.close() } catch (_: Exception) {}
+            try { rawSock?.close() } catch (_: Exception) {}
+        }
     }
 
     fun downloadListsOnly(
@@ -209,7 +331,7 @@ object VlessSubscriptionTester {
             preferMobileReality = preferMobileReality,
             operator = scoringOp,
             maxPerEndpoint = 1,
-            maxTotal = 650,
+            maxTotal = 900,
             isMobileStrict = isMobileStrict
         )
         val tierBCandidates = prioritizeCandidatesForScan(
@@ -217,53 +339,78 @@ object VlessSubscriptionTester {
             preferMobileReality = preferMobileReality,
             operator = scoringOp,
             maxPerEndpoint = 1,
-            maxTotal = 300,
+            maxTotal = 400,
             isMobileStrict = isMobileStrict
         )
 
-        // Этап 1: Двухволновой TCP-пинг (сначала белые РФ-CIDR/SNI и профильные источники, потом общий пул)
-        val tcpWorking = Collections.synchronizedList(mutableListOf<VlessNode>())
+        // Этап 1: Двухволновой SNI-осведомлённый TLS ClientHello пре-фильтр (сразу отсеивает чёрные дыры ТСПУ и авто-захватывает SHA-256 сертификатов)
+        val tlsWorking = Collections.synchronizedList(mutableListOf<VlessNode>())
+        val tcpFallbackOnly = Collections.synchronizedList(mutableListOf<VlessNode>())
+        val tcpReachableCount = AtomicInteger(0)
+        val tlsAutoPinnedCount = AtomicInteger(0)
         val tcpDone = AtomicInteger(0)
         val tcpTotal = tierACandidates.size + tierBCandidates.size
-        val wave1Target = 180
-        val earlyTcpLimit = 240
-        onProgress?.invoke(3, 100, "Этап 1/2: TCP-пинг БС-ядра (${tierACandidates.size} из $tcpTotal)…")
+        val wave1Target = 96
+        val earlyTlsLimit = 120
+        onProgress?.invoke(3, 100, "Этап 1/2: TLS-фильтр БС (${tierACandidates.size} из $tcpTotal)…")
 
         val underNet = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
-        fun runTcpWave(wave: List<VlessNode>, limit: Int, timeoutSec: Long, label: String) {
-            if (wave.isEmpty() || cancelFlag.get() || tcpWorking.size >= limit) return
-            val tcpPool = Executors.newFixedThreadPool(24)
+        fun runTlsWave(wave: List<VlessNode>, limit: Int, timeoutSec: Long, label: String) {
+            if (wave.isEmpty() || cancelFlag.get() || tlsWorking.size >= limit) return
+            val pool = Executors.newFixedThreadPool(32)
             try {
                 val tasks = wave.map { cand ->
                     Callable {
-                        if (cancelFlag.get() || tcpWorking.size >= limit) return@Callable
-                        val tcpMs = probeTcpPing(underNet, cand.host, cand.port, timeoutMs = 1300)
-                        if (tcpMs > 0) {
-                            tcpWorking.add(cand.copy(tcpPingMs = tcpMs, lastCheckedMs = System.currentTimeMillis()))
+                        if (cancelFlag.get() || tlsWorking.size >= limit) return@Callable
+                        val probe = probeTlsSniForNode(underNet, cand, connectTimeoutMs = 1100, tlsTimeoutMs = 1500)
+                        if (probe.tcpMs > 0) {
+                            tcpReachableCount.incrementAndGet()
+                            if (probe.tlsOk) {
+                                val nextPin = if (probe.autoPinnedSha256.isNotEmpty()) {
+                                    tlsAutoPinnedCount.incrementAndGet()
+                                    probe.autoPinnedSha256
+                                } else cand.pinnedCertSha256
+                                tlsWorking.add(
+                                    cand.copy(
+                                        tcpPingMs = probe.tlsMs,
+                                        lastCheckedMs = System.currentTimeMillis(),
+                                        pinnedCertSha256 = nextPin
+                                    )
+                                )
+                            } else if (tcpFallbackOnly.size < 24) {
+                                tcpFallbackOnly.add(
+                                    cand.copy(tcpPingMs = probe.tcpMs, lastCheckedMs = System.currentTimeMillis())
+                                )
+                            }
                         }
                         val d = tcpDone.incrementAndGet()
-                        if (d % 16 == 0 || d == tcpTotal || tcpWorking.size >= limit) {
+                        if (d % 16 == 0 || d == tcpTotal || tlsWorking.size >= limit) {
                             val pct = 3 + (d * 40 / maxOf(1, tcpTotal))
-                            onProgress?.invoke(pct.coerceAtMost(44), 100, "$label: $d/$tcpTotal · откликнулось: ${tcpWorking.size}")
+                            onProgress?.invoke(
+                                pct.coerceAtMost(44),
+                                100,
+                                "$label: $d/$tcpTotal · пробило TLS: ${tlsWorking.size} (TCP: ${tcpReachableCount.get()})"
+                            )
                         }
                     }
                 }
-                tcpPool.invokeAll(tasks, timeoutSec, TimeUnit.SECONDS)
+                pool.invokeAll(tasks, timeoutSec, TimeUnit.SECONDS)
             } finally {
-                tcpPool.shutdownNow()
+                pool.shutdownNow()
             }
         }
 
-        runTcpWave(tierACandidates, wave1Target, 22L, "TCP-пинг БС-ядра")
-        if (tcpWorking.size < earlyTcpLimit && !cancelFlag.get()) {
-            runTcpWave(tierBCandidates, earlyTcpLimit, 12L, "TCP-пинг резерва")
+        runTlsWave(tierACandidates, wave1Target, 32L, "TLS-фильтр БС-ядра")
+        if (tlsWorking.size < earlyTlsLimit && !cancelFlag.get()) {
+            runTlsWave(tierBCandidates, earlyTlsLimit, 16L, "TLS-фильтр резерва")
         }
 
-        if (tcpWorking.isEmpty() || cancelFlag.get()) {
-            return VlessScanSummary(deduped.size, deduped.size, 0, emptyList(), false, 0, 0, System.currentTimeMillis() - tStart)
+        val stage1Winners = if (tlsWorking.isNotEmpty()) tlsWorking else tcpFallbackOnly.take(24)
+        if (stage1Winners.isEmpty() || cancelFlag.get()) {
+            return VlessScanSummary(deduped.size, deduped.size, tcpReachableCount.get(), emptyList(), false, 0, 0, System.currentTimeMillis() - tStart)
         }
 
-        val tcpSorted = tcpWorking.sortedWith(
+        val tcpSorted = stage1Winners.sortedWith(
             compareByDescending<VlessNode> {
                 val sni = it.sni.ifBlank { it.hostHeader }
                 WhitelistCidrCache.isWhitelistedIp(it.host) &&
@@ -296,6 +443,7 @@ object VlessSubscriptionTester {
         val failTlsReset = AtomicInteger(0)
         val failTlsTimeout = AtomicInteger(0)
         val failHttp = AtomicInteger(0)
+        val runtimeLogBudget = AtomicInteger(5)
         // Гарантируем квоту для XHTTP/WS/HTTPUpgrade и VLESS Encryption (на БС Yota/МегаФон 2026 голый RAW+Reality часто режется ТСПУ)
         val xhttpAndAlt = tcpSorted.filter {
             it.network == "xhttp" || it.network == "splithttp" || it.network == "ws" || it.network == "httpupgrade" ||
@@ -305,12 +453,12 @@ object VlessSubscriptionTester {
             it.network == "xhttp" || it.network == "splithttp" || it.network == "ws" || it.network == "httpupgrade" ||
                 VlessCatalog.isVlessEncryptionValue(it.encryption)
         }
-        val toVerify = buildList(240) {
+        val toVerify = buildList(120) {
             var iA = 0
             var iB = 0
-            while (size < 240 && (iA < xhttpAndAlt.size || iB < rawRealityAndOther.size)) {
+            while (size < 120 && (iA < xhttpAndAlt.size || iB < rawRealityAndOther.size)) {
                 if (iA < xhttpAndAlt.size) add(xhttpAndAlt[iA++])
-                if (size < 240 && iB < rawRealityAndOther.size) add(rawRealityAndOther[iB++])
+                if (size < 120 && iB < rawRealityAndOther.size) add(rawRealityAndOther[iB++])
             }
         }
         val batchSize = 12
@@ -338,7 +486,8 @@ object VlessSubscriptionTester {
                 failTlsResetCounter = failTlsReset,
                 failTlsTimeoutCounter = failTlsTimeout,
                 failHttpCounter = failHttp,
-                verifiedTransport = curTransport
+                verifiedTransport = curTransport,
+                runtimeLogBudget = runtimeLogBudget
             )
             for (res in testedBatch) {
                 if (res.isRealVerified() && res.hasRealData()) realWorking.add(res)
@@ -362,21 +511,21 @@ object VlessSubscriptionTester {
         val elapsed = System.currentTimeMillis() - tStart
         AppSettings.logI(
             "VLESS_TEST",
-            "Проверка локального кэша завершена за ${elapsed / 1000}с: op=${scoringOp.code}, кэш=${deduped.size}, tierA=${tierACandidates.size}, tierB=${tierBCandidates.size}, TCP=${tcpSorted.size}, Xray OK=${realWorking.size}, 16КБ✖=${failedPayload16k.get()}, RU✖=${excludedRuExit.get()}, batchErr=${xrayBatchErr.get()}, fail(socks=${failSocks.get()}, tlsRst=${failTlsReset.get()}, tlsTmo=${failTlsTimeout.get()}, http=${failHttp.get()}), в резерве=${resultPool.size}"
+            "Проверка локального кэша завершена за ${elapsed / 1000}с: op=${scoringOp.code}, кэш=${deduped.size}, tierA=${tierACandidates.size}, tierB=${tierBCandidates.size}, TCP=${tcpReachableCount.get()}, TLS_OK=${tlsWorking.size}, autoPin=${tlsAutoPinnedCount.get()}, Xray OK=${realWorking.size}, 16КБ✖=${failedPayload16k.get()}, RU✖=${excludedRuExit.get()}, batchErr=${xrayBatchErr.get()}, fail(socks=${failSocks.get()}, tlsRst=${failTlsReset.get()}, tlsTmo=${failTlsTimeout.get()}, http=${failHttp.get()}), в резерве=${resultPool.size}"
         )
         onProgress?.invoke(
             100,
             100,
             if (realWorking.isNotEmpty()) {
-                "✓ Готово: ${resultPool.size} живых узлов (>16КБ✓) из ${tcpSorted.size} TCP"
+                "✓ Готово: ${resultPool.size} живых (>16КБ✓) · TLS: ${tlsWorking.size} (autoPin: ${tlsAutoPinnedCount.get()})"
             } else {
-                "✖ Xray-тест: 0 живых из ${tcpSorted.size} TCP (TCP-призраки и 16КБ-обрывы отсеяны)"
+                "✖ Xray-тест: 0 живых (TCP: ${tcpReachableCount.get()}, TLS: ${tlsWorking.size}, autoPin: ${tlsAutoPinnedCount.get()})"
             }
         )
         return VlessScanSummary(
             downloadedRaw = deduped.size,
             deduplicated = deduped.size,
-            tcpReachable = tcpSorted.size,
+            tcpReachable = tlsWorking.size.takeIf { it > 0 } ?: tcpReachableCount.get(),
             workingNodes = resultPool,
             usedXrayRealTest = true,
             succeededSources = 0,
@@ -600,7 +749,8 @@ object VlessSubscriptionTester {
         failTlsResetCounter: AtomicInteger,
         failTlsTimeoutCounter: AtomicInteger,
         failHttpCounter: AtomicInteger,
-        verifiedTransport: String = ""
+        verifiedTransport: String = "",
+        runtimeLogBudget: AtomicInteger = AtomicInteger(0)
     ): List<VlessNode> {
         if (batch.isEmpty()) return emptyList()
         val cfgFile = File(context.cacheDir, "xray_batch_test.json")
@@ -616,6 +766,7 @@ object VlessSubscriptionTester {
         while (activeBatch.isNotEmpty() && !cancelFlag.get()) {
             var proc: Process? = null
             val errTail = Collections.synchronizedList(mutableListOf<String>())
+            val runtimeErrs = Collections.synchronizedList(mutableListOf<String>())
             var shouldRetryWithoutBad = false
             try {
                 cfgFile.writeText(
@@ -646,6 +797,18 @@ object VlessSubscriptionTester {
                                     ln.contains("invalid", ignoreCase = true)
                                 ) {
                                     if (errTail.size < 6) errTail.add(ln.take(500))
+                                }
+                                if (!ln.startsWith("Xray 26.") && !ln.contains("Reading config") &&
+                                    (ln.contains("failed", ignoreCase = true) ||
+                                        ln.contains("rejected", ignoreCase = true) ||
+                                        ln.contains("error", ignoreCase = true) ||
+                                        ln.contains("x509", ignoreCase = true) ||
+                                        ln.contains("timeout", ignoreCase = true) ||
+                                        ln.contains("reset", ignoreCase = true) ||
+                                        ln.contains("EOF", ignoreCase = true) ||
+                                        ln.contains("closed", ignoreCase = true))
+                                ) {
+                                    if (runtimeErrs.size < 6) runtimeErrs.add(ln.take(260))
                                 }
                             }
                         }
@@ -714,6 +877,12 @@ object VlessSubscriptionTester {
                     ex.invokeAll(tasks, 26, TimeUnit.SECONDS)
                 } finally {
                     ex.shutdownNow()
+                }
+                if (results.isEmpty() && !cancelFlag.get() && runtimeErrs.isNotEmpty() && runtimeLogBudget.getAndDecrement() > 0) {
+                    AppSettings.logW(
+                        "VLESS_XRAY",
+                        "Батч OK=0 (${activeBatch.size} узл.): ${runtimeErrs.distinct().take(2).joinToString(" | ")}"
+                    )
                 }
                 return results.toList()
             } catch (e: Exception) {

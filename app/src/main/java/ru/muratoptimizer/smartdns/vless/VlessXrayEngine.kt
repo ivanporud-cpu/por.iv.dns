@@ -205,8 +205,8 @@ class VlessXrayEngine(
         var launched = false
         var lastErr = "Живые узлы VLESS не найдены (TCP-призраки отсеяны)"
 
-        // 1. Быстрый старт предпочтительного узла: TCP -> Xray -> жёсткая проверка TLS/trace + payload >16КБ
-        val prefNode = reservePool[startIdx]
+        // 1. Быстрый старт предпочтительного узла: TLS/SNI пре-проверка (+ auto-pcs) -> Xray -> проверка TLS/trace + payload >16КБ
+        var prefNode = reservePool[startIdx]
         val skipWifiOnlyOnMobile = isMobileStrict &&
             prefNode.verifiedNet.equals("WIFI", ignoreCase = true) &&
             !isMobileFriendly(prefNode) &&
@@ -216,21 +216,34 @@ class VlessXrayEngine(
                 "VLESS",
                 "Пропуск Wi-Fi узла #${startIdx + 1} (${prefNode.host}, sni=${prefNode.sni}) на строгом БС — ищу РФ-CIDR/SNI узел"
             )
-        } else if (quickTcpCheck(prefNode.host, prefNode.port, 1100) > 0 && running.get()) {
-            val (ok, err) = launchXrayForNode(bin, prefNode, startIdx)
-            if (ok && running.get()) {
-                val h = probeTunnelHealth(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, 3800, checkGeminiAndData = true)
-                if (h.ok && h.dataOk) {
-                    applyHealth(h)
-                    launched = true
-                    publishState(formatActiveBanner(startIdx, prefNode, h))
-                } else {
-                    AppSettings.logW("VLESS", "Узел #${startIdx + 1} (${prefNode.host}:${prefNode.port}) отсеян: ok=${h.ok}, data16k=${h.dataOk}")
-                    failedCooldownUntil[prefNode.id] = System.currentTimeMillis() + 90_000L
-                    killCurrentProcess()
+        } else {
+            val prefProbeOk = if (prefNode.security == "tls" && prefNode.pinnedCertSha256.isBlank()) {
+                val underNet = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
+                val probe = VlessSubscriptionTester.probeTlsSniForNode(underNet, prefNode, connectTimeoutMs = 1100, tlsTimeoutMs = 1500)
+                if (probe.tlsOk && probe.autoPinnedSha256.isNotEmpty()) {
+                    prefNode = prefNode.copy(pinnedCertSha256 = probe.autoPinnedSha256)
+                    runCatching { reservePool[startIdx] = prefNode }
                 }
+                probe.tlsOk
             } else {
-                lastErr = err
+                quickTcpCheck(prefNode.host, prefNode.port, 1100) > 0
+            }
+            if (prefProbeOk && running.get()) {
+                val (ok, err) = launchXrayForNode(bin, prefNode, startIdx)
+                if (ok && running.get()) {
+                    val h = probeTunnelHealth(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, 3800, checkGeminiAndData = true)
+                    if (h.ok && h.dataOk) {
+                        applyHealth(h)
+                        launched = true
+                        publishState(formatActiveBanner(startIdx, prefNode, h))
+                    } else {
+                        AppSettings.logW("VLESS", "Узел #${startIdx + 1} (${prefNode.host}:${prefNode.port}) отсеян: ok=${h.ok}, data16k=${h.dataOk}")
+                        failedCooldownUntil[prefNode.id] = System.currentTimeMillis() + 90_000L
+                        killCurrentProcess()
+                    }
+                } else {
+                    lastErr = err
+                }
             }
         }
 
@@ -810,23 +823,33 @@ class VlessXrayEngine(
         chunkSize: Int = 48
     ): List<Int> {
         val found = ArrayList<Int>()
+        val tcpFallback = Collections.synchronizedList(mutableListOf<Int>())
+        val underNet = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
         var offset = 0
         while (offset < orderedIndices.size && found.size < maxToReturn && running.get()) {
             val end = minOf(offset + chunkSize, orderedIndices.size)
             val chunk = orderedIndices.subList(offset, end)
             val hits = Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
-            val ex = Executors.newFixedThreadPool(minOf(16, chunk.size))
+            val ex = Executors.newFixedThreadPool(minOf(24, chunk.size))
             try {
                 val tasks = chunk.mapIndexed { posInChunk, poolIdx ->
                     Callable {
                         if (!running.get()) return@Callable
                         val n = reservePool.getOrNull(poolIdx) ?: return@Callable
-                        if (quickTcpCheck(n.host, n.port, 1100) > 0) {
-                            hits.add(posInChunk to poolIdx)
+                        val res = VlessSubscriptionTester.probeTlsSniForNode(underNet, n, connectTimeoutMs = 1100, tlsTimeoutMs = 1500)
+                        if (res.tcpMs > 0) {
+                            if (res.tlsOk) {
+                                if (res.autoPinnedSha256.isNotEmpty() && n.pinnedCertSha256.isBlank()) {
+                                    runCatching { reservePool[poolIdx] = n.copy(pinnedCertSha256 = res.autoPinnedSha256) }
+                                }
+                                hits.add(posInChunk to poolIdx)
+                            } else if (tcpFallback.size < 12) {
+                                tcpFallback.add(poolIdx)
+                            }
                         }
                     }
                 }
-                ex.invokeAll(tasks, 3500L, TimeUnit.MILLISECONDS)
+                ex.invokeAll(tasks, 4500L, TimeUnit.MILLISECONDS)
             } finally {
                 ex.shutdownNow()
             }
@@ -836,7 +859,7 @@ class VlessXrayEngine(
             }
             offset = end
         }
-        return found
+        return if (found.isNotEmpty()) found else tcpFallback.take(12)
     }
 
     private fun waitForPortClosed(port: Int, maxWaitMs: Long) {
