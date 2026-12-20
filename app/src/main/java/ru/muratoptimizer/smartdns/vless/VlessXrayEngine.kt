@@ -170,7 +170,25 @@ class VlessXrayEngine(
             return false to msg
         }
 
-        val verifiedFirst = validNodes.filter { it.isRealVerified() } + validNodes.filterNot { it.isRealVerified() }
+        val scoringOp = MobileOperatorProfile.resolveScoringProfile(context, AppSettings.load(context).vlessOperatorCode)
+        val curTransport = WifiProfileMonitor.queryCurrentNetwork(context).transportKey()
+        val isMobileStrict = curTransport == "MOBILE" && scoringOp.preferRussianCidr
+        fun isMobileFriendly(n: VlessNode): Boolean {
+            val sni = n.sni.ifBlank { n.hostHeader }
+            return n.isVerifiedForMobile() ||
+                WhitelistCidrCache.isWhitelistedIp(n.host) ||
+                MobileOperatorProfile.matchesOperatorSni(sni, scoringOp) ||
+                WhitelistCidrCache.isWhitelistedSni(sni)
+        }
+        val verifiedFirst = if (isMobileStrict) {
+            validNodes.sortedWith(
+                compareByDescending<VlessNode> { it.isVerifiedForMobile() }
+                    .thenByDescending { isMobileFriendly(it) }
+                    .thenByDescending { it.isRealVerified() }
+            )
+        } else {
+            validNodes.filter { it.isRealVerified() } + validNodes.filterNot { it.isRealVerified() }
+        }
         reservePool.clear()
         reservePool.addAll(verifiedFirst)
         failedCooldownUntil.clear()
@@ -189,7 +207,16 @@ class VlessXrayEngine(
 
         // 1. Быстрый старт предпочтительного узла: TCP -> Xray -> жёсткая проверка TLS/trace + payload >16КБ
         val prefNode = reservePool[startIdx]
-        if (quickTcpCheck(prefNode.host, prefNode.port, 1100) > 0 && running.get()) {
+        val skipWifiOnlyOnMobile = isMobileStrict &&
+            prefNode.verifiedNet.equals("WIFI", ignoreCase = true) &&
+            !isMobileFriendly(prefNode) &&
+            reservePool.any { isMobileFriendly(it) }
+        if (skipWifiOnlyOnMobile) {
+            AppSettings.logI(
+                "VLESS",
+                "Пропуск Wi-Fi узла #${startIdx + 1} (${prefNode.host}, sni=${prefNode.sni}) на строгом БС — ищу РФ-CIDR/SNI узел"
+            )
+        } else if (quickTcpCheck(prefNode.host, prefNode.port, 1100) > 0 && running.get()) {
             val (ok, err) = launchXrayForNode(bin, prefNode, startIdx)
             if (ok && running.get()) {
                 val h = probeTunnelHealth(VlessCatalog.LOCAL_VLESS_SOCKS_PORT, 3800, checkGeminiAndData = true)
@@ -216,9 +243,8 @@ class VlessXrayEngine(
                     if (idx != startIdx || reservePool.size == 1) add(idx)
                 }
             }
-            val scoringOp = MobileOperatorProfile.resolveScoringProfile(context, AppSettings.load(context).vlessOperatorCode)
-            val prioritizedOrder = allOrdered.sortedWith(
-                compareByDescending<Int> { reservePool[it].isRealVerified() }
+            val rawPrioritized = allOrdered.sortedWith(
+                compareByDescending<Int> { reservePool[it].isVerifiedForMobile() }
                     .thenByDescending {
                         val n = reservePool[it]
                         val sni = n.sni.ifBlank { n.hostHeader }
@@ -232,10 +258,24 @@ class VlessXrayEngine(
                         val sni = n.sni.ifBlank { n.hostHeader }
                         MobileOperatorProfile.matchesOperatorSni(sni, scoringOp) || WhitelistCidrCache.isWhitelistedSni(sni)
                     }
+                    .thenByDescending { reservePool[it].isRealVerified() }
                     .thenBy { reservePool[it].network == "grpc" }
                     .thenBy { reservePool[it].security == "reality" && reservePool[it].shortId.isEmpty() }
                     .thenBy { reservePool[it].tier.rank }
             )
+            // 1 слот на host:port в первом проходе, чтобы 36 проверок покрывали 36 разных серверов
+            val seenEp = HashSet<String>()
+            val primaryDistinct = ArrayList<Int>(rawPrioritized.size)
+            val secondaryDupes = ArrayList<Int>()
+            for (idx in rawPrioritized) {
+                val n = reservePool[idx]
+                if (seenEp.add("${n.host}:${n.port}")) {
+                    primaryDistinct.add(idx)
+                } else {
+                    secondaryDupes.add(idx)
+                }
+            }
+            val prioritizedOrder = primaryDistinct + secondaryDupes
             val tcpLive = findTcpReachableIndices(prioritizedOrder, maxToReturn = 36, chunkSize = 48)
             val batchWinner = if (tcpLive.isNotEmpty() && running.get()) findFirstRealWorkingByBatch(bin, tcpLive) else null
             if (batchWinner != null && running.get()) {

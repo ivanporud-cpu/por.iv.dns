@@ -15,7 +15,11 @@ object VlessCatalog {
         "zieng2_hub_mos",
         "zieng2_codeberg",
         "zieng2_gitlab",
+        "zieng2_lite",
+        "zieng2_gitverse_lite",
         "igareck_white_sni",
+        "igareck_wl_cidr_yandex",
+        "igareck_wl_mobile_yandex",
         "byewhitelists2",
         "hardvpn_wl_all"
     )
@@ -30,28 +34,12 @@ object VlessCatalog {
             operators = emptySet()
         ),
         VlessSubSource(
-            id = "zieng2_gitverse_lite",
-            name = "zieng2/wl — list_lite gitverse.ru (РФ зеркало)",
-            url = "https://gitverse.ru/api/repos/zieng2/wl/raw/branch/master/list_lite.txt",
-            category = "Белые списки (РФ зеркало)",
-            enabled = true,
-            operators = setOf("mts", "tele2", "yota", "megafon", "beeline")
-        ),
-        VlessSubSource(
             id = "zieng2_github",
             name = "zieng2/wl — vless_universal (GitHub)",
             url = "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
             category = "Белые списки",
             enabled = true,
             operators = emptySet()
-        ),
-        VlessSubSource(
-            id = "zieng2_lite",
-            name = "zieng2/wl — vless_lite (лёгкий БС: МТС/Т2/Yota/МегаФон/Билайн)",
-            url = "https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt",
-            category = "Белые списки",
-            enabled = true,
-            operators = setOf("mts", "tele2", "yota", "megafon", "beeline")
         ),
         VlessSubSource(
             id = "igareck_wl_cidr_checked",
@@ -74,22 +62,6 @@ object VlessCatalog {
             name = "igareck — VLESS Reality White-Lists Mobile РФ",
             url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
             category = "Reality БС Mobile",
-            enabled = true,
-            operators = emptySet()
-        ),
-        VlessSubSource(
-            id = "igareck_wl_cidr_yandex",
-            name = "igareck — WHITE-CIDR-RU-checked (Яндекс зеркало для БС)",
-            url = "https://translate.yandex.ru/translate?url=https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/WHITE-CIDR-RU-checked.txt&lang=de-de",
-            category = "CIDR РФ (БС зеркало)",
-            enabled = true,
-            operators = emptySet()
-        ),
-        VlessSubSource(
-            id = "igareck_wl_mobile_yandex",
-            name = "igareck — Reality Mobile РФ (Яндекс зеркало для БС)",
-            url = "https://translate.yandex.ru/translate?url=https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/Vless-Reality-White-Lists-Rus-Mobile.txt&lang=de-de",
-            category = "Reality БС (зеркало)",
             enabled = true,
             operators = emptySet()
         ),
@@ -180,6 +152,46 @@ object VlessCatalog {
             category = "Reality БС / LTE",
             enabled = true,
             operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "hardvpn_wl_best",
+            name = "HardVPN — vpn-lte best_keys (Топ БС/LTE)",
+            url = "https://raw.githubusercontent.com/ksenkovsolo/HardVPN-bypass-WhiteLists-/main/vpn-lte/best_keys.txt",
+            category = "Reality БС / LTE",
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "pulseproxy_30",
+            name = "PulseProxy — 30.txt (БС РФ / GCore XHTTP + pcs)",
+            url = "https://raw.githubusercontent.com/pie-with-jam/PulseProxy/main/githubmirror/30.txt",
+            category = "Белые списки / XHTTP",
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "aviamasters_ru",
+            name = "aviamastersgh — ru_configs (РФ БС)",
+            url = "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt",
+            category = "Белые списки РФ",
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "aetris_wl_lite",
+            name = "AetrisVPN — white-list-lite (почасовое БС)",
+            url = "https://raw.githubusercontent.com/flaafix/AetrisVPN-white-list-lite/main/AetrisVPN.txt",
+            category = "Белые списки",
+            enabled = true,
+            operators = emptySet()
+        ),
+        VlessSubSource(
+            id = "sabkivpn_sub",
+            name = "Sabkivpnfree — агрегатор БС РФ (LTE)",
+            url = "https://raw.githubusercontent.com/kilib1k/Sabkivpnfree/main/subscription.txt",
+            category = "Белые списки / LTE",
+            enabled = true,
+            operators = emptySet()
         )
     )
 
@@ -232,6 +244,7 @@ object VlessCatalog {
 
     private val VALID_REALITY_PBK = Regex("^[A-Za-z0-9_+/=-]{42,45}$")
     private val VALID_HEX = Regex("^[0-9a-fA-F]+$")
+    private val VALID_SHA256_HEX = Regex("^[0-9a-fA-F]{64}$")
     private val VALID_UUID = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
     private val VALID_INT_OR_RANGE = Regex("^\\d+(-\\d+)?$")
     private val VALID_RANGE_ONLY = Regex("^\\d+-\\d+$")
@@ -292,6 +305,15 @@ object VlessCatalog {
         if (clean.length > 16 || !VALID_HEX.matches(clean)) return null
         val padded = if (clean.length % 2 == 1) "${clean}0" else clean
         return padded.lowercase()
+    }
+
+    fun normalizePinnedSha256Csv(raw: String): String {
+        if (raw.isBlank()) return ""
+        return raw.split(',')
+            .map { it.trim().replace(":", "").lowercase() }
+            .filter { VALID_SHA256_HEX.matches(it) }
+            .distinct()
+            .joinToString(",")
     }
 
     fun isVlessEncryptionValue(enc: String): Boolean {
@@ -400,7 +422,7 @@ object VlessCatalog {
             val sid = if (security == "reality") (normalizeShortId(rawSid) ?: return null) else rawSid
             val decodedSpx = urlDecodeMulti(params["spx"] ?: params["spiderX"] ?: "")
             val spx = if (decodedSpx.isBlank() || decodedSpx.contains("%25") || !decodedSpx.startsWith("/")) "/" else decodedSpx
-            val alpn = (params["alpn"] ?: "").trim()
+            val alpn = urlDecodeMulti(params["alpn"] ?: "").trim()
             val rawPath = urlDecodeMulti(params["path"] ?: params["serviceName"] ?: "")
             val path = if (rawPath.isNotEmpty() && network in setOf("xhttp", "ws", "httpupgrade") && !rawPath.startsWith("/")) {
                 "/$rawPath"
@@ -409,8 +431,9 @@ object VlessCatalog {
             }
             val hostHeader = (params["host"] ?: "").trim()
             val mode = (params["mode"] ?: "").trim()
-            val rawExtra = (params["extra"] ?: "").trim()
+            val rawExtra = urlDecodeMulti(params["extra"] ?: "").trim()
             val extraJson = if (!rawExtra.equals("null", ignoreCase = true) && rawExtra.startsWith("{") && rawExtra.endsWith("}")) rawExtra else ""
+            val pcs = normalizePinnedSha256Csv(params["pcs"] ?: params["pinnedPeerCertSha256"] ?: params["pinSHA256"] ?: "")
 
             if (security == "reality" && !VALID_REALITY_PBK.matches(pbk)) return null
 
@@ -441,7 +464,8 @@ object VlessCatalog {
                 extraJson = extraJson,
                 sourceName = sourceName,
                 tier = tier,
-                score = tier.scoreBonus
+                score = tier.scoreBonus,
+                pinnedCertSha256 = pcs
             )
         } catch (_: Exception) {
             return null
@@ -1167,7 +1191,10 @@ object VlessCatalog {
         } else if (node.security == "tls") {
             // В Xray-core 26.2.6+ флаг allowInsecure жёстко удалён (с 2026-06-01 вызывает фатальную ошибку загрузки конфига).
             // Вместо него используем поддерживаемые Xray 26 поля pinnedPeerCertSha256 (pcs) и verifyPeerCertByName (vcn).
-            val pcs = (rawQueryParams["pcs"] ?: rawQueryParams["pinnedPeerCertSha256"] ?: rawQueryParams["pinSHA256"] ?: "").trim()
+            val pcs = normalizePinnedSha256Csv(
+                (rawQueryParams["pcs"] ?: rawQueryParams["pinnedPeerCertSha256"] ?: rawQueryParams["pinSHA256"] ?: "")
+                    .ifBlank { node.pinnedCertSha256 }
+            )
             val vcn = (rawQueryParams["vcn"] ?: rawQueryParams["verifyPeerCertByName"] ?: "").trim()
             val tls = JSONObject().apply {
                 put("serverName", effectiveSni)
@@ -1200,7 +1227,17 @@ object VlessCatalog {
                         }
                     )
                 }
-                sanitizeXhttpExtra(node.extraJson)?.let { xh.put("extra", it) }
+                val extraObj = sanitizeXhttpExtra(node.extraJson) ?: JSONObject()
+                if (!extraObj.has("xmux")) {
+                    extraObj.put(
+                        "xmux",
+                        JSONObject().apply {
+                            put("maxConcurrency", "16-32")
+                            put("cMaxReuseTimes", "64-128")
+                        }
+                    )
+                }
+                xh.put("extra", extraObj)
                 ss.put("xhttpSettings", xh)
             }
             "ws" -> {
@@ -1363,7 +1400,7 @@ object VlessCatalog {
         return if (clean.length() > 0) clean else null
     }
 
-    private fun urlDecodeMulti(s: String, maxPasses: Int = 4): String {
+    private fun urlDecodeMulti(s: String, maxPasses: Int = 16): String {
         var cur = s
         for (i in 0 until maxPasses) {
             if (!cur.contains('%')) break

@@ -202,6 +202,12 @@ object WhitelistCidrCache {
     fun getCidrCount(): Int = cidrs.size
     fun getSniCount(): Int = whiteSnis.size
 
+    fun clearInMemory() {
+        cidrs = emptyList()
+        whiteSnis = emptySet()
+        loadedFromDisk = false
+    }
+
     fun ensureLoaded(context: Context) {
         if (loadedFromDisk) return
         loadedFromDisk = true

@@ -177,6 +177,8 @@ object VlessSubscriptionTester {
         val existingReserve = AppSettings.loadVlessPool(context)
 
         val scoringOp = MobileOperatorProfile.resolveScoringProfile(context, operator.code)
+        val curTransport = WifiProfileMonitor.queryCurrentNetwork(context).transportKey()
+        val isMobileStrict = curTransport == "MOBILE" && scoringOp.preferRussianCidr
         val mergedMap = LinkedHashMap<String, VlessNode>()
         for (n in existingReserve) {
             if (!VlessCatalog.isValidForXray26(n)) continue
@@ -196,7 +198,7 @@ object VlessSubscriptionTester {
         val priorityNodes = ArrayList<VlessNode>()
         val genericNodes = ArrayList<VlessNode>()
         for (n in deduped) {
-            if (isWhitelistPriorityNode(n, scoringOp)) {
+            if (isWhitelistPriorityNode(n, scoringOp, isMobileStrict)) {
                 priorityNodes.add(n)
             } else {
                 genericNodes.add(n)
@@ -207,14 +209,16 @@ object VlessSubscriptionTester {
             preferMobileReality = preferMobileReality,
             operator = scoringOp,
             maxPerEndpoint = 1,
-            maxTotal = 650
+            maxTotal = 650,
+            isMobileStrict = isMobileStrict
         )
         val tierBCandidates = prioritizeCandidatesForScan(
             nodes = genericNodes,
             preferMobileReality = preferMobileReality,
             operator = scoringOp,
             maxPerEndpoint = 1,
-            maxTotal = 300
+            maxTotal = 300,
+            isMobileStrict = isMobileStrict
         )
 
         // Этап 1: Двухволновой TCP-пинг (сначала белые РФ-CIDR/SNI и профильные источники, потом общий пул)
@@ -333,7 +337,8 @@ object VlessSubscriptionTester {
                 failSocksCounter = failSocks,
                 failTlsResetCounter = failTlsReset,
                 failTlsTimeoutCounter = failTlsTimeout,
-                failHttpCounter = failHttp
+                failHttpCounter = failHttp,
+                verifiedTransport = curTransport
             )
             for (res in testedBatch) {
                 if (res.isRealVerified() && res.hasRealData()) realWorking.add(res)
@@ -489,9 +494,14 @@ object VlessSubscriptionTester {
         return null
     }
 
-    private fun isWhitelistPriorityNode(node: VlessNode, operator: MobileOperatorProfile): Boolean {
+    private fun isWhitelistPriorityNode(
+        node: VlessNode,
+        operator: MobileOperatorProfile,
+        isMobileStrict: Boolean = false
+    ): Boolean {
         val effSni = node.sni.ifBlank { node.hostHeader }
-        return node.isRealVerified() ||
+        val verifiedMatch = if (isMobileStrict) node.isVerifiedForMobile() else node.isRealVerified()
+        return verifiedMatch ||
             node.isCuratedWhitelistSource() ||
             WhitelistCidrCache.isWhitelistedIp(node.host) ||
             MobileOperatorProfile.matchesOperatorSni(effSni, operator) ||
@@ -503,10 +513,11 @@ object VlessSubscriptionTester {
         preferMobileReality: Boolean,
         operator: MobileOperatorProfile,
         maxPerEndpoint: Int,
-        maxTotal: Int
+        maxTotal: Int,
+        isMobileStrict: Boolean = false
     ): List<VlessNode> {
         val sorted = nodes.sortedWith(
-            compareByDescending<VlessNode> { it.isRealVerified() }
+            compareByDescending<VlessNode> { if (isMobileStrict) it.isVerifiedForMobile() else it.isRealVerified() }
                 .thenByDescending {
                     val sni = it.sni.ifBlank { it.hostHeader }
                     WhitelistCidrCache.isWhitelistedIp(it.host) &&
@@ -518,6 +529,7 @@ object VlessSubscriptionTester {
                     val sni = it.sni.ifBlank { it.hostHeader }
                     MobileOperatorProfile.matchesOperatorSni(sni, operator) || WhitelistCidrCache.isWhitelistedSni(sni)
                 }
+                .thenByDescending { it.isRealVerified() }
                 .thenByDescending { VlessCatalog.computeScore(it, preferMobileReality, operator) }
                 .thenBy { if (preferMobileReality) it.tier.rank else 0 }
         )
@@ -587,7 +599,8 @@ object VlessSubscriptionTester {
         failSocksCounter: AtomicInteger,
         failTlsResetCounter: AtomicInteger,
         failTlsTimeoutCounter: AtomicInteger,
-        failHttpCounter: AtomicInteger
+        failHttpCounter: AtomicInteger,
+        verifiedTransport: String = ""
     ): List<VlessNode> {
         if (batch.isEmpty()) return emptyList()
         val cfgFile = File(context.cacheDir, "xray_batch_test.json")
@@ -692,7 +705,8 @@ object VlessSubscriptionTester {
                                 failSocksCounter = failSocksCounter,
                                 failTlsResetCounter = failTlsResetCounter,
                                 failTlsTimeoutCounter = failTlsTimeoutCounter,
-                                failHttpCounter = failHttpCounter
+                                failHttpCounter = failHttpCounter,
+                                verifiedTransport = verifiedTransport
                             )
                             if (tested.ok && tested.dataVerified) results.add(tested)
                         }
@@ -734,7 +748,8 @@ object VlessSubscriptionTester {
         failSocksCounter: AtomicInteger,
         failTlsResetCounter: AtomicInteger,
         failTlsTimeoutCounter: AtomicInteger,
-        failHttpCounter: AtomicInteger
+        failHttpCounter: AtomicInteger,
+        verifiedTransport: String = ""
     ): VlessNode {
         // 1. Базовая проверка Reality/TLS handshake + страна выхода через cloudflare.com/cdn-cgi/trace
         val (tracePing, exitCc, traceFail) = probeCloudflareTraceViaSocks5(localSocksPort, timeoutMs = 3800)
@@ -808,7 +823,8 @@ object VlessSubscriptionTester {
             lastCheckedMs = System.currentTimeMillis(),
             geminiOk = geminiOk,
             dataVerified = true,
-            exitCountry = exitCc
+            exitCountry = exitCc,
+            verifiedNet = verifiedTransport
         )
         return updated.copy(score = VlessCatalog.computeScore(updated, preferMobileReality, operator))
     }
