@@ -1,6 +1,8 @@
 package ru.muratoptimizer.smartdns.mirage
 
 import android.app.Activity
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -81,7 +83,7 @@ object MirageConfigDialog {
                 setText(initial)
                 setTextColor(Color.parseColor("#F1F5F9"))
                 setHintTextColor(Color.parseColor("#64748B"))
-                textSize = 13f
+                textSize = 12.6f
                 isFocusable = true
                 setSingleLine(true)
                 inputType = when {
@@ -90,7 +92,7 @@ object MirageConfigDialog {
                     isSecret -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                     else -> InputType.TYPE_CLASS_TEXT
                 }
-                setPadding(dp(10), dp(8), dp(10), dp(8))
+                setPadding(dp(9), dp(7), dp(9), dp(7))
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor("#1E293B"))
                     cornerRadius = dp(8).toFloat()
@@ -99,22 +101,22 @@ object MirageConfigDialog {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(8) }
+                ).apply { bottomMargin = dp(6) }
             }
         }
 
-        // --- Переключатель транспорта: VK / Яндекс Диск ---
+        // --- Переключатель транспорта: Quad-VK / Яндекс Диск ---
         val modeRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
+            ).apply { bottomMargin = dp(8) }
         }
         val btnModeVk = TextView(activity).apply {
-            text = "⚡ VK Гибрид"
+            text = "⚡ Quad-VK (4 гр.)"
             gravity = Gravity.CENTER
-            textSize = 12.8f
+            textSize = 12.6f
             setTypeface(null, Typeface.BOLD)
             setPadding(dp(8), dp(9), dp(8), dp(9))
             isFocusable = true
@@ -126,7 +128,7 @@ object MirageConfigDialog {
         val btnModeDisk = TextView(activity).apply {
             text = "☁ Яндекс Диск"
             gravity = Gravity.CENTER
-            textSize = 12.8f
+            textSize = 12.6f
             setTypeface(null, Typeface.BOLD)
             setPadding(dp(8), dp(9), dp(8), dp(9))
             isFocusable = true
@@ -138,31 +140,132 @@ object MirageConfigDialog {
 
         val tvInfo = TextView(activity).apply {
             setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 11.6f
+            textSize = 11.4f
             setPadding(0, 0, 0, dp(8))
         }
 
-        // --- Секция VK Bots Long Poll + Настройки пакетов ---
+        // --- Секция Quad-VK (до 4 сообществ) ---
         val vkBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        val etVkToken = styledEdit("Токен телефона VK (vk1.a... управление+сообщения+файлы)", curVk.tokenPhone, isSecret = true)
-        val etVkGroupId = styledEdit(
-            "Group ID сообщества (например: 244405883)",
-            if (curVk.groupId > 0L) curVk.groupId.toString() else "244405883",
-            isSecret = false,
-            isNumber = true
+
+        val etVkTokens = ArrayList<EditText>(MirageVkPrefs.MAX_GROUPS)
+        val etVkGroupIds = ArrayList<EditText>(MirageVkPrefs.MAX_GROUPS)
+        val roleHints = listOf(
+            "Токен Гр.1 (Быстрая/Текст)",
+            "Токен Гр.2 (Файлы/Резерв)",
+            "Токен Гр.3 (Файлы/Резерв)",
+            "Токен Гр.4 (Файлы/Резерв)"
         )
+
+        for (i in 0 until MirageVkPrefs.MAX_GROUPS) {
+            val slot = curVk.groups.getOrNull(i) ?: VkGroupSlot()
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
+            }
+            val etTok = styledEdit(roleHints[i], slot.token, isSecret = true).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.55f).apply {
+                    marginEnd = dp(5)
+                }
+            }
+            val etGid = styledEdit(
+                "ID #${i + 1}",
+                if (slot.groupId > 0L) slot.groupId.toString() else "",
+                isSecret = false,
+                isNumber = true
+            ).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f)
+            }
+            etVkTokens.add(etTok)
+            etVkGroupIds.add(etGid)
+            row.addView(etTok)
+            row.addView(etGid)
+            vkBox.addView(row)
+        }
+
+        // Кнопка массовой вставки 1..4 токенов из буфера обмена
+        val btnPaste4 = TextView(activity).apply {
+            text = "📋 Вставить 1–4 токена из буфера обмена сразу"
+            gravity = Gravity.CENTER
+            textSize = 11.6f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            background = pillDrawable(false, "#475569")
+            isFocusable = true
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(7) }
+        }
+        btnPaste4.setOnClickListener {
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(activity)?.toString().orEmpty()
+            val found = MirageVkPrefs.extractTokensFromText(clipText)
+            if (found.isEmpty()) {
+                Toast.makeText(activity, "В буфере обмена нет токенов формата vk1.a...", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            // Если в буфере 8 токенов (4 пары ПК+Тел), берём чётные (2,4,6,8) или первые 4? Спросим кратко!
+            if (found.size >= 6) {
+                AlertDialog.Builder(activity, R.style.TvDarkDialog)
+                    .setTitle("Найдено ${found.size} токенов в буфере")
+                    .setMessage("Какие 4 токена вставить для телефона?")
+                    .setPositiveButton("Чётные (2,4,6,8 — если парами)") { _, _ ->
+                        val picked = found.filterIndexed { idx, _ -> idx % 2 == 1 }.take(4)
+                        picked.forEachIndexed { idx, t -> etVkTokens[idx].setText(t) }
+                        Toast.makeText(activity, "✓ Вставлено ${picked.size} токенов — нажмите «Автоопределить ID»", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNeutralButton("Последние 4") { _, _ ->
+                        val picked = found.takeLast(4)
+                        picked.forEachIndexed { idx, t -> etVkTokens[idx].setText(t) }
+                        Toast.makeText(activity, "✓ Вставлено ${picked.size} токенов — нажмите «Автоопределить ID»", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("Первые 4") { _, _ ->
+                        val picked = found.take(4)
+                        picked.forEachIndexed { idx, t -> etVkTokens[idx].setText(t) }
+                        Toast.makeText(activity, "✓ Вставлено ${picked.size} токенов — нажмите «Автоопределить ID»", Toast.LENGTH_SHORT).show()
+                    }
+                    .show()
+            } else {
+                val cnt = minOf(MirageVkPrefs.MAX_GROUPS, found.size)
+                for (i in 0 until cnt) etVkTokens[i].setText(found[i])
+                Toast.makeText(activity, "✓ Вставлено токенов: $cnt — нажмите «Автоопределить ID»", Toast.LENGTH_SHORT).show()
+            }
+        }
+        vkBox.addView(btnPaste4)
+
+        // Ряд: User ID + API Host
+        val idHostRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
         val etVkUserId = styledEdit(
-            "Ваш числовой User ID VK (например: 196344871)",
+            "Ваш User ID (196344871)",
             if (curVk.userId > 0L) curVk.userId.toString() else "",
             isSecret = false,
             isNumber = true
-        )
-        val etVkApiHost = styledEdit("API хост VK (по умолчанию: api.vk.com)", curVk.apiHost, isSecret = false)
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(5)
+            }
+        }
+        val etVkApiHost = styledEdit("api.vk.com", curVk.apiHost, isSecret = false).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        idHostRow.addView(etVkUserId)
+        idHostRow.addView(etVkApiHost)
+        vkBox.addView(idHostRow)
 
         val tvPktHdr = TextView(activity).apply {
             text = "Режим пакетов (защита от Flood Control [9]):"
             setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 11.6f
+            textSize = 11.4f
             setPadding(0, dp(2), 0, dp(5))
         }
         val pktRow = LinearLayout(activity).apply {
@@ -170,12 +273,12 @@ object MirageConfigDialog {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8) }
+            ).apply { bottomMargin = dp(7) }
         }
         fun pktPill(label: String): TextView = TextView(activity).apply {
             text = label
             gravity = Gravity.CENTER
-            textSize = 11.5f
+            textSize = 11.4f
             setTypeface(null, Typeface.BOLD)
             setPadding(dp(4), dp(7), dp(4), dp(7))
             isFocusable = true
@@ -193,7 +296,6 @@ object MirageConfigDialog {
         pktRow.addView(btnPktAntiFlood)
         pktRow.addView(btnPktText)
 
-        // Ряд: Макс. файл (КБ) и Лимит сообщ/сек
         val numRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -214,17 +316,17 @@ object MirageConfigDialog {
         col1.addView(TextView(activity).apply {
             text = "Макс. файл (16..1024 КБ)"
             setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 10.8f
+            textSize = 10.6f
         })
-        val etVkMaxDoc = styledEdit("512", curVk.maxDocKb.toString(), isSecret = false, isNumber = true).apply {
+        val etVkMaxDoc = styledEdit("1024", curVk.maxDocKb.toString(), isSecret = false, isNumber = true).apply {
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
         }
         col1.addView(etVkMaxDoc)
 
         col2.addView(TextView(activity).apply {
-            text = "Лимит сообщ/с (0.5..12)"
+            text = "Лимит сообщ/с (на 1 гр.)"
             setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 10.8f
+            textSize = 10.6f
         })
         val etVkRps = styledEdit("3.0", curVk.vkRps.toString(), isSecret = false, isDecimal = true).apply {
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
@@ -236,16 +338,16 @@ object MirageConfigDialog {
         val tvVkTestStatus = TextView(activity).apply {
             text = ""
             setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 11.4f
+            textSize = 11.2f
             visibility = View.GONE
             setPadding(0, 0, 0, dp(6))
         }
         val btnVkAutoDetect = TextView(activity).apply {
-            text = "🔍 Автоопределить ID + Тест VK (API и Файлы)"
+            text = "🔍 Автоопределить все ID + Тест всех групп (LP + Файл)"
             gravity = Gravity.CENTER
-            textSize = 12f
+            textSize = 11.8f
             setTextColor(Color.parseColor("#E0F2FE"))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             background = pillDrawable(true, "#38BDF8")
             isFocusable = true
             isClickable = true
@@ -255,10 +357,6 @@ object MirageConfigDialog {
             ).apply { bottomMargin = dp(8) }
         }
 
-        vkBox.addView(etVkToken)
-        vkBox.addView(etVkGroupId)
-        vkBox.addView(etVkUserId)
-        vkBox.addView(etVkApiHost)
         vkBox.addView(tvPktHdr)
         vkBox.addView(pktRow)
         vkBox.addView(numRow)
@@ -284,25 +382,25 @@ object MirageConfigDialog {
             text = "Умный DIRECT для .ru/Яндекс/VK (авто-откат в Mirage при блоке)"
             isChecked = cur.mirageBypassRu
             setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 12.2f
+            textSize = 12f
         }
         val cbBlockTrackers = CheckBox(activity).apply {
             text = "🛡 Резать рекламу и фоновую телеметрию для скорости"
             isChecked = cur.mirageBlockTrackers
             setTextColor(Color.parseColor("#FBBF24"))
-            textSize = 12.2f
+            textSize = 12f
         }
         val cbIsolated = CheckBox(activity).apply {
             text = "🧪 Чистый тест Mirage (откл. плитки, DNS AI/Web, DPIOff)"
             isChecked = cur.mirageIsolatedTestMode
             setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 12.2f
+            textSize = 12f
         }
         val cbEnabled = CheckBox(activity).apply {
             text = "Включить транспорт Mirage (:1097)"
             isChecked = cur.mirageEnabled
             setTextColor(Color.parseColor("#34D399"))
-            textSize = 13f
+            textSize = 12.8f
             setTypeface(null, Typeface.BOLD)
         }
 
@@ -327,7 +425,7 @@ object MirageConfigDialog {
             vkBox.visibility = if (isVk) View.VISIBLE else View.GONE
             diskBox.visibility = if (isVk) View.GONE else View.VISIBLE
             tvInfo.text = if (isVk) {
-                "Гибридный мост VK v10.2: мелкие пакеты летят текстом (≤2.6 КБ), крупные — зашифрованными файлами до 1 МБ (в 50× меньше сообщений, защита от Flood Control [9])."
+                "Quad-VK (1–4 сообщества): Гр.1 держит быстрый текст (рукопожатия/чаты), Гр.2–4 качают файлы до 1 МБ параллельно. При Flood [9] мгновенный перенос на резервную группу."
             } else {
                 "4 диска (Quad-Disk): UP1 + UP2 на аплинк, RX на быстрые ответы, DL на тяжёлые файлы."
             }
@@ -338,7 +436,7 @@ object MirageConfigDialog {
         btnModeDisk.setOnClickListener { selectedTransport = MirageVkPrefs.TRANSPORT_DISK; updateTransportUi() }
         btnPktHybrid.setOnClickListener {
             selectedPacketMode = MirageVkPrefs.PACKET_MODE_HYBRID
-            etVkMaxDoc.setText("512"); etVkRps.setText("3.0")
+            etVkMaxDoc.setText("1024"); etVkRps.setText("3.0")
             updatePacketModeUi()
         }
         btnPktAntiFlood.setOnClickListener {
@@ -348,34 +446,34 @@ object MirageConfigDialog {
         }
         btnPktText.setOnClickListener {
             selectedPacketMode = MirageVkPrefs.PACKET_MODE_TEXT_ONLY
-            etVkRps.setText("2.5")
+            etVkRps.setText("3.0")
             updatePacketModeUi()
         }
 
         btnVkAutoDetect.setOnClickListener {
-            val tok = etVkToken.text.toString().trim()
             val host = etVkApiHost.text.toString().trim()
                 .removePrefix("https://").removePrefix("http://").substringBefore('/')
                 .ifEmpty { MirageVkPrefs.DEFAULT_API_HOST }
-            if (!tok.startsWith("vk1.")) {
+            val toks = etVkTokens.map { it.text.toString().trim() }
+            if (toks.none { it.startsWith("vk1.") }) {
                 tvVkTestStatus.visibility = View.VISIBLE
                 tvVkTestStatus.setTextColor(Color.parseColor("#F87171"))
-                tvVkTestStatus.text = "✖ Сначала вставьте ключ сообщества VK (vk1.a...)"
+                tvVkTestStatus.text = "✖ Вставьте хотя бы 1 ключ сообщества (vk1.a...)"
                 return@setOnClickListener
             }
             btnVkAutoDetect.isEnabled = false
             tvVkTestStatus.visibility = View.VISIBLE
             tvVkTestStatus.setTextColor(Color.parseColor("#38BDF8"))
-            tvVkTestStatus.text = "⟳ Проверка $host, Long Poll и загрузки/скачивания файлов VK…"
+            tvVkTestStatus.text = "⟳ Проверка всех заполненных групп на $host…"
 
-            thread(name = "MirageVkDetect", isDaemon = true) {
+            thread(name = "MirageVkDetectAll", isDaemon = true) {
                 val cli = OkHttpClient.Builder()
                     .connectTimeout(8, TimeUnit.SECONDS)
                     .readTimeout(14, TimeUnit.SECONDS)
                     .followRedirects(true)
                     .followSslRedirects(true)
                     .build()
-                fun callVk(method: String, extra: Map<String, String> = emptyMap()): JSONObject {
+                fun callVk(tok: String, method: String, extra: Map<String, String> = emptyMap()): JSONObject {
                     val fb = FormBody.Builder().add("access_token", tok).add("v", "5.199")
                     for ((k, v) in extra) fb.add(k, v)
                     val req = Request.Builder().url("https://$host/method/$method").post(fb.build()).build()
@@ -390,99 +488,114 @@ object MirageConfigDialog {
                         return j
                     }
                 }
-                try {
-                    val gJson = callVk("groups.getById")
-                    val respObj = gJson.optJSONObject("response")
-                    val arr = respObj?.optJSONArray("groups") ?: gJson.optJSONArray("response")
-                    val g0 = arr?.optJSONObject(0)
-                    val gid = g0?.optLong("id", 0L) ?: 0L
-                    val gname = g0?.optString("name", "").orEmpty()
 
-                    var uid = etVkUserId.text.toString().trim().toLongOrNull() ?: 0L
-                    if (uid <= 0L) {
+                var detectedUid = etVkUserId.text.toString().trim().toLongOrNull() ?: 0L
+                val lines = ArrayList<String>()
+                var allOk = true
+                var docTested = false
+                var docOk = false
+                var docNote = ""
+
+                for (i in toks.indices) {
+                    val tok = toks[i]
+                    if (!tok.startsWith("vk1.")) continue
+                    try {
+                        val gJson = callVk(tok, "groups.getById")
+                        val respObj = gJson.optJSONObject("response")
+                        val arr = respObj?.optJSONArray("groups") ?: gJson.optJSONArray("response")
+                        val g0 = arr?.optJSONObject(0)
+                        val gid = g0?.optLong("id", 0L) ?: 0L
+                        val gname = g0?.optString("name", "").orEmpty()
+
+                        if (gid > 0L) {
+                            activity.runOnUiThread { etVkGroupIds[i].setText(gid.toString()) }
+                        }
+
+                        var hasDialog = false
                         try {
-                            val cJson = callVk("messages.getConversations", mapOf("count" to "10"))
+                            val cJson = callVk(tok, "messages.getConversations", mapOf("count" to "10"))
                             val items = cJson.optJSONObject("response")?.optJSONArray("items")
                             if (items != null) {
-                                for (i in 0 until items.length()) {
-                                    val peer = items.optJSONObject(i)?.optJSONObject("conversation")?.optJSONObject("peer")
+                                for (k in 0 until items.length()) {
+                                    val peer = items.optJSONObject(k)?.optJSONObject("conversation")?.optJSONObject("peer")
                                     if (peer?.optString("type") == "user") {
-                                        uid = peer.optLong("id", 0L)
-                                        break
+                                        val pid = peer.optLong("id", 0L)
+                                        if (detectedUid <= 0L && pid > 0L) {
+                                            detectedUid = pid
+                                            activity.runOnUiThread { etVkUserId.setText(pid.toString()) }
+                                        }
+                                        if (pid == detectedUid || detectedUid <= 0L) hasDialog = true
                                     }
                                 }
                             }
                         } catch (_: Exception) {
                         }
-                    }
 
-                    var lpOk = false
-                    var lpErr = ""
-                    if (gid > 0L) {
-                        try {
-                            callVk("groups.getLongPollServer", mapOf("group_id" to gid.toString()))
-                            lpOk = true
-                        } catch (e: Exception) {
-                            lpErr = e.message.orEmpty()
-                        }
-                    }
-
-                    // Тест загрузки + скачивания файла VK (без отправки сообщения — не тратит лимит [9]!)
-                    var docStatus = "нет user_id"
-                    var docOk = false
-                    if (uid > 0L) {
-                        try {
-                            val t0 = System.currentTimeMillis()
-                            val upSrv = callVk("docs.getMessagesUploadServer", mapOf("type" to "doc", "peer_id" to uid.toString()))
-                            val upUrl = upSrv.optJSONObject("response")?.optString("upload_url", "").orEmpty()
-                            if (upUrl.isEmpty()) throw RuntimeException("нет upload_url")
-                            val testBytes = "MIRAGE_VK_DOC_PROBE_OK_2026".toByteArray(Charsets.UTF_8)
-                            val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
-                                .addFormDataPart("file", "m_probe.txt", testBytes.toRequestBody("application/octet-stream".toMediaType()))
-                                .build()
-                            val fileField = cli.newCall(Request.Builder().url(upUrl).post(mb).build()).execute().use { r ->
-                                if (!r.isSuccessful) throw RuntimeException("upload HTTP ${r.code}")
-                                JSONObject(r.body?.string().orEmpty()).optString("file", "")
+                        var lpOk = false
+                        var lpErr = ""
+                        if (gid > 0L) {
+                            try {
+                                callVk(tok, "groups.getLongPollServer", mapOf("group_id" to gid.toString()))
+                                lpOk = true
+                            } catch (e: Exception) {
+                                lpErr = e.message.orEmpty()
                             }
-                            if (fileField.isEmpty()) throw RuntimeException("пустой ответ upload")
-                            val saved = callVk("docs.save", mapOf("file" to fileField, "title" to "m_probe.txt"))
-                            val dObj = saved.optJSONObject("response")?.optJSONObject("doc")
-                            val dlUrl = dObj?.optString("url", "").orEmpty()
-                            if (dlUrl.isEmpty()) throw RuntimeException("нет doc.url")
-                            val got = cli.newCall(Request.Builder().url(dlUrl).get().build()).execute().use { r ->
-                                if (!r.isSuccessful) throw RuntimeException("dl HTTP ${r.code}")
-                                r.body?.bytes() ?: ByteArray(0)
-                            }
-                            if (!got.contentEquals(testBytes)) throw RuntimeException("байты не совпали")
-                            val dt = System.currentTimeMillis() - t0
-                            docOk = true
-                            docStatus = "Файлы VK ✓ (${dt}мс)"
-                        } catch (e: Exception) {
-                            docStatus = "Файлы VK ✖ (${e.message})"
                         }
-                    }
 
-                    activity.runOnUiThread {
-                        btnVkAutoDetect.isEnabled = true
-                        if (gid > 0L) etVkGroupId.setText(gid.toString())
-                        if (uid > 0L) etVkUserId.setText(uid.toString())
-                        if (lpOk && docOk) {
-                            tvVkTestStatus.setTextColor(Color.parseColor("#34D399"))
-                            tvVkTestStatus.text = "✓ '$gname' (club$gid) · LP ✓ · $docStatus"
-                        } else if (lpOk) {
-                            tvVkTestStatus.setTextColor(Color.parseColor("#FBBF24"))
-                            tvVkTestStatus.text = "⚠ '$gname' · LP ✓ · $docStatus (лучше режим Текст)"
+                        if (!docTested && lpOk && detectedUid > 0L) {
+                            docTested = true
+                            try {
+                                val t0 = System.currentTimeMillis()
+                                val upSrv = callVk(tok, "docs.getMessagesUploadServer", mapOf("type" to "doc", "peer_id" to detectedUid.toString()))
+                                val upUrl = upSrv.optJSONObject("response")?.optString("upload_url", "").orEmpty()
+                                val testBytes = "MIRAGE_QUAD_VK_PROBE_2026".toByteArray(Charsets.UTF_8)
+                                val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
+                                    .addFormDataPart("file", "m_probe.txt", testBytes.toRequestBody("application/octet-stream".toMediaType()))
+                                    .build()
+                                val fileField = cli.newCall(Request.Builder().url(upUrl).post(mb).build()).execute().use { r ->
+                                    if (!r.isSuccessful) throw RuntimeException("up HTTP ${r.code}")
+                                    JSONObject(r.body?.string().orEmpty()).optString("file", "")
+                                }
+                                val saved = callVk(tok, "docs.save", mapOf("file" to fileField, "title" to "m_probe.txt"))
+                                val dlUrl = saved.optJSONObject("response")?.optJSONObject("doc")?.optString("url", "").orEmpty()
+                                val got = cli.newCall(Request.Builder().url(dlUrl).get().build()).execute().use { r ->
+                                    if (!r.isSuccessful) throw RuntimeException("dl HTTP ${r.code}")
+                                    r.body?.bytes() ?: ByteArray(0)
+                                }
+                                if (!got.contentEquals(testBytes)) throw RuntimeException("mismatch")
+                                docOk = true
+                                docNote = "Файлы VK ✓ (${System.currentTimeMillis() - t0}мс)"
+                            } catch (e: Exception) {
+                                docNote = "Файлы VK ✖ (${e.message})"
+                            }
+                        }
+
+                        if (lpOk) {
+                            val dlgWarn = if (hasDialog) "" else " (напишите группе 'привет'!)"
+                            lines.add("Гр.${i + 1} '$gname'($gid): LP✓$dlgWarn")
                         } else {
-                            tvVkTestStatus.setTextColor(Color.parseColor("#F87171"))
-                            tvVkTestStatus.text = "✖ '$gname' · LP: $lpErr · $docStatus"
+                            allOk = false
+                            lines.add("Гр.${i + 1} '$gname'($gid): ✖ $lpErr")
                         }
+                    } catch (e: Exception) {
+                        allOk = false
+                        lines.add("Гр.${i + 1}: ✖ ${e.message}")
                     }
-                } catch (e: Exception) {
-                    activity.runOnUiThread {
-                        btnVkAutoDetect.isEnabled = true
-                        tvVkTestStatus.setTextColor(Color.parseColor("#F87171"))
-                        tvVkTestStatus.text = "✖ Ошибка: ${e.message}"
-                    }
+                }
+                if (docNote.isNotEmpty()) lines.add(docNote)
+
+                activity.runOnUiThread {
+                    btnVkAutoDetect.isEnabled = true
+                    tvVkTestStatus.setTextColor(
+                        Color.parseColor(
+                            when {
+                                allOk && (!docTested || docOk) -> "#34D399"
+                                allOk -> "#FBBF24"
+                                else -> "#F87171"
+                            }
+                        )
+                    )
+                    tvVkTestStatus.text = lines.joinToString("\n")
                 }
             }
         }
@@ -501,23 +614,26 @@ object MirageConfigDialog {
         val scroll = ScrollView(activity).apply { addView(root) }
 
         val dlg = AlertDialog.Builder(activity, R.style.TvDarkDialog)
-            .setTitle("☁ Mirage v10.2 (VK Гибрид / Quad-Disk)")
+            .setTitle("☁ Mirage v10.3 (Quad-VK · 4 группы / Quad-Disk)")
             .setView(scroll)
             .setPositiveButton("Сохранить") { _, _ ->
                 val isVk = selectedTransport == MirageVkPrefs.TRANSPORT_VK_LP
                 val sec = etSecret.text.toString().trim()
 
-                val vkTok = etVkToken.text.toString().trim()
-                val vkGid = etVkGroupId.text.toString().trim().toLongOrNull() ?: 0L
+                val slots = List(MirageVkPrefs.MAX_GROUPS) { i ->
+                    VkGroupSlot(
+                        token = etVkTokens[i].text.toString().trim(),
+                        groupId = etVkGroupIds[i].text.toString().trim().toLongOrNull() ?: 0L
+                    )
+                }
                 val vkUid = etVkUserId.text.toString().trim().toLongOrNull() ?: 0L
                 val vkHost = etVkApiHost.text.toString().trim().ifEmpty { MirageVkPrefs.DEFAULT_API_HOST }
-                val maxDoc = (etVkMaxDoc.text.toString().trim().toIntOrNull() ?: 512).coerceIn(16, 1024)
+                val maxDoc = (etVkMaxDoc.text.toString().trim().toIntOrNull() ?: 1024).coerceIn(16, 1024)
                 val rps = (etVkRps.text.toString().trim().replace(',', '.').toFloatOrNull() ?: 3.0f).coerceIn(0.5f, 12.0f)
 
                 val nextVk = MirageVkConfig(
                     transport = selectedTransport,
-                    tokenPhone = vkTok,
-                    groupId = vkGid,
+                    groups = slots,
                     userId = vkUid,
                     apiHost = vkHost,
                     packetMode = selectedPacketMode,
@@ -533,6 +649,7 @@ object MirageConfigDialog {
                 val rxTok = etRxToken.text.toString().trim()
                 val dlTok = etDlToken.text.toString().trim()
 
+                val activeCnt = nextVk.activeGroups().size
                 val credsOk = if (isVk) (nextVk.isVkReady && sec.isNotEmpty()) else (diskTokRaw.isNotEmpty() && sec.isNotEmpty())
                 val next = AppSettings.load(activity).copy(
                     mirageDiskToken = diskTokToSave,
@@ -553,12 +670,12 @@ object MirageConfigDialog {
 
                 val toastMsg = when {
                     cbEnabled.isChecked && !credsOk ->
-                        "⚠ Заполните все обязательные поля и секретный ключ Mirage"
+                        "⚠ Заполните хотя бы 1 группу VK (токен+ID), User ID и секретный ключ"
                     next.mirageEnabled && isVk ->
-                        "✓ Mirage VK ($selectedPacketMode, до ${maxDoc}КБ) сохранён и включён"
+                        "✓ Mirage Quad-VK ($activeCnt гр., $selectedPacketMode, до ${maxDoc}КБ) включён"
                     next.mirageEnabled -> {
                         val diskCnt = setOf(diskTokRaw, up2Tok, rxTok, dlTok).count { it.isNotEmpty() }
-                        "✓ Mirage Quad-Disk ($diskCnt д.) сохранён и включён"
+                        "✓ Mirage Quad-Disk ($diskCnt д.) включён"
                     }
                     else -> "Настройки Mirage сохранены"
                 }
