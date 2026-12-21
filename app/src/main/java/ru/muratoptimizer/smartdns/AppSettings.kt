@@ -117,6 +117,8 @@ data class SettingsSnapshot(
     val anonymizeLogs: Boolean = false,
     val mirageEnabled: Boolean = false,
     val mirageDiskToken: String = "",
+    val mirageDiskUp2Token: String = "",
+    val mirageDiskRxToken: String = "",
     val mirageDiskDlToken: String = "",
     val mirageSecret: String = "",
     val mirageBypassRu: Boolean = true,
@@ -128,7 +130,7 @@ data class SettingsSnapshot(
     fun tunnelFingerprint(): String {
         val wl = if (useAppWhitelist) whitelistedApps.sorted().joinToString(",") else "ALL"
         // vlessOperatorCode не влияет на активный туннель (только на загрузку/сортировку списков) — исключён, чтобы не рвать VPN
-        return "vless=$vlessEnabled:$vlessBypassRuDirect:$vlessAutoFailover|mirage=$mirageEnabled:$mirageBypassRu:$mirageIsolatedTestMode:$mirageBlockTrackers:${mirageDiskToken.hashCode()}:${mirageDiskDlToken.hashCode()}:${mirageSecret.hashCode()}|dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer|plus=$plusBypassRuApps:$plusBlobsEnabled:$plusHostAutolearnEnabled"
+        return "vless=$vlessEnabled:$vlessBypassRuDirect:$vlessAutoFailover|mirage=$mirageEnabled:$mirageBypassRu:$mirageIsolatedTestMode:$mirageBlockTrackers:${mirageDiskToken.hashCode()}:${mirageDiskUp2Token.hashCode()}:${mirageDiskRxToken.hashCode()}:${mirageDiskDlToken.hashCode()}:${mirageSecret.hashCode()}|dpi=$dpiEnabled|cmd=$dpiCommand|sni=$dpiSni|quic=$blockIpv6OnSmartDns|tg=$tgProxyMode|wl=$useAppWhitelist:$wl|srv=$remoteServerVpnEnabled:$activeRemoteServerId:$sessionMaxMinutes:$autoReconnectSameServer|plus=$plusBypassRuApps:$plusBlobsEnabled:$plusHostAutolearnEnabled"
     }
 
     fun activeStrategyOrNull(): StrategyCandidate? {
@@ -538,6 +540,8 @@ object AppSettings {
     private const val KEY_ANONYMIZE_LOGS = "anonymize_logs_v1"
     private const val KEY_MIRAGE_ENABLED = "mirage_enabled_v1"
     private const val KEY_MIRAGE_DISK_TOKEN = "mirage_disk_token_v1"
+    private const val KEY_MIRAGE_DISK_UP2_TOKEN = "mirage_disk_up2_token_v1"
+    private const val KEY_MIRAGE_DISK_RX_TOKEN = "mirage_disk_rx_token_v1"
     private const val KEY_MIRAGE_DISK_DL_TOKEN = "mirage_disk_dl_token_v1"
     private const val KEY_MIRAGE_SECRET = "mirage_secret_v1"
     private const val KEY_MIRAGE_BYPASS_RU = "mirage_bypass_ru_v3"
@@ -920,6 +924,8 @@ object AppSettings {
                 anonymizeLogs = p.getBoolean(KEY_ANONYMIZE_LOGS, false),
                 mirageEnabled = p.getBoolean(KEY_MIRAGE_ENABLED, false),
                 mirageDiskToken = (p.getString(KEY_MIRAGE_DISK_TOKEN, "") ?: "").trim(),
+                mirageDiskUp2Token = (p.getString(KEY_MIRAGE_DISK_UP2_TOKEN, "") ?: "").trim(),
+                mirageDiskRxToken = (p.getString(KEY_MIRAGE_DISK_RX_TOKEN, "") ?: "").trim(),
                 mirageDiskDlToken = (p.getString(KEY_MIRAGE_DISK_DL_TOKEN, "") ?: "").trim(),
                 mirageSecret = (p.getString(KEY_MIRAGE_SECRET, "") ?: "").trim(),
                 mirageBypassRu = p.getBoolean(KEY_MIRAGE_BYPASS_RU, true),
@@ -1025,6 +1031,8 @@ object AppSettings {
             .putBoolean(KEY_ANONYMIZE_LOGS, normalized.anonymizeLogs)
             .putBoolean(KEY_MIRAGE_ENABLED, normalized.mirageEnabled)
             .putString(KEY_MIRAGE_DISK_TOKEN, normalized.mirageDiskToken)
+            .putString(KEY_MIRAGE_DISK_UP2_TOKEN, normalized.mirageDiskUp2Token)
+            .putString(KEY_MIRAGE_DISK_RX_TOKEN, normalized.mirageDiskRxToken)
             .putString(KEY_MIRAGE_DISK_DL_TOKEN, normalized.mirageDiskDlToken)
             .putString(KEY_MIRAGE_SECRET, normalized.mirageSecret)
             .putBoolean(KEY_MIRAGE_BYPASS_RU, normalized.mirageBypassRu)
