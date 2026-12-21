@@ -112,7 +112,7 @@ class MirageClient(
         private const val VK_B64_SLICE_CHARS = 3800
         private const val VK_API_VERSION = "5.199"
         private const val DIRECT_BLOCK_TTL_MS = 15 * 60_000L
-        private const val STREAM_GAP_TIMEOUT_MS = 20_000L
+        private const val STREAM_GAP_TIMEOUT_MS = 45_000L
 
         private const val FRAME_OPEN = 1
         private const val FRAME_DATA = 2
@@ -167,21 +167,33 @@ class MirageClient(
         )
     }
 
-    private class DiskRateLimiter(rps: Double, minMs: Long = 80L) {
-        private val minIntervalMs: Long = (1000.0 / rps.coerceAtLeast(1.0)).toLong().coerceAtLeast(minMs)
+    private class DiskRateLimiter(rps: Double, minMs: Long = 80L, private val maxPerMin: Int = 0) {
+        private val minIntervalMs: Long = (1000.0 / rps.coerceAtLeast(0.15)).toLong().coerceAtLeast(minMs)
         private val lock = Any()
         private var nextAllowedMs: Long = 0L
         private var backoffUntilMs: Long = 0L
         private var consecutive429: Int = 0
+        private val windowTs = ArrayDeque<Long>()
 
         fun acquire(runningFlag: AtomicBoolean): Boolean {
             while (runningFlag.get()) {
                 val waitMs = synchronized(lock) {
                     val now = System.currentTimeMillis()
-                    val target = maxOf(nextAllowedMs, backoffUntilMs)
+                    var winWait = 0L
+                    if (maxPerMin > 0) {
+                        val cutoff = now - 60_000L
+                        while (windowTs.isNotEmpty() && windowTs.peekFirst() <= cutoff) {
+                            windowTs.removeFirst()
+                        }
+                        if (windowTs.size >= maxPerMin) {
+                            winWait = (windowTs.peekFirst() + 60_050L) - now
+                        }
+                    }
+                    val target = maxOf(nextAllowedMs, backoffUntilMs, now + winWait)
                     val diff = target - now
                     if (diff <= 0L) {
                         nextAllowedMs = now + minIntervalMs
+                        if (maxPerMin > 0) windowTs.addLast(now)
                         0L
                     } else {
                         diff
@@ -283,6 +295,7 @@ class MirageClient(
         val apiLimiter: DiskRateLimiter
     ) {
         val uploadLock = Any()
+        val floodLock = Any()
         @Volatile var uploadUrlCache: String = ""
         @Volatile var uploadUrlExpMs: Long = 0L
         @Volatile var floodUntilMs: Long = 0L
@@ -369,14 +382,15 @@ class MirageClient(
             vkPacketMode = vkCfg.packetMode
             vkMaxDocBytes = vkCfg.maxDocKb.coerceIn(16, 1024) * 1024
             vkDocThresholdBytes = vkCfg.docThresholdKb.coerceIn(1, 64) * 1024
-            val rps = vkCfg.vkRps.toDouble().coerceIn(0.5, 12.0)
+            val rps = vkCfg.vkRps.toDouble().coerceIn(0.2, 12.0)
             val minMs = (1000.0 / rps).toLong().coerceAtLeast(80L)
+            val capPerMin = (rps * 45.0).toInt().coerceIn(12, 90)
             vkChannels = activeGrps.mapIndexed { idx, slot ->
                 VkChannel(
                     index = idx,
                     groupId = slot.groupId,
                     token = slot.token.trim(),
-                    msgLimiter = DiskRateLimiter(rps, minMs = minMs),
+                    msgLimiter = DiskRateLimiter(rps, minMs = minMs, maxPerMin = capPerMin),
                     apiLimiter = DiskRateLimiter(12.0, minMs = 60L)
                 )
             }
@@ -1173,21 +1187,30 @@ class MirageClient(
             }
             if (!running.get()) return ByteArray(0)
 
-            val deadline = System.currentTimeMillis() + waitMs
+            // Если в очереди только 13-байтные CLOSE/CLOSE_SEQ (и мы в VK-режиме), ждём до 450мс, чтобы приклеить к реальному трафику!
+            val onlyCloses = vkTransportActive && loUpFrames.isEmpty() && hiUpFrames.isNotEmpty() &&
+                hiUpFrames.all { it.isNotEmpty() && (it[0].toInt() == FRAME_CLOSE || it[0].toInt() == FRAME_CLOSE_SEQ) }
+            val effWaitMs = if (onlyCloses) maxOf(waitMs, 450L) else waitMs
+            val deadline = System.currentTimeMillis() + effWaitMs
             while (running.get()) {
                 var queuedBytes = 0
+                var hasNonClose = false
                 for (f in hiUpFrames) {
                     queuedBytes += f.size
+                    if (f.isNotEmpty() && f[0].toInt() != FRAME_CLOSE && f[0].toInt() != FRAME_CLOSE_SEQ) hasNonClose = true
                     if (queuedBytes >= targetMaxBytes) break
                 }
                 if (queuedBytes < targetMaxBytes) {
                     for (f in loUpFrames) {
                         queuedBytes += f.size
+                        hasNonClose = true
                         if (queuedBytes >= targetMaxBytes) break
                     }
                 }
                 if (queuedBytes >= targetMaxBytes) break
-                val rem = deadline - System.currentTimeMillis()
+                // Если к CLOSE приклеился реальный пакет — больше не держим 450мс, переходим на штатное окно waitMs
+                val activeDeadline = if (onlyCloses && hasNonClose) minOf(deadline, System.currentTimeMillis() + waitMs) else deadline
+                val rem = activeDeadline - System.currentTimeMillis()
                 if (rem <= 0L) break
                 try { upQueueLock.wait(rem) } catch (_: InterruptedException) { break }
             }
@@ -1241,52 +1264,34 @@ class MirageClient(
     // ==================== ТРАНСПОРТ 2: QUAD-VK BOTS LONG POLL (ДО 4 ГРУПП + ГИБРИД 1 МБ + FAILOVER [9]) ====================
 
     private fun markVkChannelFlood(ch: VkChannel) {
-        val hits = (ch.floodHits + 1).coerceAtMost(4)
-        ch.floodHits = hits
-        val cooldownMs = (600_000L * hits).coerceAtMost(1_800_000L) // 10..30 мин
-        ch.floodUntilMs = System.currentTimeMillis() + cooldownMs
-        AppSettings.logW("MIRAGE", "⚠ [${ch.label()}] Flood Control [9] -> пауза ${cooldownMs / 60_000L} мин, переключаюсь на резервную группу")
+        val now = System.currentTimeMillis()
+        val coolMin: Long
+        synchronized(ch.floodLock) {
+            // Защита от повторной эскалации 10->20->30 мин из параллельных потоков
+            if (now < ch.floodUntilMs) return
+            val hits = (ch.floodHits + 1).coerceAtMost(3)
+            ch.floodHits = hits
+            val cooldownMs = (600_000L * hits).coerceAtMost(1_800_000L) // 10..30 мин
+            ch.floodUntilMs = now + cooldownMs
+            coolMin = cooldownMs / 60_000L
+        }
+        AppSettings.logW("MIRAGE", "⚠ [${ch.label()}] Flood Control [9] -> пауза ${coolMin} мин (перенос на остальные группы)")
         publishStatusNow()
     }
 
     private fun pickVkChannelOrder(wantFile: Boolean): List<VkChannel> {
         val all = vkChannels
-        if (all.size <= 1) return all
+        if (all.isEmpty()) return emptyList()
         val now = System.currentTimeMillis()
         val healthy = all.filter { !it.isFloodCooling(now) }
-        val pool = if (healthy.isNotEmpty()) healthy else all.sortedBy { it.floodUntilMs }
+        if (healthy.isEmpty()) return emptyList()
+        if (healthy.size == 1) return healthy
 
-        if (pool.size <= 1) return pool
-
-        // В гибриде с 3–4 группами: Гр.1 предпочтительно держит быстрый текст, Гр.2..4 крутят файлы параллельно!
-        val useRoleSplit = (vkPacketMode == MirageVkPrefs.PACKET_MODE_HYBRID && all.size >= 3)
-        val preferred: List<VkChannel>
-        val fallback: List<VkChannel>
-        if (useRoleSplit) {
-            if (!wantFile) {
-                preferred = pool.filter { it.index == 0 }
-                fallback = pool.filter { it.index != 0 }
-            } else {
-                preferred = pool.filter { it.index != 0 }
-                fallback = pool.filter { it.index == 0 }
-            }
-        } else {
-            preferred = pool
-            fallback = emptyList()
-        }
-
-        val ordered = ArrayList<VkChannel>(pool.size)
-        if (preferred.isNotEmpty()) {
-            val idx = ((if (wantFile) vkBulkRrIdx else vkFastRrIdx).getAndIncrement() and 0x7FFFFFFF) % preferred.size
-            for (k in preferred.indices) {
-                ordered.add(preferred[(idx + k) % preferred.size])
-            }
-        }
-        if (fallback.isNotEmpty()) {
-            val idx = ((if (wantFile) vkFastRrIdx else vkBulkRrIdx).get() and 0x7FFFFFFF) % fallback.size
-            for (k in fallback.indices) {
-                ordered.add(fallback[(idx + k) % fallback.size])
-            }
+        // Равномерный Round-Robin по ВСЕМ здоровым группам (Гр.1..4) — не перегружаем Гр.1!
+        val ordered = ArrayList<VkChannel>(healthy.size)
+        val idx = ((if (wantFile) vkBulkRrIdx else vkFastRrIdx).getAndIncrement() and 0x7FFFFFFF) % healthy.size
+        for (k in healthy.indices) {
+            ordered.add(healthy[(idx + k) % healthy.size])
         }
         return ordered
     }
@@ -1499,7 +1504,7 @@ class MirageClient(
             )
 
         val candidates = pickVkChannelOrder(wantFile = wantDoc)
-        if (candidates.isEmpty()) return false to "no_vk_channels"
+        if (candidates.isEmpty()) return false to "ALL_FLOOD_COOLING"
 
         var lastErr = ""
         for (ch in candidates) {
@@ -1560,9 +1565,9 @@ class MirageClient(
                 System.currentTimeMillis() >= vkDocsUploadCooldownUntilMs
             val maxBatch = if (docsActive) vkMaxDocBytes else 2650
             val waitWindow = when {
-                vkPacketMode == MirageVkPrefs.PACKET_MODE_ANTIFLOOD -> 100L
-                docsActive -> 30L
-                else -> 30L
+                vkPacketMode == MirageVkPrefs.PACKET_MODE_ANTIFLOOD -> 220L
+                docsActive -> 140L
+                else -> 120L
             }
 
             val raw = drainUplinkBatch(targetMaxBytes = maxBatch, waitMs = waitWindow)
@@ -1591,12 +1596,21 @@ class MirageClient(
                             }
                             publishStatusNow()
                         } else if (running.get()) {
-                            logWarnThrottled("↑ Ошибка VK аплинка seq=$seq: $infoOrErr")
-                            synchronized(upQueueLock) {
-                                hiUpFrames.addFirst(raw)
-                                upQueueLock.notifyAll()
+                            if (infoOrErr == "ALL_FLOOD_COOLING") {
+                                logWarnThrottled("⏸ Все группы VK в паузе Flood [9] — жду 25с, не долблю API")
+                                synchronized(upQueueLock) {
+                                    hiUpFrames.addFirst(raw)
+                                    upQueueLock.notifyAll()
+                                }
+                                try { Thread.sleep(25_000L) } catch (_: InterruptedException) {}
+                            } else {
+                                logWarnThrottled("↑ Ошибка VK аплинка seq=$seq: $infoOrErr")
+                                synchronized(upQueueLock) {
+                                    hiUpFrames.addFirst(raw)
+                                    upQueueLock.notifyAll()
+                                }
+                                try { Thread.sleep(2000L) } catch (_: InterruptedException) {}
                             }
-                            try { Thread.sleep(1500L) } catch (_: InterruptedException) {}
                         }
                     } finally {
                         txBatchSem.release()

@@ -20,9 +20,9 @@ data class MirageVkConfig(
     val userId: Long = 0L,
     val apiHost: String = MirageVkPrefs.DEFAULT_API_HOST,
     val packetMode: String = MirageVkPrefs.PACKET_MODE_HYBRID,
-    val maxDocKb: Int = 1024,
+    val maxDocKb: Int = 384,
     val docThresholdKb: Int = 3,
-    val vkRps: Float = 3.0f
+    val vkRps: Float = 0.7f
 ) {
     val isVkMode: Boolean get() = transport == MirageVkPrefs.TRANSPORT_VK_LP
     val tokenPhone: String get() = groups.firstOrNull()?.token.orEmpty()
@@ -96,9 +96,9 @@ object MirageVkPrefs {
             .removePrefix("https://").removePrefix("http://").substringBefore('/')
             .ifEmpty { DEFAULT_API_HOST }
         val pMode = normalizePacketMode(sp.getString(KEY_PACKET_MODE, PACKET_MODE_HYBRID))
-        val maxDoc = sp.getInt(KEY_MAX_DOC_KB, 1024).coerceIn(16, 1024)
+        val maxDoc = sp.getInt(KEY_MAX_DOC_KB, 384).coerceIn(16, 1024)
         val thr = sp.getInt(KEY_DOC_THRESHOLD_KB, 3).coerceIn(1, 64)
-        val rps = sp.getFloat(KEY_VK_RPS, 3.0f).coerceIn(0.5f, 12.0f)
+        val rps = sp.getFloat(KEY_VK_RPS, 0.7f).coerceIn(0.2f, 12.0f)
 
         val g0Tok = sp.getString("vk_token_0", null) ?: sp.getString(KEY_TOKEN_PHONE, "").orEmpty()
         val g0Id = if (sp.contains("vk_group_id_0")) sp.getLong("vk_group_id_0", 0L) else sp.getLong(KEY_GROUP_ID, 244405883L)
@@ -141,7 +141,7 @@ object MirageVkPrefs {
             .putString(KEY_PACKET_MODE, normalizePacketMode(cfg.packetMode))
             .putInt(KEY_MAX_DOC_KB, cfg.maxDocKb.coerceIn(16, 1024))
             .putInt(KEY_DOC_THRESHOLD_KB, cfg.docThresholdKb.coerceIn(1, 64))
-            .putFloat(KEY_VK_RPS, cfg.vkRps.coerceIn(0.5f, 12.0f))
+            .putFloat(KEY_VK_RPS, cfg.vkRps.coerceIn(0.2f, 12.0f))
 
         for (i in 0 until MAX_GROUPS) {
             ed.putString("vk_token_$i", padded[i].token)

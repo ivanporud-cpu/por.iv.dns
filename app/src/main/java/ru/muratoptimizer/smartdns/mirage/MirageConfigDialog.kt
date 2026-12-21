@@ -150,10 +150,10 @@ object MirageConfigDialog {
         val etVkTokens = ArrayList<EditText>(MirageVkPrefs.MAX_GROUPS)
         val etVkGroupIds = ArrayList<EditText>(MirageVkPrefs.MAX_GROUPS)
         val roleHints = listOf(
-            "Токен Гр.1 (Быстрая/Текст)",
-            "Токен Гр.2 (Файлы/Резерв)",
-            "Токен Гр.3 (Файлы/Резерв)",
-            "Токен Гр.4 (Файлы/Резерв)"
+            "Токен Гр.1 (vk1.a...)",
+            "Токен Гр.2 (vk1.a...)",
+            "Токен Гр.3 (vk1.a...)",
+            "Токен Гр.4 (vk1.a...)"
         )
 
         for (i in 0 until MirageVkPrefs.MAX_GROUPS) {
@@ -318,7 +318,7 @@ object MirageConfigDialog {
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 10.6f
         })
-        val etVkMaxDoc = styledEdit("1024", curVk.maxDocKb.toString(), isSecret = false, isNumber = true).apply {
+        val etVkMaxDoc = styledEdit("384", curVk.maxDocKb.toString(), isSecret = false, isNumber = true).apply {
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
         }
         col1.addView(etVkMaxDoc)
@@ -328,7 +328,7 @@ object MirageConfigDialog {
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 10.6f
         })
-        val etVkRps = styledEdit("3.0", curVk.vkRps.toString(), isSecret = false, isDecimal = true).apply {
+        val etVkRps = styledEdit("0.7", curVk.vkRps.toString(), isSecret = false, isDecimal = true).apply {
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
         }
         col2.addView(etVkRps)
@@ -425,7 +425,7 @@ object MirageConfigDialog {
             vkBox.visibility = if (isVk) View.VISIBLE else View.GONE
             diskBox.visibility = if (isVk) View.GONE else View.VISIBLE
             tvInfo.text = if (isVk) {
-                "Quad-VK (1–4 сообщества): Гр.1 держит быстрый текст (рукопожатия/чаты), Гр.2–4 качают файлы до 1 МБ параллельно. При Flood [9] мгновенный перенос на резервную группу."
+                "Quad-VK v10.5 Анти-Флуд: равномерная ротация x4 по всем группам + склейка мелких пакетов + авто-лимит против Flood [9] (рекомендуем 0.7 с/с и файл 384 КБ)."
             } else {
                 "4 диска (Quad-Disk): UP1 + UP2 на аплинк, RX на быстрые ответы, DL на тяжёлые файлы."
             }
@@ -436,17 +436,17 @@ object MirageConfigDialog {
         btnModeDisk.setOnClickListener { selectedTransport = MirageVkPrefs.TRANSPORT_DISK; updateTransportUi() }
         btnPktHybrid.setOnClickListener {
             selectedPacketMode = MirageVkPrefs.PACKET_MODE_HYBRID
-            etVkMaxDoc.setText("1024"); etVkRps.setText("3.0")
+            etVkMaxDoc.setText("384"); etVkRps.setText("0.7")
             updatePacketModeUi()
         }
         btnPktAntiFlood.setOnClickListener {
             selectedPacketMode = MirageVkPrefs.PACKET_MODE_ANTIFLOOD
-            etVkMaxDoc.setText("1024"); etVkRps.setText("2.2")
+            etVkMaxDoc.setText("1024"); etVkRps.setText("0.5")
             updatePacketModeUi()
         }
         btnPktText.setOnClickListener {
             selectedPacketMode = MirageVkPrefs.PACKET_MODE_TEXT_ONLY
-            etVkRps.setText("3.0")
+            etVkRps.setText("0.8")
             updatePacketModeUi()
         }
 
@@ -614,7 +614,7 @@ object MirageConfigDialog {
         val scroll = ScrollView(activity).apply { addView(root) }
 
         val dlg = AlertDialog.Builder(activity, R.style.TvDarkDialog)
-            .setTitle("☁ Mirage v10.3 (Quad-VK · 4 группы / Quad-Disk)")
+            .setTitle("☁ Mirage v10.5 (Quad-VK Анти-Флуд · 4 гр.)")
             .setView(scroll)
             .setPositiveButton("Сохранить") { _, _ ->
                 val isVk = selectedTransport == MirageVkPrefs.TRANSPORT_VK_LP
@@ -628,8 +628,8 @@ object MirageConfigDialog {
                 }
                 val vkUid = etVkUserId.text.toString().trim().toLongOrNull() ?: 0L
                 val vkHost = etVkApiHost.text.toString().trim().ifEmpty { MirageVkPrefs.DEFAULT_API_HOST }
-                val maxDoc = (etVkMaxDoc.text.toString().trim().toIntOrNull() ?: 1024).coerceIn(16, 1024)
-                val rps = (etVkRps.text.toString().trim().replace(',', '.').toFloatOrNull() ?: 3.0f).coerceIn(0.5f, 12.0f)
+                val maxDoc = (etVkMaxDoc.text.toString().trim().toIntOrNull() ?: 384).coerceIn(16, 1024)
+                val rps = (etVkRps.text.toString().trim().replace(',', '.').toFloatOrNull() ?: 0.7f).coerceIn(0.2f, 12.0f)
 
                 val nextVk = MirageVkConfig(
                     transport = selectedTransport,
