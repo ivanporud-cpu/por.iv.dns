@@ -256,12 +256,21 @@ class MirageClient(
     @Volatile private var dlPool: ExecutorService? = null
     @Volatile private var udpDnsPool: ExecutorService? = null
     @Volatile private var upLimiter: DiskRateLimiter = DiskRateLimiter(5.5)
+    @Volatile private var up2Limiter: DiskRateLimiter = DiskRateLimiter(5.5)
+    @Volatile private var rxLimiter: DiskRateLimiter = DiskRateLimiter(6.0)
     @Volatile private var dlLimiter: DiskRateLimiter = DiskRateLimiter(4.0)
     @Volatile private var upFolder: String = DISK_FOLDERS_CANDIDATES[0]
+    @Volatile private var up2Folder: String = DISK_FOLDERS_CANDIDATES[0]
+    @Volatile private var rxFolder: String = DISK_FOLDERS_CANDIDATES[0]
     @Volatile private var dlFolder: String = DISK_FOLDERS_CANDIDATES[0]
     @Volatile private var upOauthToken: String = ""
+    @Volatile private var up2OauthToken: String = ""
+    @Volatile private var rxOauthToken: String = ""
     @Volatile private var dlOauthToken: String = ""
+    @Volatile private var activeDiskCount: Int = 1
     @Volatile private var dualDiskActive: Boolean = false
+    @Volatile private var hasSeparateUp2: Boolean = false
+    @Volatile private var hasSeparateRx: Boolean = false
     @Volatile private var masterKey: ByteArray = ByteArray(0)
     @Volatile private var bypassRu: Boolean = true
     @Volatile private var blockTrackers: Boolean = true
@@ -302,6 +311,8 @@ class MirageClient(
     fun start(settings: SettingsSnapshot): Pair<Boolean, String> {
         stop()
         val tokUp = settings.mirageDiskToken.trim()
+        val tokUp2Raw = settings.mirageDiskUp2Token.trim()
+        val tokRxRaw = settings.mirageDiskRxToken.trim()
         val tokDlRaw = settings.mirageDiskDlToken.trim()
         val sec = settings.mirageSecret.trim()
         if (tokUp.isEmpty() || sec.isEmpty()) {
@@ -311,15 +322,27 @@ class MirageClient(
             return false to msg
         }
         upOauthToken = tokUp
+        up2OauthToken = if (tokUp2Raw.isNotEmpty() && tokUp2Raw != tokUp) tokUp2Raw else ""
         dlOauthToken = if (tokDlRaw.isNotEmpty()) tokDlRaw else tokUp
-        dualDiskActive = dlOauthToken != upOauthToken
+        rxOauthToken = if (tokRxRaw.isNotEmpty()) tokRxRaw else dlOauthToken
 
+        hasSeparateUp2 = up2OauthToken.isNotEmpty()
+        hasSeparateRx = rxOauthToken != dlOauthToken
+        activeDiskCount = setOf(upOauthToken, up2OauthToken, rxOauthToken, dlOauthToken).count { it.isNotEmpty() }
+        dualDiskActive = activeDiskCount >= 2
+
+        val limMap = HashMap<String, DiskRateLimiter>()
+        fun getLim(tok: String, rps: Double): DiskRateLimiter = limMap.getOrPut(tok) { DiskRateLimiter(rps) }
         if (dualDiskActive) {
-            upLimiter = DiskRateLimiter(6.0)
-            dlLimiter = DiskRateLimiter(4.0)
+            upLimiter = getLim(upOauthToken, 6.0)
+            up2Limiter = if (hasSeparateUp2) getLim(up2OauthToken, 6.0) else upLimiter
+            rxLimiter = getLim(rxOauthToken, if (hasSeparateRx) 6.5 else 4.2)
+            dlLimiter = getLim(dlOauthToken, if (hasSeparateRx) 4.2 else 4.0)
         } else {
             val shared = DiskRateLimiter(4.6)
             upLimiter = shared
+            up2Limiter = shared
+            rxLimiter = shared
             dlLimiter = shared
         }
 
@@ -348,7 +371,7 @@ class MirageClient(
             loUpFrames.clear()
         }
         txBatchSem.drainPermits()
-        txBatchSem.release(if (dualDiskActive) 2 else 1)
+        txBatchSem.release(if (hasSeparateUp2) 4 else if (dualDiskActive) 2 else 1)
         lastSeenDlSeq = 0L
         lastError = ""
         bridgeAlive = false
@@ -374,11 +397,14 @@ class MirageClient(
             thread(name = "MirageSocksAccept", isDaemon = true) { acceptLoop(ss) }
             thread(name = "MirageUplinkPump", isDaemon = true) { uplinkPumpLoop() }
             thread(name = "MirageDownlinkPump", isDaemon = true) { downlinkPumpLoop() }
+            if (hasSeparateRx) {
+                thread(name = "MirageFastRxPump", isDaemon = true) { fastRxPumpLoop() }
+            }
 
-            val diskDesc = if (dualDiskActive) "2 ДИСКА (UP+DL раздельно)" else "1 диск (Zero-429)"
+            val diskDesc = "${activeDiskCount}D" + if (activeDiskCount >= 4) " (2UP+RX+DL)" else ""
             val directDesc = if (bypassRu) "SmartDirect=ВКЛ" else "SmartDirect=ВЫКЛ"
-            publish("⟳ Mirage v8 ($diskDesc) · рукопожатие с ПК…")
-            AppSettings.logI("MIRAGE", "Запущен MirageClient v8 на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT ($diskDesc, $directDesc, AdBlock=$blockTrackers)")
+            publish("⟳ Mirage v9 ($diskDesc) · рукопожатие с ПК…")
+            AppSettings.logI("MIRAGE", "Запущен MirageClient v9 на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT ($diskDesc, $directDesc, AdBlock=$blockTrackers)")
             true to ""
         } catch (e: Exception) {
             val msg = e.message ?: e.javaClass.simpleName
@@ -1120,22 +1146,31 @@ class MirageClient(
         return DISK_FOLDERS_CANDIDATES[0]
     }
 
-    private fun ensureTxSlot(slot: Int): Boolean {
-        if (txCreated.contains(slot)) return true
+    private fun ensureTxSlot(slot: Int, diskIdx: Int): Boolean {
+        val key = diskIdx * 100 + slot
+        if (txCreated.contains(key)) return true
+        val folder = if (diskIdx == 1 && hasSeparateUp2) up2Folder else upFolder
+        val tok = if (diskIdx == 1 && hasSeparateUp2) up2OauthToken else upOauthToken
+        val lim = if (diskIdx == 1 && hasSeparateUp2) up2Limiter else upLimiter
         val name = String.format("tx%02d", slot)
-        val encPath = URLEncoder.encode("$upFolder/$name", "UTF-8")
-        val (code, _, err) = apiRequest("PUT", "$DISK_API_BASE?path=$encPath", token = upOauthToken, limiter = upLimiter)
+        val encPath = URLEncoder.encode("$folder/$name", "UTF-8")
+        val (code, _, err) = apiRequest("PUT", "$DISK_API_BASE?path=$encPath", token = tok, limiter = lim)
         if (code in listOf(200, 201, 409)) {
-            txCreated.add(slot)
+            txCreated.add(key)
             return true
         }
-        logWarnThrottled("ensureTx($name) fail: $err")
+        logWarnThrottled("ensureTx(d$diskIdx/$name) fail: $err")
         return false
     }
 
-    private fun patchOneTxSlice(slot: Int, propValue: String): Pair<Boolean, String> {
+    private fun patchOneTxSlice(slot: Int, propValue: String, diskIdx: Int): Pair<Boolean, String> {
+        val useUp2 = diskIdx == 1 && hasSeparateUp2
+        val folder = if (useUp2) up2Folder else upFolder
+        val tok = if (useUp2) up2OauthToken else upOauthToken
+        val lim = if (useUp2) up2Limiter else upLimiter
+        val key = (if (useUp2) 1 else 0) * 100 + slot
         val name = String.format("tx%02d", slot)
-        val encPath = URLEncoder.encode("$upFolder/$name", "UTF-8")
+        val encPath = URLEncoder.encode("$folder/$name", "UTF-8")
         val payload = JSONObject()
             .put("custom_properties", JSONObject().put("p", propValue))
             .toString()
@@ -1147,18 +1182,18 @@ class MirageClient(
                 "PATCH",
                 "$DISK_API_BASE?path=$encPath",
                 jsonBody = payload,
-                token = upOauthToken,
-                limiter = upLimiter
+                token = tok,
+                limiter = lim
             )
             if (code in 200..299) {
-                txCreated.add(slot)
+                txCreated.add(key)
                 return true to ""
             } else if (code == 404) {
-                txCreated.remove(slot)
-                if (!ensureTxSlot(slot)) return false to "404+ensure($name)"
+                txCreated.remove(key)
+                if (!ensureTxSlot(slot, if (useUp2) 1 else 0)) return false to "404+ensure($name)"
             } else if (code == 429) {
                 lastErr = "PATCH $name: HTTP 429"
-                continue // upLimiter уже выставил паузу
+                continue
             } else {
                 lastErr = "PATCH $name: $err"
                 try { Thread.sleep(200L * (retry + 1)) } catch (_: InterruptedException) { return false to "interrupted" }
@@ -1180,17 +1215,21 @@ class MirageClient(
         val totalParts = slices.size
 
         if (totalParts == 1) {
-            val slot = txSlotIdx.getAndIncrement() % TX_SLOTS
+            val rawIdx = txSlotIdx.getAndIncrement()
+            val slot = rawIdx % TX_SLOTS
+            val dIdx = if (hasSeparateUp2) (rawIdx % 2) else 0
             val valStr = "v4|$epoch|$seq|0|1|${slices[0]}"
-            val (ok, err) = patchOneTxSlice(slot, valStr)
+            val (ok, err) = patchOneTxSlice(slot, valStr, dIdx)
             return if (ok) (true to "TX(1p)") else (false to err)
         }
 
         val pool = txSlicePool
         if (pool == null) {
             for (idx in 0 until totalParts) {
-                val slot = txSlotIdx.getAndIncrement() % TX_SLOTS
-                val (ok, err) = patchOneTxSlice(slot, "v4|$epoch|$seq|$idx|$totalParts|${slices[idx]}")
+                val rawIdx = txSlotIdx.getAndIncrement()
+                val slot = rawIdx % TX_SLOTS
+                val dIdx = if (hasSeparateUp2) (rawIdx % 2) else 0
+                val (ok, err) = patchOneTxSlice(slot, "v4|$epoch|$seq|$idx|$totalParts|${slices[idx]}", dIdx)
                 if (!ok) return false to err
             }
             return true to "TX(${totalParts}p)"
@@ -1198,9 +1237,11 @@ class MirageClient(
 
         val tasks = ArrayList<Callable<Pair<Boolean, String>>>(totalParts)
         for (idx in 0 until totalParts) {
-            val slot = txSlotIdx.getAndIncrement() % TX_SLOTS
+            val rawIdx = txSlotIdx.getAndIncrement()
+            val slot = rawIdx % TX_SLOTS
+            val dIdx = if (hasSeparateUp2) (rawIdx % 2) else 0
             val valStr = "v4|$epoch|$seq|$idx|$totalParts|${slices[idx]}"
-            tasks.add(Callable { patchOneTxSlice(slot, valStr) })
+            tasks.add(Callable { patchOneTxSlice(slot, valStr, dIdx) })
         }
         return try {
             val futs = pool.invokeAll(tasks, 22, TimeUnit.SECONDS)
@@ -1216,7 +1257,10 @@ class MirageClient(
     }
 
     private fun uplinkPumpLoop() {
-        upFolder = ensureFolderFor(upOauthToken, upLimiter, "UP-DISK")
+        upFolder = ensureFolderFor(upOauthToken, upLimiter, "UP1-DISK")
+        if (hasSeparateUp2) {
+            up2Folder = ensureFolderFor(up2OauthToken, up2Limiter, "UP2-DISK")
+        }
         enqueueUplinkFrame(FRAME_PING, 0, "MIRAGE_HELLO".toByteArray(Charsets.US_ASCII), highPriority = true)
 
         while (running.get()) {
@@ -1382,6 +1426,100 @@ class MirageClient(
                 streams.remove(sid)
                 try { st.sock.close() } catch (_: Exception) {}
             }
+        }
+    }
+
+    private fun fastRxPumpLoop() {
+        rxFolder = ensureFolderFor(rxOauthToken, rxLimiter, "RX-DISK")
+        val (initItems, _) = diskListFolderGeneric(rxFolder, rxOauthToken, rxLimiter)
+        if (initItems != null) {
+            for (it in initItems) {
+                if (it.name.startsWith("rx") && it.rxPropVal.isNotEmpty()) {
+                    seenRxProp[it.name] = it.rxPropVal
+                }
+            }
+        }
+        var idleTicks = 0
+        while (running.get()) {
+            try {
+                val (items, listErr) = diskListFolderGeneric(rxFolder, rxOauthToken, rxLimiter)
+                if (items == null) {
+                    logWarnThrottled("↓ Ошибка листинга RX-папки: $listErr")
+                    Thread.sleep(450L)
+                    continue
+                }
+                val fastChunks = ArrayList<DecryptedMirage>()
+                for (it in items) {
+                    if (!running.get()) break
+                    if (it.name.startsWith("rx") && it.rxPropVal.isNotEmpty()) {
+                        if (seenRxProp[it.name] == it.rxPropVal) continue
+                        seenRxProp[it.name] = it.rxPropVal
+                        if (it.rxPropVal.startsWith("v5|")) {
+                            ingestRxPart(it.name, it.rxPropVal, fastChunks)
+                        }
+                    }
+                }
+                if (fastChunks.isNotEmpty()) {
+                    fastChunks.sortWith(compareBy<DecryptedMirage> { it.epoch }.thenBy { it.seq })
+                    for (chunk in fastChunks) {
+                        lastSeenDlSeq = maxOf(lastSeenDlSeq, chunk.seq)
+                        chunksDl.incrementAndGet()
+                        dispatchDownlinkFrames(chunk.payload)
+                    }
+                    lastActivityMs = System.currentTimeMillis()
+                    idleTicks = 0
+                    publishStatusNow()
+                    Thread.sleep(120L)
+                } else {
+                    val recent = (System.currentTimeMillis() - lastActivityMs) < 12_000L
+                    if (streams.isNotEmpty() || recent) {
+                        idleTicks = 0
+                        Thread.sleep(150L)
+                    } else {
+                        idleTicks++
+                        Thread.sleep(if (idleTicks < 6) 450L else 1100L)
+                    }
+                }
+            } catch (_: InterruptedException) {
+                break
+            } catch (_: Exception) {
+                try { Thread.sleep(500L) } catch (_: InterruptedException) { break }
+            }
+        }
+    }
+
+    private fun diskListFolderGeneric(folder: String, token: String, limiter: DiskRateLimiter): Pair<List<DiskItem>?, String> {
+        val encPath = URLEncoder.encode(folder, "UTF-8")
+        val fields = URLEncoder.encode(
+            "_embedded.items.name,_embedded.items.custom_properties,_embedded.items.md5,_embedded.items.file",
+            "UTF-8"
+        )
+        val (code, body, err) = apiRequest(
+            "GET",
+            "$DISK_API_BASE?path=$encPath&limit=200&fields=$fields",
+            token = token,
+            limiter = limiter
+        )
+        if (code != 200) return null to err
+        return try {
+            val arr = JSONObject(body).optJSONObject("_embedded")?.optJSONArray("items")
+            val out = ArrayList<DiskItem>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val n = o.optString("name", "")
+                    if (n.isEmpty()) continue
+                    val m = o.optString("md5", "")
+                    val f = o.optString("file", "")
+                    val rxP = if (n.startsWith("rx")) {
+                        o.optJSONObject("custom_properties")?.optString("p", "").orEmpty()
+                    } else ""
+                    out.add(DiskItem(n, m, f, rxP))
+                }
+            }
+            out to ""
+        } catch (e: Exception) {
+            null to "JSON: ${e.message}"
         }
     }
 
@@ -1916,8 +2054,8 @@ class MirageClient(
     }
 
     private fun publishStatusNow() {
-        val dTag = if (dualDiskActive) "2D" else "1D"
-        val tag = if (bridgeAlive) "✓ Mirage v8($dTag)" else "⟳ Mirage v8($dTag · жду ПК)"
+        val dTag = "${activeDiskCount}D"
+        val tag = if (bridgeAlive) "✓ Mirage v9($dTag)" else "⟳ Mirage v9($dTag · жду ПК)"
         val errSuffix = if (lastError.isNotEmpty() && !bridgeAlive) " · $lastError" else ""
         publish(
             "$tag · пот=${streams.size} ↓${chunksDl.get()} ↑${chunksUp.get()} " +
