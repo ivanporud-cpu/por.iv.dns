@@ -108,7 +108,7 @@ class MirageClient(
         )
         private const val TX_SLOTS = 32
         private const val B64_SLICE_CHARS = 920
-        private const val VK_B64_SLICE_CHARS = 3400
+        private const val VK_B64_SLICE_CHARS = 3800
         private const val VK_API_VERSION = "5.199"
         private const val DIRECT_BLOCK_TTL_MS = 15 * 60_000L
         private const val STREAM_GAP_TIMEOUT_MS = 20_000L
@@ -153,7 +153,15 @@ class MirageClient(
             "crashlyticsreports-pa.googleapis.com",
             "firebase-settings.crashlytics.com",
             "www.google-analytics.com",
-            "www.googletagmanager.com"
+            "www.googletagmanager.com",
+            "optimizationguide-pa.googleapis.com",
+            "update.googleapis.com",
+            "clientservices.googleapis.com",
+            "chromesyncpreview.pa.googleapis.com",
+            "firebaseinstallations.googleapis.com",
+            "clients2.google.com",
+            "clients4.google.com",
+            "public-api.uxfeedback.ru"
         )
     }
 
@@ -329,7 +337,7 @@ class MirageClient(
             vkGroupId = vkCfg.groupId
             vkUserId = vkCfg.userId
             vkApiHost = vkCfg.apiHost.ifBlank { MirageVkPrefs.DEFAULT_API_HOST }
-            vkSendLimiter = DiskRateLimiter(12.0, minMs = 75L)
+            vkSendLimiter = DiskRateLimiter(15.0, minMs = 55L)
         } else {
             val tokUp = settings.mirageDiskToken.trim()
                 .let { if (it == MirageVkPrefs.VK_TOKEN_SENTINEL) "" else it }
@@ -394,7 +402,7 @@ class MirageClient(
         }
         txBatchSem.drainPermits()
         txBatchSem.release(
-            if (vkTransportActive) 1 else if (hasSeparateUp2) 4 else if (dualDiskActive) 2 else 1
+            if (vkTransportActive) 2 else if (hasSeparateUp2) 4 else if (dualDiskActive) 2 else 1
         )
         lastSeenDlSeq = 0L
         lastError = ""
@@ -404,6 +412,9 @@ class MirageClient(
         apiHttpClient = buildProtectedOkHttp(connectSec = 7, readSec = 18, writeSec = 18)
         if (vkTransportActive) {
             vkLpHttpClient = buildProtectedOkHttp(connectSec = 8, readSec = 32, writeSec = 15)
+            txBatchExec = Executors.newFixedThreadPool(2) { r ->
+                Thread(r, "MirageVkTx").apply { isDaemon = true }
+            }
         } else {
             txBatchExec = Executors.newFixedThreadPool(if (dualDiskActive) 2 else 1) { r ->
                 Thread(r, "MirageTxBatch").apply { isDaemon = true }
@@ -1278,33 +1289,55 @@ class MirageClient(
         var lastHelloMs = System.currentTimeMillis()
 
         while (running.get()) {
-            if (!bridgeAlive && (System.currentTimeMillis() - lastHelloMs) >= 12_000L) {
+            if (!bridgeAlive && (System.currentTimeMillis() - lastHelloMs) >= 10_000L) {
                 lastHelloMs = System.currentTimeMillis()
                 enqueueUplinkFrame(FRAME_PING, 0, "MIRAGE_HELLO".toByteArray(Charsets.US_ASCII), highPriority = true)
             }
 
-            val raw = drainUplinkBatch(targetMaxBytes = 2500, waitMs = 30L)
-            if (raw.isEmpty()) continue
+            try { txBatchSem.acquire() } catch (_: InterruptedException) { break }
+            if (!running.get()) {
+                txBatchSem.release()
+                break
+            }
+
+            val raw = drainUplinkBatch(targetMaxBytes = 2650, waitMs = 20L)
+            if (raw.isEmpty()) {
+                txBatchSem.release()
+                continue
+            }
 
             val seq = upSeq.incrementAndGet()
             val prepared = maybeCompressUplink(raw)
             val inner = packInner(epoch, seq, 0, prepared)
             val enc = encryptMirage(epoch, seq, 0, inner)
-
-            val (ok, infoOrErr) = sendChunkViaVk(seq, enc)
-            if (ok) {
-                chunksUp.incrementAndGet()
-                if (chunksUp.get() <= 6L) {
-                    AppSettings.logI("MIRAGE", "↑ [$infoOrErr] seq=$seq (${enc.size}Б, raw=${raw.size}Б)")
+            val exec = txBatchExec
+            if (exec == null) {
+                txBatchSem.release()
+                break
+            }
+            try {
+                exec.execute {
+                    try {
+                        val (ok, infoOrErr) = sendChunkViaVk(seq, enc)
+                        if (ok) {
+                            chunksUp.incrementAndGet()
+                            if (chunksUp.get() <= 6L) {
+                                AppSettings.logI("MIRAGE", "↑ [$infoOrErr] seq=$seq (${enc.size}Б, raw=${raw.size}Б)")
+                            }
+                            publishStatusNow()
+                        } else if (running.get()) {
+                            logWarnThrottled("↑ Ошибка VK аплинка seq=$seq: $infoOrErr")
+                            synchronized(upQueueLock) {
+                                hiUpFrames.addFirst(raw)
+                                upQueueLock.notifyAll()
+                            }
+                        }
+                    } finally {
+                        txBatchSem.release()
+                    }
                 }
-                publishStatusNow()
-            } else if (running.get()) {
-                logWarnThrottled("↑ Ошибка VK аплинка seq=$seq: $infoOrErr")
-                synchronized(upQueueLock) {
-                    hiUpFrames.addFirst(raw)
-                    upQueueLock.notifyAll()
-                }
-                try { Thread.sleep(500L) } catch (_: InterruptedException) { break }
+            } catch (_: Exception) {
+                txBatchSem.release()
             }
         }
     }
@@ -2269,7 +2302,11 @@ class MirageClient(
             h.contains("vkuser.net") || h.contains("mail.ru") || h.contains("gosuslugi.ru") ||
             h.contains("sberbank.ru") || h.contains("tbank.ru") || h.contains("ozon.ru") ||
             h.contains("wb.ru") || h.contains("wbbasket.ru") || h.contains("avito.ru") ||
-            h.contains("okcdn.ru") || h.contains("dzen.ru")
+            h.contains("okcdn.ru") || h.contains("dzen.ru") ||
+            h.contains("ozonusercontent.com") || h.contains("ozone.ru") ||
+            h.contains("vk.ru") || h.contains("vk.me") || h.contains("rustore.ru") ||
+            h.contains("wildberries.ru") || h.contains("max.ru") || h.contains("2gis.ru") ||
+            h.contains("alfabank.ru") || h.contains("vtb.ru")
     }
 
     // --- Криптография v2–v10 (CTR-HMAC-SHA256) ---
