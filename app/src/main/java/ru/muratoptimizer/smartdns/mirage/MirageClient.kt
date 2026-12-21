@@ -287,9 +287,12 @@ class MirageClient(
         @Volatile var uploadUrlExpMs: Long = 0L
         @Volatile var floodUntilMs: Long = 0L
         @Volatile var floodHits: Int = 0
+        @Volatile var docCooldownUntilMs: Long = 0L
+        @Volatile var docConsecFails: Int = 0
         @Volatile var lpReady: Boolean = false
 
         fun isFloodCooling(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < floodUntilMs
+        fun isDocCooling(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < docCooldownUntilMs
         fun label(): String = "Гр.${index + 1}(club$groupId)"
     }
 
@@ -1397,7 +1400,7 @@ class MirageClient(
     private fun sendChunkViaVkDocOnChannel(ch: VkChannel, seq: Long, encBlob: ByteArray): Triple<Int, Boolean, String> {
         val cli = apiHttpClient ?: return Triple(-1, false, "client_stopped")
         var lastErr = ""
-        for (attempt in 0 until 2) {
+        for (attempt in 0 until 3) {
             if (!running.get()) return Triple(-2, false, "stopped")
             val (uploadUrl, urlErr) = vkGetDocUploadUrl(ch, forceRefresh = attempt > 0)
             if (uploadUrl == null) {
@@ -1412,7 +1415,8 @@ class MirageClient(
                     .build()
                 val upReq = Request.Builder()
                     .url(uploadUrl)
-                    .header("User-Agent", "PorivNet-MirageVK/10.3")
+                    .header("Connection", "close")
+                    .header("User-Agent", "PorivNet-MirageVK/10.4")
                     .post(mbody)
                     .build()
                 val fileField = cli.newCall(upReq).execute().use { r ->
@@ -1447,6 +1451,8 @@ class MirageClient(
                 val attach = "doc${ownerId}_${docId}"
                 val (mCode, mOk, mErr) = vkSendMessageOnChannel(ch, "MUF|$epoch|$seq", attachment = attach)
                 if (mOk) {
+                    ch.docConsecFails = 0
+                    ch.docCooldownUntilMs = 0L
                     vkDocsUpCount.incrementAndGet()
                     return Triple(0, true, "VK-FILE[${ch.index + 1}](${encBlob.size / 1024}КБ)")
                 }
@@ -1499,16 +1505,24 @@ class MirageClient(
         for (ch in candidates) {
             if (!running.get()) return false to "stopped"
             if (wantDoc) {
-                val (code, ok, info) = sendChunkViaVkDocOnChannel(ch, seq, encBlob)
-                if (ok) return true to info
-                lastErr = info
-                if (code == 9) {
-                    // Авто-перенос на следующую группу в candidates!
+                if (!ch.isDocCooling()) {
+                    val (code, ok, info) = sendChunkViaVkDocOnChannel(ch, seq, encBlob)
+                    if (ok) return true to info
+                    lastErr = info
+                    if (code == 9) {
+                        continue
+                    }
+                    ch.docConsecFails++
+                    if (ch.docConsecFails >= 3) {
+                        ch.docCooldownUntilMs = System.currentTimeMillis() + 30_000L
+                    }
+                    logWarnThrottled("↑ [${ch.label()}] Файл VK не прошёл ($info) -> следующая группа")
+                    if (encBlob.size > 8192 && candidates.size > 1) {
+                        continue
+                    }
+                } else if (encBlob.size > 8192 && candidates.size > 1) {
                     continue
                 }
-                // Если загрузка документа не сработала по сетевой/API ошибке — пробуем текстом на этой же группе
-                vkDocsUploadCooldownUntilMs = System.currentTimeMillis() + 90_000L
-                logWarnThrottled("↑ [${ch.label()}] Файл VK не прошёл ($info) -> временно текст")
             }
             val (tCode, tOk, tInfo) = sendChunkViaVkTextOnChannel(ch, seq, encBlob)
             if (tOk) return true to tInfo

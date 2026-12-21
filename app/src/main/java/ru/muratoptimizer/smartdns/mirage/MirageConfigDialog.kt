@@ -552,7 +552,7 @@ object MirageConfigDialog {
                                 val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
                                     .addFormDataPart("file", "m_probe.txt", testBytes.toRequestBody("application/octet-stream".toMediaType()))
                                     .build()
-                                val fileField = cli.newCall(Request.Builder().url(upUrl).post(mb).build()).execute().use { r ->
+                                val fileField = cli.newCall(Request.Builder().url(upUrl).header("Connection", "close").post(mb).build()).execute().use { r ->
                                     if (!r.isSuccessful) throw RuntimeException("up HTTP ${r.code}")
                                     JSONObject(r.body?.string().orEmpty()).optString("file", "")
                                 }
