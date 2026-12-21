@@ -7,6 +7,7 @@ import android.util.Base64
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.Dns
+import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -89,23 +90,10 @@ object MirageStateBus {
 }
 
 /**
- * Клиент «Split-Carrier Mirage · Pure-Disk» v8 (Zero-429 · Dual-Disk · Zero-Loss · Smart DIRECT).
- *
- * Ключевые улучшения v8:
- * 1. ПОДДЕРЖКА 2-ГО ЯНДЕКС ДИСКА (Dual-Disk):
- *    - Диск 1 (`mirageDiskToken`) — только АПЛИНК (`tx00..tx31`).
- *    - Диск 2 (`mirageDiskDlToken`, опционально) — только ДАУНЛИНК (`rx00..rx15` + `dl_00..dl_31.jpg`).
- *    Удваивает квоту API Яндекс Диска и полностью разводит потоки чтения и записи.
- * 2. ЖЁСТКИЙ TOKEN-BUCKET RATE LIMITER + ZERO-LOSS RETRY:
- *    Плавная подача запросов к `cloud-api.yandex.net` с общим backoff при HTTP 429 — исключает
- *    штормы 429 и вечные зависания Chrome/DeepSeek/Grok.
- * 3. УМНЫЙ DIRECT С ПРОВЕРКОЙ TLS (1,25 с) + АВТО-ФОЛБЭК В MIRAGE:
- *    Белые РФ-домены (`yandex.*`, `vk.com`, `gosuslugi.ru`) летят напрямую за ~90 мс (экономя >50%
- *    квоты Диска); если вышка Yota режет TLS у `userapi.com` (картинки/видео VK), клиент за 1,25 с
- *    бесшовно переводит этот хост в туннель Mirage на 15 мин.
- * 4. БЛОКИРОВЩИК МУСОРНОЙ ТЕЛЕМЕТРИИ И РЕКЛАМЫ (`*.shalltry.com`, `clog.geniex.com`, `appmetrica`,
- *    `mixpanel`, `hightouch`, `appsflyer`, `googleads`, `firebaselogging`): убирает ~35% лишних потоков.
- * 5. ЗАЩИТА ОТ ЗАВИСШИХ ПОТОКОВ (20с gap watchdog) + 3× автоповтор скачивания `dl_*.jpg`.
+ * Клиент «Split-Carrier Mirage» v10:
+ * - Режим 1: Pure-Disk Quad-Disk (1..4 Яндекс Диска, Zero-429).
+ * - Режим 2: VK Bots Long Poll (потоковый мост через api.vk.com + lp.vk.com,
+ *   сквозное CTR-HMAC-SHA256 шифрование, батчинг, мультипарт-чанки и Smart DIRECT).
  */
 class MirageClient(
     private val context: Context,
@@ -120,6 +108,8 @@ class MirageClient(
         )
         private const val TX_SLOTS = 32
         private const val B64_SLICE_CHARS = 920
+        private const val VK_B64_SLICE_CHARS = 3400
+        private const val VK_API_VERSION = "5.199"
         private const val DIRECT_BLOCK_TTL_MS = 15 * 60_000L
         private const val STREAM_GAP_TIMEOUT_MS = 20_000L
 
@@ -167,8 +157,8 @@ class MirageClient(
         )
     }
 
-    private class DiskRateLimiter(rps: Double) {
-        private val minIntervalMs: Long = (1000.0 / rps.coerceAtLeast(1.0)).toLong().coerceAtLeast(80L)
+    private class DiskRateLimiter(rps: Double, minMs: Long = 80L) {
+        private val minIntervalMs: Long = (1000.0 / rps.coerceAtLeast(1.0)).toLong().coerceAtLeast(minMs)
         private val lock = Any()
         private var nextAllowedMs: Long = 0L
         private var backoffUntilMs: Long = 0L
@@ -209,7 +199,7 @@ class MirageClient(
                 } else {
                     1100L + 550L * consecutive429
                 }
-                val pauseMs = baseMs.coerceIn(850L, 4500L)
+                val pauseMs = baseMs.coerceIn(450L, 4500L)
                 backoffUntilMs = maxOf(backoffUntilMs, System.currentTimeMillis() + pauseMs)
                 pauseMs
             }
@@ -217,6 +207,7 @@ class MirageClient(
     }
 
     private val running = AtomicBoolean(false)
+    private val vkLpReady = AtomicBoolean(false)
     private val streamIdSeq = AtomicInteger(1)
     private val upSeq = AtomicLong(0L)
     private val txSlotIdx = AtomicInteger(0)
@@ -251,17 +242,37 @@ class MirageClient(
 
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var apiHttpClient: OkHttpClient? = null
+    @Volatile private var vkLpHttpClient: OkHttpClient? = null
     @Volatile private var txBatchExec: ExecutorService? = null
     @Volatile private var txSlicePool: ExecutorService? = null
     @Volatile private var dlPool: ExecutorService? = null
     @Volatile private var udpDnsPool: ExecutorService? = null
+
     @Volatile private var upLimiter: DiskRateLimiter = DiskRateLimiter(5.5)
+    @Volatile private var up2Limiter: DiskRateLimiter = DiskRateLimiter(5.5)
+    @Volatile private var rxLimiter: DiskRateLimiter = DiskRateLimiter(6.0)
     @Volatile private var dlLimiter: DiskRateLimiter = DiskRateLimiter(4.0)
+    @Volatile private var vkSendLimiter: DiskRateLimiter = DiskRateLimiter(12.0, minMs = 75L)
+
     @Volatile private var upFolder: String = DISK_FOLDERS_CANDIDATES[0]
+    @Volatile private var up2Folder: String = DISK_FOLDERS_CANDIDATES[0]
+    @Volatile private var rxFolder: String = DISK_FOLDERS_CANDIDATES[0]
     @Volatile private var dlFolder: String = DISK_FOLDERS_CANDIDATES[0]
     @Volatile private var upOauthToken: String = ""
+    @Volatile private var up2OauthToken: String = ""
+    @Volatile private var rxOauthToken: String = ""
     @Volatile private var dlOauthToken: String = ""
+    @Volatile private var activeDiskCount: Int = 1
     @Volatile private var dualDiskActive: Boolean = false
+    @Volatile private var hasSeparateUp2: Boolean = false
+    @Volatile private var hasSeparateRx: Boolean = false
+
+    @Volatile private var vkTransportActive: Boolean = false
+    @Volatile private var vkTokenPhone: String = ""
+    @Volatile private var vkGroupId: Long = 0L
+    @Volatile private var vkUserId: Long = 0L
+    @Volatile private var vkApiHost: String = MirageVkPrefs.DEFAULT_API_HOST
+
     @Volatile private var masterKey: ByteArray = ByteArray(0)
     @Volatile private var bypassRu: Boolean = true
     @Volatile private var blockTrackers: Boolean = true
@@ -301,26 +312,60 @@ class MirageClient(
 
     fun start(settings: SettingsSnapshot): Pair<Boolean, String> {
         stop()
-        val tokUp = settings.mirageDiskToken.trim()
-        val tokDlRaw = settings.mirageDiskDlToken.trim()
+        val vkCfg = MirageVkPrefs.load(context)
         val sec = settings.mirageSecret.trim()
-        if (tokUp.isEmpty() || sec.isEmpty()) {
-            val msg = "Mirage: не задан OAuth-токен Яндекс Диска или секретный ключ"
-            lastError = msg
-            MirageStateBus.update(MirageRuntimeSnapshot(running = false, statusText = msg, lastError = msg))
-            return false to msg
-        }
-        upOauthToken = tokUp
-        dlOauthToken = if (tokDlRaw.isNotEmpty()) tokDlRaw else tokUp
-        dualDiskActive = dlOauthToken != upOauthToken
 
-        if (dualDiskActive) {
-            upLimiter = DiskRateLimiter(6.0)
-            dlLimiter = DiskRateLimiter(4.0)
+        vkTransportActive = vkCfg.isVkMode
+        vkLpReady.set(false)
+
+        if (vkTransportActive) {
+            if (!vkCfg.isVkReady || sec.isEmpty()) {
+                val msg = "Mirage VK: укажите токен телефона (vk1...), Group ID, User ID и секретный ключ"
+                lastError = msg
+                MirageStateBus.update(MirageRuntimeSnapshot(running = false, statusText = msg, lastError = msg))
+                return false to msg
+            }
+            vkTokenPhone = vkCfg.tokenPhone.trim()
+            vkGroupId = vkCfg.groupId
+            vkUserId = vkCfg.userId
+            vkApiHost = vkCfg.apiHost.ifBlank { MirageVkPrefs.DEFAULT_API_HOST }
+            vkSendLimiter = DiskRateLimiter(12.0, minMs = 75L)
         } else {
-            val shared = DiskRateLimiter(4.6)
-            upLimiter = shared
-            dlLimiter = shared
+            val tokUp = settings.mirageDiskToken.trim()
+                .let { if (it == MirageVkPrefs.VK_TOKEN_SENTINEL) "" else it }
+            val tokUp2Raw = settings.mirageDiskUp2Token.trim()
+            val tokRxRaw = settings.mirageDiskRxToken.trim()
+            val tokDlRaw = settings.mirageDiskDlToken.trim()
+            if (tokUp.isEmpty() || sec.isEmpty()) {
+                val msg = "Mirage: не задан OAuth-токен Яндекс Диска или секретный ключ"
+                lastError = msg
+                MirageStateBus.update(MirageRuntimeSnapshot(running = false, statusText = msg, lastError = msg))
+                return false to msg
+            }
+            upOauthToken = tokUp
+            up2OauthToken = if (tokUp2Raw.isNotEmpty() && tokUp2Raw != tokUp) tokUp2Raw else ""
+            dlOauthToken = if (tokDlRaw.isNotEmpty()) tokDlRaw else tokUp
+            rxOauthToken = if (tokRxRaw.isNotEmpty()) tokRxRaw else dlOauthToken
+
+            hasSeparateUp2 = up2OauthToken.isNotEmpty()
+            hasSeparateRx = rxOauthToken != dlOauthToken
+            activeDiskCount = setOf(upOauthToken, up2OauthToken, rxOauthToken, dlOauthToken).count { it.isNotEmpty() }
+            dualDiskActive = activeDiskCount >= 2
+
+            val limMap = HashMap<String, DiskRateLimiter>()
+            fun getLim(tok: String, rps: Double): DiskRateLimiter = limMap.getOrPut(tok) { DiskRateLimiter(rps) }
+            if (dualDiskActive) {
+                upLimiter = getLim(upOauthToken, 6.0)
+                up2Limiter = if (hasSeparateUp2) getLim(up2OauthToken, 6.0) else upLimiter
+                rxLimiter = getLim(rxOauthToken, if (hasSeparateRx) 6.5 else 4.2)
+                dlLimiter = getLim(dlOauthToken, if (hasSeparateRx) 4.2 else 4.0)
+            } else {
+                val shared = DiskRateLimiter(4.6)
+                upLimiter = shared
+                up2Limiter = shared
+                rxLimiter = shared
+                dlLimiter = shared
+            }
         }
 
         masterKey = deriveMasterKey(sec)
@@ -348,20 +393,26 @@ class MirageClient(
             loUpFrames.clear()
         }
         txBatchSem.drainPermits()
-        txBatchSem.release(if (dualDiskActive) 2 else 1)
+        txBatchSem.release(
+            if (vkTransportActive) 1 else if (hasSeparateUp2) 4 else if (dualDiskActive) 2 else 1
+        )
         lastSeenDlSeq = 0L
         lastError = ""
         bridgeAlive = false
         lastActivityMs = System.currentTimeMillis()
 
-        apiHttpClient = buildProtectedOkHttp(connectSec = 6, readSec = 16, writeSec = 16)
-        txBatchExec = Executors.newFixedThreadPool(if (dualDiskActive) 2 else 1) { r ->
-            Thread(r, "MirageTxBatch").apply { isDaemon = true }
+        apiHttpClient = buildProtectedOkHttp(connectSec = 7, readSec = 18, writeSec = 18)
+        if (vkTransportActive) {
+            vkLpHttpClient = buildProtectedOkHttp(connectSec = 8, readSec = 32, writeSec = 15)
+        } else {
+            txBatchExec = Executors.newFixedThreadPool(if (dualDiskActive) 2 else 1) { r ->
+                Thread(r, "MirageTxBatch").apply { isDaemon = true }
+            }
+            txSlicePool = Executors.newFixedThreadPool(if (dualDiskActive) 8 else 4) { r ->
+                Thread(r, "MirageTxSlice").apply { isDaemon = true }
+            }
+            dlPool = Executors.newFixedThreadPool(6) { r -> Thread(r, "MirageDlWorker").apply { isDaemon = true } }
         }
-        txSlicePool = Executors.newFixedThreadPool(if (dualDiskActive) 8 else 4) { r ->
-            Thread(r, "MirageTxSlice").apply { isDaemon = true }
-        }
-        dlPool = Executors.newFixedThreadPool(6) { r -> Thread(r, "MirageDlWorker").apply { isDaemon = true } }
         udpDnsPool = Executors.newFixedThreadPool(16) { r -> Thread(r, "MirageUdpDns").apply { isDaemon = true } }
 
         return try {
@@ -372,13 +423,23 @@ class MirageClient(
             running.set(true)
 
             thread(name = "MirageSocksAccept", isDaemon = true) { acceptLoop(ss) }
-            thread(name = "MirageUplinkPump", isDaemon = true) { uplinkPumpLoop() }
-            thread(name = "MirageDownlinkPump", isDaemon = true) { downlinkPumpLoop() }
-
-            val diskDesc = if (dualDiskActive) "2 ДИСКА (UP+DL раздельно)" else "1 диск (Zero-429)"
-            val directDesc = if (bypassRu) "SmartDirect=ВКЛ" else "SmartDirect=ВЫКЛ"
-            publish("⟳ Mirage v8 ($diskDesc) · рукопожатие с ПК…")
-            AppSettings.logI("MIRAGE", "Запущен MirageClient v8 на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT ($diskDesc, $directDesc, AdBlock=$blockTrackers)")
+            if (vkTransportActive) {
+                thread(name = "MirageVkDownlink", isDaemon = true) { vkDownlinkPumpLoop() }
+                thread(name = "MirageVkUplink", isDaemon = true) { vkUplinkPumpLoop() }
+                val directDesc = if (bypassRu) "SmartDirect=ВКЛ" else "SmartDirect=ВЫКЛ"
+                publish("⟳ Mirage VK (club$vkGroupId) · подключение Long Poll…")
+                AppSettings.logI("MIRAGE", "Запущен MirageClient VK Long Poll на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT (group=$vkGroupId, user=$vkUserId, api=$vkApiHost, $directDesc, AdBlock=$blockTrackers)")
+            } else {
+                thread(name = "MirageUplinkPump", isDaemon = true) { uplinkPumpLoop() }
+                thread(name = "MirageDownlinkPump", isDaemon = true) { downlinkPumpLoop() }
+                if (hasSeparateRx) {
+                    thread(name = "MirageFastRxPump", isDaemon = true) { fastRxPumpLoop() }
+                }
+                val diskDesc = "${activeDiskCount}D" + if (activeDiskCount >= 4) " (2UP+RX+DL)" else ""
+                val directDesc = if (bypassRu) "SmartDirect=ВКЛ" else "SmartDirect=ВЫКЛ"
+                publish("⟳ Mirage v9 ($diskDesc) · рукопожатие с ПК…")
+                AppSettings.logI("MIRAGE", "Запущен MirageClient v9 на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT ($diskDesc, $directDesc, AdBlock=$blockTrackers)")
+            }
             true to ""
         } catch (e: Exception) {
             val msg = e.message ?: e.javaClass.simpleName
@@ -390,6 +451,7 @@ class MirageClient(
 
     fun stop() {
         running.set(false)
+        vkLpReady.set(false)
         synchronized(upQueueLock) { upQueueLock.notifyAll() }
         txBatchSem.release(4)
         try { serverSocket?.close() } catch (_: Exception) {}
@@ -401,6 +463,11 @@ class MirageClient(
         txSlicePool = null
         dlPool = null
         udpDnsPool = null
+        try { vkLpHttpClient?.dispatcher?.cancelAll() } catch (_: Exception) {}
+        try { vkLpHttpClient?.dispatcher?.executorService?.shutdownNow() } catch (_: Exception) {}
+        try { vkLpHttpClient?.connectionPool?.evictAll() } catch (_: Exception) {}
+        vkLpHttpClient = null
+        try { apiHttpClient?.dispatcher?.cancelAll() } catch (_: Exception) {}
         try { apiHttpClient?.dispatcher?.executorService?.shutdownNow() } catch (_: Exception) {}
         try { apiHttpClient?.connectionPool?.evictAll() } catch (_: Exception) {}
         apiHttpClient = null
@@ -586,7 +653,7 @@ class MirageClient(
     private fun buildNxDomainResponse(query: ByteArray, qEnd: Int): ByteArray {
         val out = ByteArrayOutputStream(qEnd)
         out.write(query[0].toInt()); out.write(query[1].toInt())
-        out.write(0x81); out.write(0x83) // QR=1, RD=1, RA=1, RCODE=3 (NXDOMAIN)
+        out.write(0x81); out.write(0x83)
         out.write(0); out.write(1)
         out.write(0); out.write(0)
         out.write(0); out.write(0)
@@ -688,7 +755,6 @@ class MirageClient(
         dnsQuery: ByteArray
     ) {
         val qInfo = parseDnsQuestion(dnsQuery)
-        // Мгновенно режем мусорную телеметрию и рекламу ещё на уровне DNS (0 нагрузки на канал!)
         if (blockTrackers && qInfo != null && isJunkTrackerHost(qInfo.first)) {
             val nx = buildNxDomainResponse(dnsQuery, qInfo.third)
             blockedTrackersCount.incrementAndGet()
@@ -881,7 +947,6 @@ class MirageClient(
                 return
             }
 
-            // Умный DIRECT для РФ-доменов: экономит >50% квоты Диска + авто-откат в Mirage, если Yota режет TLS!
             if (bypassRu && isDirectRuHost(effectiveHost) && !isDirectBlockedCached(effectiveHost)) {
                 val direct = openProtectedDirect(effectiveHost, port)
                 if (direct != null) {
@@ -906,7 +971,7 @@ class MirageClient(
                     if (directVerified) {
                         val dc = directOkCount.incrementAndGet()
                         if (dc <= 8L) {
-                            AppSettings.logI("MIRAGE", "→ DIRECT ✓ $effectiveHost:$port (экономия квоты Диска)")
+                            AppSettings.logI("MIRAGE", "→ DIRECT ✓ $effectiveHost:$port")
                         }
                         if (firstDirectResp != null) {
                             out.write(firstDirectResp)
@@ -1033,7 +1098,7 @@ class MirageClient(
         }
     }
 
-    private fun drainUplinkBatch(targetMaxBytes: Int): ByteArray {
+    private fun drainUplinkBatch(targetMaxBytes: Int, waitMs: Long = 35L): ByteArray {
         val out = ByteArrayOutputStream(targetMaxBytes)
         synchronized(upQueueLock) {
             while (hiUpFrames.isEmpty() && loUpFrames.isEmpty() && running.get()) {
@@ -1041,8 +1106,7 @@ class MirageClient(
             }
             if (!running.get()) return ByteArray(0)
 
-            // 35 мс окно склейки: собирает несколько OPEN/DATA в 1 сжатый чанк -> меньше PATCH-запросов!
-            val deadline = System.currentTimeMillis() + 35L
+            val deadline = System.currentTimeMillis() + waitMs
             while (running.get()) {
                 var queuedBytes = 0
                 for (f in hiUpFrames) {
@@ -1107,6 +1171,310 @@ class MirageClient(
         }
     }
 
+    // ==================== ТРАНСПОРТ 2: VK BOTS LONG POLL ====================
+
+    private fun vkApiCall(
+        method: String,
+        params: Map<String, String>,
+        useLimiter: Boolean = true
+    ): Triple<Int, JSONObject?, String> {
+        val cli = apiHttpClient ?: return Triple(-1, null, "client_stopped")
+        if (useLimiter && !vkSendLimiter.acquire(running)) return Triple(-2, null, "stopped")
+        return try {
+            val fb = FormBody.Builder()
+            for ((k, v) in params) fb.add(k, v)
+            fb.add("access_token", vkTokenPhone)
+            fb.add("v", VK_API_VERSION)
+
+            val req = Request.Builder()
+                .url("https://$vkApiHost/method/$method")
+                .header("User-Agent", "PorivNet-MirageVK/10.0")
+                .post(fb.build())
+                .build()
+
+            cli.newCall(req).execute().use { resp ->
+                val httpCode = resp.code
+                val body = resp.body?.string().orEmpty()
+                if (httpCode == 429) {
+                    count429.incrementAndGet()
+                    vkSendLimiter.note429(1.0)
+                    return Triple(429, null, "HTTP 429")
+                }
+                if (httpCode !in 200..299) {
+                    return Triple(httpCode, null, "HTTP $httpCode ${body.take(120)}")
+                }
+                val json = JSONObject(body)
+                if (json.has("error")) {
+                    val err = json.optJSONObject("error")
+                    val ec = err?.optInt("error_code", -1) ?: -1
+                    val em = err?.optString("error_msg", "vk_err").orEmpty()
+                    if (ec == 6 || ec == 9 || ec == 29) {
+                        count429.incrementAndGet()
+                        vkSendLimiter.note429(if (ec == 9) 2.0 else 0.6)
+                    }
+                    return Triple(ec, null, "VK[$ec] $em")
+                }
+                vkSendLimiter.noteOk()
+                Triple(0, json, "")
+            }
+        } catch (e: Exception) {
+            Triple(-1, null, "${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun vkSendTextMessage(text: String): Pair<Boolean, String> {
+        var lastErr = ""
+        for (attempt in 0 until 6) {
+            if (!running.get()) return false to "stopped"
+            val rid = (rng.nextInt() and 0x7FFFFFFF).coerceAtLeast(1)
+            val (code, _, err) = vkApiCall(
+                method = "messages.send",
+                params = mapOf(
+                    "peer_id" to vkUserId.toString(),
+                    "random_id" to rid.toString(),
+                    "message" to text
+                ),
+                useLimiter = true
+            )
+            if (code == 0) return true to ""
+            lastErr = err
+            val sleepMs = when (code) {
+                6 -> 350L * (attempt + 1)
+                9 -> 1500L * (attempt + 1)
+                else -> 300L * (attempt + 1)
+            }
+            try { Thread.sleep(minOf(sleepMs, 4000L)) } catch (_: InterruptedException) { return false to "interrupted" }
+        }
+        return false to lastErr
+    }
+
+    private fun sendChunkViaVk(seq: Long, encBlob: ByteArray): Pair<Boolean, String> {
+        val b64 = Base64.encodeToString(encBlob, Base64.NO_WRAP)
+        val slices = ArrayList<String>((b64.length / VK_B64_SLICE_CHARS) + 1)
+        var offset = 0
+        while (offset < b64.length) {
+            val end = minOf(b64.length, offset + VK_B64_SLICE_CHARS)
+            slices.add(b64.substring(offset, end))
+            offset = end
+        }
+        if (slices.isEmpty()) return true to "VK(0p)"
+        val total = slices.size
+        for (idx in 0 until total) {
+            val msg = "MU|$epoch|$seq|$idx|$total|${slices[idx]}"
+            val (ok, err) = vkSendTextMessage(msg)
+            if (!ok) return false to err
+        }
+        return true to "VK(${total}p)"
+    }
+
+    private fun vkUplinkPumpLoop() {
+        val waitStart = System.currentTimeMillis()
+        while (running.get() && !vkLpReady.get() && (System.currentTimeMillis() - waitStart) < 2500L) {
+            try { Thread.sleep(100L) } catch (_: InterruptedException) { return }
+        }
+        if (!running.get()) return
+
+        enqueueUplinkFrame(FRAME_PING, 0, "MIRAGE_HELLO".toByteArray(Charsets.US_ASCII), highPriority = true)
+        var lastHelloMs = System.currentTimeMillis()
+
+        while (running.get()) {
+            if (!bridgeAlive && (System.currentTimeMillis() - lastHelloMs) >= 12_000L) {
+                lastHelloMs = System.currentTimeMillis()
+                enqueueUplinkFrame(FRAME_PING, 0, "MIRAGE_HELLO".toByteArray(Charsets.US_ASCII), highPriority = true)
+            }
+
+            val raw = drainUplinkBatch(targetMaxBytes = 2500, waitMs = 30L)
+            if (raw.isEmpty()) continue
+
+            val seq = upSeq.incrementAndGet()
+            val prepared = maybeCompressUplink(raw)
+            val inner = packInner(epoch, seq, 0, prepared)
+            val enc = encryptMirage(epoch, seq, 0, inner)
+
+            val (ok, infoOrErr) = sendChunkViaVk(seq, enc)
+            if (ok) {
+                chunksUp.incrementAndGet()
+                if (chunksUp.get() <= 6L) {
+                    AppSettings.logI("MIRAGE", "↑ [$infoOrErr] seq=$seq (${enc.size}Б, raw=${raw.size}Б)")
+                }
+                publishStatusNow()
+            } else if (running.get()) {
+                logWarnThrottled("↑ Ошибка VK аплинка seq=$seq: $infoOrErr")
+                synchronized(upQueueLock) {
+                    hiUpFrames.addFirst(raw)
+                    upQueueLock.notifyAll()
+                }
+                try { Thread.sleep(500L) } catch (_: InterruptedException) { break }
+            }
+        }
+    }
+
+    private fun ingestVkDownlinkText(text: String, readyOut: MutableList<DecryptedMirage>) {
+        if (!text.startsWith("MD|")) return
+        val parts = text.split("|", limit = 6)
+        if (parts.size != 6) return
+        val ep = parts[1].toIntOrNull() ?: return
+        val sq = parts[2].toLongOrNull() ?: return
+        val pIdx = parts[3].toIntOrNull() ?: return
+        val pTot = parts[4].toIntOrNull() ?: return
+        val slice = parts[5]
+        if (pTot <= 0 || pIdx < 0 || pIdx >= pTot) return
+
+        val key = "$ep:$sq"
+        if (seenDlKeys.contains(key)) return
+
+        val fullB64 = if (pTot == 1) {
+            slice
+        } else {
+            val asm = rxReassembly.computeIfAbsent(key) { RxAssembly(pTot) }
+            asm.parts[pIdx] = slice
+            if (asm.parts.size < pTot) return
+            rxReassembly.remove(key)
+            buildString {
+                for (i in 0 until pTot) {
+                    val s = asm.parts[i] ?: return
+                    append(s)
+                }
+            }
+        }
+
+        val blob = try { Base64.decode(fullB64, Base64.DEFAULT) } catch (_: Exception) { return }
+        val (parsed, decErr) = decryptMirage(blob)
+        if (parsed == null) {
+            logWarnThrottled("↓ Ошибка расшифровки VK MD|$ep|$sq: $decErr")
+            return
+        }
+        if (parsed.direction != 1) return
+        if (!seenDlKeys.add("${parsed.epoch}:${parsed.seq}")) return
+        if (seenDlKeys.size > 16384) seenDlKeys.clear()
+        readyOut.add(parsed)
+    }
+
+    private fun vkDownlinkPumpLoop() {
+        val (setCode, _, setErr) = vkApiCall(
+            method = "groups.setLongPollSettings",
+            params = mapOf(
+                "group_id" to vkGroupId.toString(),
+                "enabled" to "1",
+                "api_version" to VK_API_VERSION,
+                "message_new" to "1",
+                "message_reply" to "1"
+            ),
+            useLimiter = false
+        )
+        if (setCode == 0) {
+            AppSettings.logI("MIRAGE", "✓ VK Long Poll Settings подтверждены (v$VK_API_VERSION, message_reply=1)")
+        } else if (running.get()) {
+            AppSettings.logW("MIRAGE", "VK setLongPollSettings: $setErr")
+        }
+
+        while (running.get()) {
+            try {
+                val (lpCode, lpRoot, lpErr) = vkApiCall(
+                    method = "groups.getLongPollServer",
+                    params = mapOf("group_id" to vkGroupId.toString()),
+                    useLimiter = false
+                )
+                if (lpCode != 0 || lpRoot == null) {
+                    logWarnThrottled("↓ VK getLongPollServer: $lpErr")
+                    publishStatusNow()
+                    try { Thread.sleep(2000L) } catch (_: InterruptedException) { break }
+                    continue
+                }
+                val resp = lpRoot.optJSONObject("response")
+                val server = resp?.optString("server", "").orEmpty()
+                val key = resp?.optString("key", "").orEmpty()
+                var ts = resp?.opt("ts")?.toString().orEmpty()
+                if (server.isEmpty() || key.isEmpty()) {
+                    logWarnThrottled("↓ VK Long Poll вернул пустой server/key")
+                    try { Thread.sleep(2000L) } catch (_: InterruptedException) { break }
+                    continue
+                }
+
+                vkLpReady.set(true)
+                AppSettings.logI("MIRAGE", "✓ VK Long Poll подключён (group=$vkGroupId, ts=$ts)")
+                publishStatusNow()
+
+                val lpCli = vkLpHttpClient ?: break
+                while (running.get()) {
+                    val url = "$server?act=a_check" +
+                        "&key=${URLEncoder.encode(key, "UTF-8")}" +
+                        "&ts=${URLEncoder.encode(ts, "UTF-8")}" +
+                        "&wait=20"
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", "PorivNet-MirageVK/10.0")
+                        .get()
+                        .build()
+
+                    val evBody = lpCli.newCall(req).execute().use { r ->
+                        if (!r.isSuccessful) throw RuntimeException("LP HTTP ${r.code}")
+                        r.body?.string().orEmpty()
+                    }
+                    if (!running.get()) break
+
+                    val ev = JSONObject(evBody)
+                    if (ev.has("failed")) {
+                        val fCode = ev.optInt("failed", 0)
+                        if (fCode == 1) {
+                            ts = ev.opt("ts")?.toString().orEmpty()
+                            continue
+                        }
+                        AppSettings.logW("MIRAGE", "VK LP failed=$fCode — обновляю ключ…")
+                        break
+                    }
+
+                    ts = ev.opt("ts")?.toString().orEmpty()
+                    val nowMs = System.currentTimeMillis()
+                    if (rxReassembly.isNotEmpty()) {
+                        val itStale = rxReassembly.entries.iterator()
+                        while (itStale.hasNext()) {
+                            if (nowMs - itStale.next().value.firstSeenMs > 25_000L) itStale.remove()
+                        }
+                    }
+                    sweepStaleGapStreams()
+
+                    val updates = ev.optJSONArray("updates")
+                    if (updates != null && updates.length() > 0) {
+                        val readyChunks = ArrayList<DecryptedMirage>()
+                        for (i in 0 until updates.length()) {
+                            val upd = updates.optJSONObject(i) ?: continue
+                            val etype = upd.optString("type", "")
+                            if (etype != "message_reply" && etype != "message_new") continue
+                            val obj = upd.optJSONObject("object") ?: continue
+                            val msg = obj.optJSONObject("message") ?: obj
+                            val peerId = msg.optLong("peer_id", 0L)
+                            if (peerId != 0L && peerId != vkUserId) continue
+                            val txt = msg.optString("text", "")
+                            if (txt.startsWith("MD|")) {
+                                ingestVkDownlinkText(txt, readyChunks)
+                            }
+                        }
+                        if (readyChunks.isNotEmpty()) {
+                            readyChunks.sortWith(compareBy<DecryptedMirage> { it.epoch }.thenBy { it.seq })
+                            for (chunk in readyChunks) {
+                                lastSeenDlSeq = maxOf(lastSeenDlSeq, chunk.seq)
+                                chunksDl.incrementAndGet()
+                                dispatchDownlinkFrames(chunk.payload)
+                            }
+                            lastActivityMs = System.currentTimeMillis()
+                            publishStatusNow()
+                        }
+                    }
+                }
+            } catch (_: InterruptedException) {
+                break
+            } catch (e: Exception) {
+                if (!running.get()) break
+                logWarnThrottled("↓ VK LP reconnect: ${e.javaClass.simpleName}: ${e.message}")
+                publishStatusNow()
+                try { Thread.sleep(1500L) } catch (_: InterruptedException) { break }
+            }
+        }
+    }
+
+    // ==================== ТРАНСПОРТ 1: PURE-DISK QUAD-DISK ====================
+
     private fun ensureFolderFor(token: String, limiter: DiskRateLimiter, label: String): String {
         for (cand in DISK_FOLDERS_CANDIDATES) {
             val encPath = URLEncoder.encode(cand, "UTF-8")
@@ -1120,22 +1488,31 @@ class MirageClient(
         return DISK_FOLDERS_CANDIDATES[0]
     }
 
-    private fun ensureTxSlot(slot: Int): Boolean {
-        if (txCreated.contains(slot)) return true
+    private fun ensureTxSlot(slot: Int, diskIdx: Int): Boolean {
+        val key = diskIdx * 100 + slot
+        if (txCreated.contains(key)) return true
+        val folder = if (diskIdx == 1 && hasSeparateUp2) up2Folder else upFolder
+        val tok = if (diskIdx == 1 && hasSeparateUp2) up2OauthToken else upOauthToken
+        val lim = if (diskIdx == 1 && hasSeparateUp2) up2Limiter else upLimiter
         val name = String.format("tx%02d", slot)
-        val encPath = URLEncoder.encode("$upFolder/$name", "UTF-8")
-        val (code, _, err) = apiRequest("PUT", "$DISK_API_BASE?path=$encPath", token = upOauthToken, limiter = upLimiter)
+        val encPath = URLEncoder.encode("$folder/$name", "UTF-8")
+        val (code, _, err) = apiRequest("PUT", "$DISK_API_BASE?path=$encPath", token = tok, limiter = lim)
         if (code in listOf(200, 201, 409)) {
-            txCreated.add(slot)
+            txCreated.add(key)
             return true
         }
-        logWarnThrottled("ensureTx($name) fail: $err")
+        logWarnThrottled("ensureTx(d$diskIdx/$name) fail: $err")
         return false
     }
 
-    private fun patchOneTxSlice(slot: Int, propValue: String): Pair<Boolean, String> {
+    private fun patchOneTxSlice(slot: Int, propValue: String, diskIdx: Int): Pair<Boolean, String> {
+        val useUp2 = diskIdx == 1 && hasSeparateUp2
+        val folder = if (useUp2) up2Folder else upFolder
+        val tok = if (useUp2) up2OauthToken else upOauthToken
+        val lim = if (useUp2) up2Limiter else upLimiter
+        val key = (if (useUp2) 1 else 0) * 100 + slot
         val name = String.format("tx%02d", slot)
-        val encPath = URLEncoder.encode("$upFolder/$name", "UTF-8")
+        val encPath = URLEncoder.encode("$folder/$name", "UTF-8")
         val payload = JSONObject()
             .put("custom_properties", JSONObject().put("p", propValue))
             .toString()
@@ -1147,18 +1524,18 @@ class MirageClient(
                 "PATCH",
                 "$DISK_API_BASE?path=$encPath",
                 jsonBody = payload,
-                token = upOauthToken,
-                limiter = upLimiter
+                token = tok,
+                limiter = lim
             )
             if (code in 200..299) {
-                txCreated.add(slot)
+                txCreated.add(key)
                 return true to ""
             } else if (code == 404) {
-                txCreated.remove(slot)
-                if (!ensureTxSlot(slot)) return false to "404+ensure($name)"
+                txCreated.remove(key)
+                if (!ensureTxSlot(slot, if (useUp2) 1 else 0)) return false to "404+ensure($name)"
             } else if (code == 429) {
                 lastErr = "PATCH $name: HTTP 429"
-                continue // upLimiter уже выставил паузу
+                continue
             } else {
                 lastErr = "PATCH $name: $err"
                 try { Thread.sleep(200L * (retry + 1)) } catch (_: InterruptedException) { return false to "interrupted" }
@@ -1180,17 +1557,21 @@ class MirageClient(
         val totalParts = slices.size
 
         if (totalParts == 1) {
-            val slot = txSlotIdx.getAndIncrement() % TX_SLOTS
+            val rawIdx = txSlotIdx.getAndIncrement()
+            val slot = rawIdx % TX_SLOTS
+            val dIdx = if (hasSeparateUp2) (rawIdx % 2) else 0
             val valStr = "v4|$epoch|$seq|0|1|${slices[0]}"
-            val (ok, err) = patchOneTxSlice(slot, valStr)
+            val (ok, err) = patchOneTxSlice(slot, valStr, dIdx)
             return if (ok) (true to "TX(1p)") else (false to err)
         }
 
         val pool = txSlicePool
         if (pool == null) {
             for (idx in 0 until totalParts) {
-                val slot = txSlotIdx.getAndIncrement() % TX_SLOTS
-                val (ok, err) = patchOneTxSlice(slot, "v4|$epoch|$seq|$idx|$totalParts|${slices[idx]}")
+                val rawIdx = txSlotIdx.getAndIncrement()
+                val slot = rawIdx % TX_SLOTS
+                val dIdx = if (hasSeparateUp2) (rawIdx % 2) else 0
+                val (ok, err) = patchOneTxSlice(slot, "v4|$epoch|$seq|$idx|$totalParts|${slices[idx]}", dIdx)
                 if (!ok) return false to err
             }
             return true to "TX(${totalParts}p)"
@@ -1198,9 +1579,11 @@ class MirageClient(
 
         val tasks = ArrayList<Callable<Pair<Boolean, String>>>(totalParts)
         for (idx in 0 until totalParts) {
-            val slot = txSlotIdx.getAndIncrement() % TX_SLOTS
+            val rawIdx = txSlotIdx.getAndIncrement()
+            val slot = rawIdx % TX_SLOTS
+            val dIdx = if (hasSeparateUp2) (rawIdx % 2) else 0
             val valStr = "v4|$epoch|$seq|$idx|$totalParts|${slices[idx]}"
-            tasks.add(Callable { patchOneTxSlice(slot, valStr) })
+            tasks.add(Callable { patchOneTxSlice(slot, valStr, dIdx) })
         }
         return try {
             val futs = pool.invokeAll(tasks, 22, TimeUnit.SECONDS)
@@ -1216,7 +1599,10 @@ class MirageClient(
     }
 
     private fun uplinkPumpLoop() {
-        upFolder = ensureFolderFor(upOauthToken, upLimiter, "UP-DISK")
+        upFolder = ensureFolderFor(upOauthToken, upLimiter, "UP1-DISK")
+        if (hasSeparateUp2) {
+            up2Folder = ensureFolderFor(up2OauthToken, up2Limiter, "UP2-DISK")
+        }
         enqueueUplinkFrame(FRAME_PING, 0, "MIRAGE_HELLO".toByteArray(Charsets.US_ASCII), highPriority = true)
 
         while (running.get()) {
@@ -1382,6 +1768,100 @@ class MirageClient(
                 streams.remove(sid)
                 try { st.sock.close() } catch (_: Exception) {}
             }
+        }
+    }
+
+    private fun fastRxPumpLoop() {
+        rxFolder = ensureFolderFor(rxOauthToken, rxLimiter, "RX-DISK")
+        val (initItems, _) = diskListFolderGeneric(rxFolder, rxOauthToken, rxLimiter)
+        if (initItems != null) {
+            for (it in initItems) {
+                if (it.name.startsWith("rx") && it.rxPropVal.isNotEmpty()) {
+                    seenRxProp[it.name] = it.rxPropVal
+                }
+            }
+        }
+        var idleTicks = 0
+        while (running.get()) {
+            try {
+                val (items, listErr) = diskListFolderGeneric(rxFolder, rxOauthToken, rxLimiter)
+                if (items == null) {
+                    logWarnThrottled("↓ Ошибка листинга RX-папки: $listErr")
+                    Thread.sleep(450L)
+                    continue
+                }
+                val fastChunks = ArrayList<DecryptedMirage>()
+                for (it in items) {
+                    if (!running.get()) break
+                    if (it.name.startsWith("rx") && it.rxPropVal.isNotEmpty()) {
+                        if (seenRxProp[it.name] == it.rxPropVal) continue
+                        seenRxProp[it.name] = it.rxPropVal
+                        if (it.rxPropVal.startsWith("v5|")) {
+                            ingestRxPart(it.name, it.rxPropVal, fastChunks)
+                        }
+                    }
+                }
+                if (fastChunks.isNotEmpty()) {
+                    fastChunks.sortWith(compareBy<DecryptedMirage> { it.epoch }.thenBy { it.seq })
+                    for (chunk in fastChunks) {
+                        lastSeenDlSeq = maxOf(lastSeenDlSeq, chunk.seq)
+                        chunksDl.incrementAndGet()
+                        dispatchDownlinkFrames(chunk.payload)
+                    }
+                    lastActivityMs = System.currentTimeMillis()
+                    idleTicks = 0
+                    publishStatusNow()
+                    Thread.sleep(120L)
+                } else {
+                    val recent = (System.currentTimeMillis() - lastActivityMs) < 12_000L
+                    if (streams.isNotEmpty() || recent) {
+                        idleTicks = 0
+                        Thread.sleep(150L)
+                    } else {
+                        idleTicks++
+                        Thread.sleep(if (idleTicks < 6) 450L else 1100L)
+                    }
+                }
+            } catch (_: InterruptedException) {
+                break
+            } catch (_: Exception) {
+                try { Thread.sleep(500L) } catch (_: InterruptedException) { break }
+            }
+        }
+    }
+
+    private fun diskListFolderGeneric(folder: String, token: String, limiter: DiskRateLimiter): Pair<List<DiskItem>?, String> {
+        val encPath = URLEncoder.encode(folder, "UTF-8")
+        val fields = URLEncoder.encode(
+            "_embedded.items.name,_embedded.items.custom_properties,_embedded.items.md5,_embedded.items.file",
+            "UTF-8"
+        )
+        val (code, body, err) = apiRequest(
+            "GET",
+            "$DISK_API_BASE?path=$encPath&limit=200&fields=$fields",
+            token = token,
+            limiter = limiter
+        )
+        if (code != 200) return null to err
+        return try {
+            val arr = JSONObject(body).optJSONObject("_embedded")?.optJSONArray("items")
+            val out = ArrayList<DiskItem>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val n = o.optString("name", "")
+                    if (n.isEmpty()) continue
+                    val m = o.optString("md5", "")
+                    val f = o.optString("file", "")
+                    val rxP = if (n.startsWith("rx")) {
+                        o.optJSONObject("custom_properties")?.optString("p", "").orEmpty()
+                    } else ""
+                    out.add(DiskItem(n, m, f, rxP))
+                }
+            }
+            out to ""
+        } catch (e: Exception) {
+            null to "JSON: ${e.message}"
         }
     }
 
@@ -1640,7 +2120,7 @@ class MirageClient(
                 .url(url)
                 .header("Authorization", "OAuth $token")
                 .header("Accept", "application/json")
-                .header("User-Agent", "PorivNet-MirageClient/8.0")
+                .header("User-Agent", "PorivNet-MirageClient/10.0")
             when (method) {
                 "PUT" -> rb.put(ByteArray(0).toRequestBody(null))
                 "PATCH" -> rb.patch((jsonBody ?: "{}").toRequestBody(MEDIA_TYPE_JSON))
@@ -1707,7 +2187,7 @@ class MirageClient(
         return try {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "PorivNet-MirageClient/8.0")
+                .header("User-Agent", "PorivNet-MirageClient/10.0")
                 .get()
                 .build()
             cli.newCall(req).execute().use { resp ->
@@ -1792,7 +2272,7 @@ class MirageClient(
             h.contains("okcdn.ru") || h.contains("dzen.ru")
     }
 
-    // --- Криптография v2–v8 (CTR-HMAC-SHA256) ---
+    // --- Криптография v2–v10 (CTR-HMAC-SHA256) ---
 
     private fun deriveMasterKey(secretStr: String): ByteArray {
         val spec = PBEKeySpec(
@@ -1916,12 +2396,16 @@ class MirageClient(
     }
 
     private fun publishStatusNow() {
-        val dTag = if (dualDiskActive) "2D" else "1D"
-        val tag = if (bridgeAlive) "✓ Mirage v8($dTag)" else "⟳ Mirage v8($dTag · жду ПК)"
+        val tag = if (vkTransportActive) {
+            if (bridgeAlive) "✓ Mirage VK" else if (vkLpReady.get()) "⟳ Mirage VK (жду ПК)" else "⟳ Mirage VK (LP…)"
+        } else {
+            val dTag = "${activeDiskCount}D"
+            if (bridgeAlive) "✓ Mirage v9($dTag)" else "⟳ Mirage v9($dTag · жду ПК)"
+        }
         val errSuffix = if (lastError.isNotEmpty() && !bridgeAlive) " · $lastError" else ""
         publish(
             "$tag · пот=${streams.size} ↓${chunksDl.get()} ↑${chunksUp.get()} " +
-                "dir=${directOkCount.get()} ads=${blockedTrackersCount.get()} 429=${count429.get()}$errSuffix"
+                "dir=${directOkCount.get()} ads=${blockedTrackersCount.get()} lim=${count429.get()}$errSuffix"
         )
     }
 
