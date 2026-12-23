@@ -1091,9 +1091,11 @@ class MirageTurnEngine(
         channels.clear()
         txQueues.clear()
 
-        cfg.relays.forEachIndexed { idx, (pcIp, pcPort) ->
+        for ((idx, relayPair) in cfg.relays.withIndex()) {
+            val (pcIp, pcPort) = relayPair
+            val localIdx = channels.size
             val ch = MirageTurnChannel(
-                chIdx = idx,
+                chIdx = localIdx,
                 host = cfg.host,
                 port = cfg.port,
                 transport = cfg.transport,
@@ -1105,10 +1107,17 @@ class MirageTurnEngine(
                 protectUdp = protectUdp,
                 protectTcp = protectTcp
             )
-            ch.connectAndBind()
-            channels.add(ch)
-            txQueues.add(PriorityBlockingQueue(128))
-            logCb("✓ VK-TURN Ch#$idx готов (${cfg.transport.uppercase()} ${cfg.host}:${cfg.port} · Relay ${ch.relayedAddrStr})")
+            try {
+                ch.connectAndBind()
+                channels.add(ch)
+                txQueues.add(PriorityBlockingQueue(128))
+                logCb("✓ VK-TURN Ch#$localIdx готов (${cfg.transport.uppercase()} ${cfg.host}:${cfg.port} · Relay ${ch.relayedAddrStr})")
+            } catch (e: Exception) {
+                try { ch.close() } catch (_: Exception) {}
+                if (channels.isEmpty()) throw e
+                logCb("[WARN] VK-TURN Ch#$idx пропущен (${e.message}) — работаю на ${channels.size} кан.")
+                if (e.message?.contains("486") == true) break
+            }
         }
 
         for (ch in channels) {
