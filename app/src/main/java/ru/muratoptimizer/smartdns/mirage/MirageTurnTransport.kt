@@ -19,7 +19,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.TreeMap
-import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.PriorityBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -404,7 +404,7 @@ class MirageTurnChannel(
     private val sendLock = Any()
     private val pacerLock = Any()
     private val rateBps = maxOf(0.3, paceMbps) * 1_000_000.0 / 8.0
-    private val maxBurst = 14000.0
+    private val maxBurst = 48000.0
     private var tokens = maxBurst
     private var lastPacerNs = System.nanoTime()
 
@@ -767,17 +767,17 @@ class MirageTurnChannel(
                     return
                 }
                 val need = bytes - tokens
-                sleepMs = maxOf(1L, minOf(40L, ((need / rateBps) * 1000.0).toLong()))
+                sleepMs = maxOf(1L, minOf(12L, ((need / rateBps) * 1000.0).toLong()))
             }
             try { Thread.sleep(sleepMs) } catch (_: InterruptedException) { return }
         }
     }
 
-    fun sendRtpEncrypted(encBlob: ByteArray) {
+    fun sendRtpEncrypted(encBlob: ByteArray, bypassPacer: Boolean = false) {
         if (closed.get()) return
         val seq = rtpSeq.incrementAndGet() and 0xFFFF
         val rtp = MirageTurnCrypto.wrapRtp(encBlob, seq, chIdx)
-        paceConsume(rtp.size + 4)
+        if (!bypassPacer) paceConsume(rtp.size + 4)
         if (closed.get()) return
         val paddedLen = if (transport == "udp") rtp.size else pad4(rtp.size)
         val wire = ByteArray(4 + paddedLen)
@@ -820,7 +820,7 @@ class MirageArqStream(
 ) {
     companion object {
         private const val WINDOW_PKTS = 64
-        private const val BASE_RETX_MS = 220L
+        private const val BASE_RETX_MS = 120L
     }
 
     private data class Unacked(
@@ -838,7 +838,7 @@ class MirageArqStream(
 
     private var nextTxSeq = 0
     private val txUnacked = TreeMap<Int, Unacked>()
-    private var srttMs = 80.0
+    private var srttMs = 60.0
 
     private var rxExpected = 0
     private val rxOoo = HashMap<Int, Triple<Int, Int, ByteArray>>()
@@ -937,7 +937,7 @@ class MirageArqStream(
                 sendAckNow = true
             }
             rxSinceAck++
-            if (rxSinceAck >= 4 || ftype == MirageTurnCrypto.FT_TCP_OPEN_OK || ftype == MirageTurnCrypto.FT_TCP_CLOSE) {
+            if (rxSinceAck >= 2 || ftype == MirageTurnCrypto.FT_TCP_OPEN_OK || ftype == MirageTurnCrypto.FT_TCP_CLOSE) {
                 sendAckNow = true
             } else if (ackDirtyMs == 0L) {
                 ackDirtyMs = System.currentTimeMillis()
@@ -981,7 +981,7 @@ class MirageArqStream(
         var ackNow = 0
         var dead = false
         lock.withLock {
-            val rto = maxOf(BASE_RETX_MS, minOf(1800L, (srttMs * 2.8).toLong()))
+            val rto = maxOf(BASE_RETX_MS, minOf(1500L, (srttMs * 2.2).toLong()))
             ackNow = rxExpected
             for ((s, ent) in txUnacked) {
                 if (ent.sacked) continue
@@ -998,7 +998,7 @@ class MirageArqStream(
                     retxList.add(s to ent)
                 }
             }
-            if (ackDirtyMs > 0L && (now - ackDirtyMs) >= 15L) {
+            if (ackDirtyMs > 0L && (now - ackDirtyMs) >= 4L) {
                 var sack = 0
                 for (bit in 0 until 32) {
                     if (rxOoo.containsKey(rxExpected + 1 + bit)) sack = sack or (1 shl bit)
@@ -1046,8 +1046,21 @@ class MirageTurnEngine(
     private val sessionId = ByteArray(8).also { SecureRandom().nextBytes(it) }
     private val stopFlag = AtomicBoolean(false)
 
+    private class TxItem(
+        val prio: Int,
+        val order: Long,
+        val bypassPacer: Boolean,
+        val enc: ByteArray
+    ) : Comparable<TxItem> {
+        override fun compareTo(other: TxItem): Int {
+            val c = prio.compareTo(other.prio)
+            return if (c != 0) c else order.compareTo(other.order)
+        }
+    }
+
     private val channels = mutableListOf<MirageTurnChannel>()
-    private val txQueues = mutableListOf<ArrayBlockingQueue<ByteArray>>()
+    private val txQueues = mutableListOf<PriorityBlockingQueue<TxItem>>()
+    private val txOrder = AtomicLong(0L)
     private val rrIdx = AtomicInteger(0)
 
     private val streams = ConcurrentHashMap<Int, MirageArqStream>()
@@ -1094,7 +1107,7 @@ class MirageTurnEngine(
             )
             ch.connectAndBind()
             channels.add(ch)
-            txQueues.add(ArrayBlockingQueue(512))
+            txQueues.add(PriorityBlockingQueue(128))
             logCb("✓ VK-TURN Ch#$idx готов (${cfg.transport.uppercase()} ${cfg.host}:${cfg.port} · Relay ${ch.relayedAddrStr})")
         }
 
@@ -1167,9 +1180,15 @@ class MirageTurnEngine(
         sendFrame(MirageTurnCrypto.FT_UDP_DGRAM, 0, sessId, 0, 0, pl)
     }
 
-    private fun pickChannel(): Int {
+    private fun pickChannel(streamId: Int = 0): Int {
         val n = channels.size
         if (n == 0) return -1
+        if (streamId > 0) {
+            val pref = streamId % n
+            if (!channels[pref].closed.get() && txQueues[pref].size < 48) {
+                return pref
+            }
+        }
         val start = ((rrIdx.getAndIncrement() % n) + n) % n
         var best = -1
         var bestSize = Int.MAX_VALUE
@@ -1186,27 +1205,36 @@ class MirageTurnEngine(
         return best
     }
 
+    private fun isHighPriority(ftype: Int): Boolean {
+        return ftype == MirageTurnCrypto.FT_HELLO ||
+            ftype == MirageTurnCrypto.FT_HELLO_ACK ||
+            ftype == MirageTurnCrypto.FT_PING ||
+            ftype == MirageTurnCrypto.FT_PONG ||
+            ftype == MirageTurnCrypto.FT_ACK ||
+            ftype == MirageTurnCrypto.FT_UDP_DGRAM ||
+            ftype == MirageTurnCrypto.FT_TCP_OPEN ||
+            ftype == MirageTurnCrypto.FT_TCP_OPEN_OK ||
+            ftype == MirageTurnCrypto.FT_TCP_CLOSE
+    }
+
     private fun sendFrame(ftype: Int, flags: Int, streamId: Int, seq: Int, ack: Int, payload: ByteArray, forceCh: Int? = null) {
         if (stopFlag.get()) return
-        val chI = forceCh ?: pickChannel()
+        val chI = forceCh ?: pickChannel(streamId)
         if (chI < 0 || chI >= channels.size) return
         val plain = MirageTurnCrypto.packFrame(ftype, flags, streamId, seq, ack, payload)
         val enc = crypto.encrypt(plain, chI)
         val q = txQueues[chI]
-        if (!q.offer(enc)) {
-            if (ftype == MirageTurnCrypto.FT_HELLO || ftype == MirageTurnCrypto.FT_ACK || ftype == MirageTurnCrypto.FT_PING || ftype == MirageTurnCrypto.FT_PONG) {
-                q.poll()
-                q.offer(enc)
-            }
-        }
+        val hi = isHighPriority(ftype)
+        if (!hi && q.size >= 512) return
+        q.offer(TxItem(if (hi) 0 else 1, txOrder.getAndIncrement(), hi, enc))
     }
 
     private fun txLoop(ch: MirageTurnChannel) {
         val q = txQueues[ch.chIdx]
         while (!stopFlag.get() && !ch.closed.get()) {
-            val enc = try { q.poll(200, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { break } ?: continue
+            val item = try { q.poll(200, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { break } ?: continue
             try {
-                ch.sendRtpEncrypted(enc)
+                ch.sendRtpEncrypted(item.enc, bypassPacer = item.bypassPacer)
             } catch (e: Exception) {
                 if (!stopFlag.get()) logCb("[WARN] VK-TURN Ch#${ch.chIdx} TX: ${e.message}")
             }
@@ -1297,7 +1325,7 @@ class MirageTurnEngine(
                     if (!ch.closed.get()) sendFrame(MirageTurnCrypto.FT_PING, 0, 0, 0, 0, ts, forceCh = ch.chIdx)
                 }
             }
-            try { Thread.sleep(25) } catch (_: InterruptedException) { break }
+            try { Thread.sleep(8) } catch (_: InterruptedException) { break }
         }
     }
 

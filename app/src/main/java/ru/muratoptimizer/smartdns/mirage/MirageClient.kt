@@ -781,17 +781,7 @@ class MirageClient(
             )
             arq = st
 
-            if (!openLatch.await(12, TimeUnit.SECONDS) || !openOk.get()) {
-                if (openLogCount.get() <= 15) {
-                    AppSettings.logW("MIRAGE", "✖ VK-TURN OPEN таймаут/отказ: $host:$port (sid=${st.streamId})")
-                }
-                return
-            }
-            if (openLogCount.get() <= 10) {
-                AppSettings.logI("MIRAGE", "✓ VK-TURN OPEN_OK: $host:$port (sid=${st.streamId})")
-            }
-
-            // Отправляем уже прочитанные 0-RTT байты (TLS ClientHello / HTTP) чанками по MAX_CHUNK_SIZE
+            // Настоящий 0-RTT: шлём TLS ClientHello / HTTP сразу вдогонку за TCP_OPEN, не теряя RTT на ожидание OPEN_OK!
             if (initialBytes.isNotEmpty()) {
                 var off = 0
                 while (off < initialBytes.size && running.get() && !st.closed) {
@@ -801,6 +791,16 @@ class MirageClient(
                     }
                     off = end
                 }
+            }
+
+            if (!openLatch.await(12, TimeUnit.SECONDS) || !openOk.get()) {
+                if (openLogCount.get() <= 15) {
+                    AppSettings.logW("MIRAGE", "✖ VK-TURN OPEN таймаут/отказ: $host:$port (sid=${st.streamId})")
+                }
+                return
+            }
+            if (openLogCount.get() <= 10) {
+                AppSettings.logI("MIRAGE", "✓ VK-TURN OPEN_OK: $host:$port (sid=${st.streamId})")
             }
 
             sock.soTimeout = 1000
