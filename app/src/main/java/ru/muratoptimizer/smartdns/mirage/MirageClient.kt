@@ -682,7 +682,9 @@ class MirageClient(
                         nextCfg = syncedCfg.withTransportOverride(vkCfg.turnTransportOverride)
                         MirageVkPrefs.save(context, vkCfg.copy(turnInvite = syncedTok))
                         AppSettings.logI("MIRAGE", "☁ VK-TURN инвайт обновлён при переподключении: ${nextCfg.host}:${nextCfg.port}")
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        AppSettings.logW("MIRAGE", "Я.Диск при переподключении: ${e.message}")
+                    }
                 }
                 val oldEng = eng
                 try { oldEng.stop() } catch (_: Exception) {}

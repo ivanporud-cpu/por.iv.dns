@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.CRC32
+import java.util.zip.Deflater
 import java.util.zip.Inflater
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -123,8 +124,11 @@ object MirageTurnInviteParser {
         val conn1 = (URL(metaUrl).openConnection() as HttpURLConnection).apply {
             connectTimeout = 8000
             readTimeout = 8000
+            useCaches = false
             setRequestProperty("Authorization", authHdr)
             setRequestProperty("Accept", "application/json")
+            setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
+            setRequestProperty("Pragma", "no-cache")
         }
         val code1 = conn1.responseCode
         val body1 = (if (code1 in 200..299) conn1.inputStream else conn1.errorStream)
@@ -138,13 +142,33 @@ object MirageTurnInviteParser {
         val conn2 = (URL(href).openConnection() as HttpURLConnection).apply {
             connectTimeout = 8000
             readTimeout = 8000
+            useCaches = false
+            setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
+            setRequestProperty("Pragma", "no-cache")
         }
         val body2 = conn2.inputStream.bufferedReader().use { it.readText() }
         conn2.disconnect()
 
         val cfg = parseJsonObject(JSONObject(body2))
+        val rawBytes = body2.toByteArray(Charsets.UTF_8)
+        val compressed = try {
+            val def = Deflater(Deflater.BEST_COMPRESSION)
+            def.setInput(rawBytes)
+            def.finish()
+            val out = ByteArrayOutputStream(rawBytes.size)
+            val buf = ByteArray(1024)
+            while (!def.finished()) {
+                val n = def.deflate(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
+            def.end()
+            out.toByteArray()
+        } catch (_: Exception) {
+            rawBytes
+        }
         val b64 = Base64.encodeToString(
-            body2.toByteArray(Charsets.UTF_8),
+            compressed,
             Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
         )
         return cfg to ("mirage-turn://$b64")
