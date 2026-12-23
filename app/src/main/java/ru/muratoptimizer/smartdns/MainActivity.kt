@@ -929,7 +929,7 @@ class MainActivity : AppCompatActivity() {
                         try { Thread.sleep(3500L) } catch (_: InterruptedException) { break }
                         try {
                             val (cfg, freshTok) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.downloadFromYandexDisk(tok, path)
-                            if (cfg.ts >= cmdId) {
+                            if (cfg.timestamp >= cmdId) {
                                 ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.save(
                                     this@MainActivity,
                                     vkCfg.copy(
