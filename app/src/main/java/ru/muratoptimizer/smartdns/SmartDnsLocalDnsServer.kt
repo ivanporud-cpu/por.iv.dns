@@ -75,8 +75,8 @@ class SmartDnsLocalDnsServer(
                 }
                 val seq = AtomicInteger(1)
                 val workers = ThreadPoolExecutor(
-                    4,
-                    20,
+                    16,
+                    32,
                     30L,
                     TimeUnit.SECONDS,
                     ArrayBlockingQueue(256),

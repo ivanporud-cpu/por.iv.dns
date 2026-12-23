@@ -1040,6 +1040,18 @@ class MirageClient(
         return out.toByteArray()
     }
 
+    private fun buildEmptyNoErrorResponse(query: ByteArray, qEnd: Int): ByteArray {
+        val out = ByteArrayOutputStream(qEnd)
+        out.write(query[0].toInt()); out.write(query[1].toInt())
+        out.write(0x81); out.write(0x80)
+        out.write(0); out.write(1)
+        out.write(0); out.write(0)
+        out.write(0); out.write(0)
+        out.write(0); out.write(0)
+        out.write(query, 12, qEnd - 12)
+        return out.toByteArray()
+    }
+
     // --- SOCKS5 UDP ASSOCIATE (cmd = 3) ---
 
     private fun handleUdpAssociate(ctrlSock: Socket, inp: DataInputStream, out: OutputStream) {
@@ -1140,13 +1152,43 @@ class MirageClient(
             return
         }
 
+        // В режиме VK-TURN резолвинг доменов идёт на ПК-мосте: отвечаем за 0 мс без ожидания операторского DNS!
+        if (vkTurnActive && qInfo != null) {
+            val (qHost, qType, qEnd) = qInfo
+            // Мгновенный пустой NOERROR для AAAA (28), SVCB (64) и HTTPS (65) — отключает задержки IPv6 и QUIC/HTTP3
+            if (qType == 28 || qType == 64 || qType == 65) {
+                sendSocksUdpReply(relayUdp, clientAddr, clientPort, socksHdr, buildEmptyNoErrorResponse(dnsQuery, qEnd))
+                return
+            }
+            if (qType == 1) {
+                val respBytes = when {
+                    qHost == "localhost" -> buildSyntheticAResponse(dnsQuery, qEnd, byteArrayOf(127, 0, 0, 1))
+                    qHost.contains('.') && !qHost.endsWith(".local") && !qHost.endsWith(".arpa") -> {
+                        val fakeIp = allocateFakeIp(qHost)
+                        val fc = fakeDnsCount.incrementAndGet()
+                        if (fc <= 5L) {
+                            AppSettings.logI("MIRAGE", "⚡ Instant FakeIP-DNS для $qHost -> 198.${fakeIp[1].toInt() and 0xFF}.${fakeIp[2].toInt() and 0xFF}.${fakeIp[3].toInt() and 0xFF}")
+                        }
+                        buildSyntheticAResponse(dnsQuery, qEnd, fakeIp)
+                    }
+                    else -> buildEmptyNoErrorResponse(dnsQuery, qEnd)
+                }
+                sendSocksUdpReply(relayUdp, clientAddr, clientPort, socksHdr, respBytes)
+                val cnt = udpDnsOkCount.incrementAndGet()
+                if (cnt == 1L || cnt == 10L) {
+                    AppSettings.logI("MIRAGE", "✓ VK-TURN Instant FakeIP-DNS доставил $cnt ответов (0 мс)")
+                }
+                return
+            }
+        }
+
         val localDnsPort = SmartDnsLocalDnsServer.activeBoundPort
         var s: DatagramSocket? = null
         var finalResp: ByteArray? = null
         try {
             val loopback = InetAddress.getByName("127.0.0.1")
             s = DatagramSocket(0, loopback)
-            s.soTimeout = 2400
+            s.soTimeout = if (vkTurnActive) 900 else 2400
             s.send(DatagramPacket(dnsQuery, dnsQuery.size, loopback, localDnsPort))
             val respBuf = ByteArray(2048)
             val respPkt = DatagramPacket(respBuf, respBuf.size)
@@ -1159,22 +1201,26 @@ class MirageClient(
             try { s?.close() } catch (_: Exception) {}
         }
 
-        if (qInfo != null && qInfo.second == 1) {
-            val (qHost, _, qEnd) = qInfo
-            val validDomain = qHost.contains('.') && !qHost.endsWith(".local") && !qHost.endsWith(".arpa")
-            val r = finalResp
-            val needsFake = validDomain && (
-                r == null || r.size < 12 ||
-                    ((r[3].toInt() and 0x0F) != 0) ||
-                    (((r[6].toInt() and 0xFF) shl 8) or (r[7].toInt() and 0xFF)) == 0
-                )
-            if (needsFake) {
-                val fakeIp = allocateFakeIp(qHost)
-                finalResp = buildSyntheticAResponse(dnsQuery, qEnd, fakeIp)
-                val fc = fakeDnsCount.incrementAndGet()
-                if (fc <= 5L) {
-                    AppSettings.logI("MIRAGE", "⚡ FakeIP-DNS для $qHost -> 198.${fakeIp[1].toInt() and 0xFF}.${fakeIp[2].toInt() and 0xFF}.${fakeIp[3].toInt() and 0xFF}")
+        if (qInfo != null) {
+            val (qHost, qType, qEnd) = qInfo
+            if (qType == 1) {
+                val validDomain = qHost.contains('.') && !qHost.endsWith(".local") && !qHost.endsWith(".arpa")
+                val r = finalResp
+                val needsFake = validDomain && (
+                    r == null || r.size < 12 ||
+                        ((r[3].toInt() and 0x0F) != 0) ||
+                        (((r[6].toInt() and 0xFF) shl 8) or (r[7].toInt() and 0xFF)) == 0
+                    )
+                if (needsFake) {
+                    val fakeIp = allocateFakeIp(qHost)
+                    finalResp = buildSyntheticAResponse(dnsQuery, qEnd, fakeIp)
+                    val fc = fakeDnsCount.incrementAndGet()
+                    if (fc <= 5L) {
+                        AppSettings.logI("MIRAGE", "⚡ FakeIP-DNS для $qHost -> 198.${fakeIp[1].toInt() and 0xFF}.${fakeIp[2].toInt() and 0xFF}.${fakeIp[3].toInt() and 0xFF}")
+                    }
                 }
+            } else if (finalResp == null && (qType == 28 || qType == 64 || qType == 65 || vkTurnActive)) {
+                finalResp = buildEmptyNoErrorResponse(dnsQuery, qEnd)
             }
         }
 
@@ -1334,7 +1380,7 @@ class MirageClient(
                         try {
                             direct.getOutputStream().write(initialBytes)
                             direct.getOutputStream().flush()
-                            direct.soTimeout = 1250
+                            direct.soTimeout = if (vkTurnActive) 750 else 1250
                             val probeBuf = ByteArray(16_384)
                             val rn = direct.getInputStream().read(probeBuf)
                             if (rn > 0) {
@@ -1424,11 +1470,24 @@ class MirageClient(
     private fun openProtectedDirect(host: String, port: Int): Socket? {
         return try {
             val net: Network? = WifiProfileMonitor.getActiveUnderlyingNetwork(context)
-            val addr = if (net != null) net.getByName(host) else InetAddress.getByName(host)
+            val pool = udpDnsPool
+            val addr: InetAddress = if (vkTurnActive && pool != null) {
+                val fut = pool.submit(Callable {
+                    if (net != null) net.getByName(host) else InetAddress.getByName(host)
+                })
+                try {
+                    fut.get(700L, TimeUnit.MILLISECONDS)
+                } catch (e: Exception) {
+                    fut.cancel(true)
+                    return null
+                }
+            } else {
+                if (net != null) net.getByName(host) else InetAddress.getByName(host)
+            }
             val s = if (net != null) net.socketFactory.createSocket() else Socket()
             protectSocket(s)
             s.tcpNoDelay = true
-            s.connect(InetSocketAddress(addr, port), 1600)
+            s.connect(InetSocketAddress(addr, port), if (vkTurnActive) 850 else 1600)
             s.soTimeout = 45_000
             s
         } catch (_: Exception) {
