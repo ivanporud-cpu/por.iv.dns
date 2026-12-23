@@ -588,7 +588,7 @@ class MirageClient(
             }
         }
 
-        val finalCfg = parsedCfg.withTransportOverride(vkCfg.turnTransportOverride)
+        val finalCfg = parsedCfg!!.withTransportOverride(vkCfg.turnTransportOverride)
         val eng = MirageTurnEngine(
             cfg = finalCfg,
             protectUdp = { ds -> protectDatagram(ds) },
