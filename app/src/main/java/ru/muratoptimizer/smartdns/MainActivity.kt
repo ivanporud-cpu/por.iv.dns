@@ -2713,6 +2713,17 @@ class MainActivity : AppCompatActivity() {
         val domSummaryText = "$packsStr · своих: ${settings.customDomains.size}"
         tvDomainsSummary.text = domSummaryText
         tvAiDomainsQuickSub.text = domSummaryText
+        val vkTurnActiveNow = VpnStateBus.isRunning() && settings.mirageEnabled && !settings.vlessEnabled
+        if (!vkTurnStarting) {
+            btnPowerVkTurn?.setBackgroundResource(if (vkTurnActiveNow) R.drawable.bg_power_on else R.drawable.bg_power_off)
+            tvPowerVkTurnTitle?.text = if (vkTurnActiveNow) "🚀 VK-TURN · АКТИВЕН" else "🚀 VK-TURN"
+            tvPowerVkTurnSub?.text = if (vkTurnActiveNow) {
+                val mSt = ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot.statusText
+                mSt.ifBlank { "Туннель к ПК активен · нажмите для выключения" }
+            } else {
+                "Автоинвайт Я.Диск → туннель ПК"
+            }
+        }
         val vkTurnActiveNow = snap.running && settings.mirageEnabled && !settings.vlessEnabled
         if (!vkTurnStarting) {
             btnPowerVkTurn?.setBackgroundResource(if (vkTurnActiveNow) R.drawable.bg_power_on else R.drawable.bg_power_off)
