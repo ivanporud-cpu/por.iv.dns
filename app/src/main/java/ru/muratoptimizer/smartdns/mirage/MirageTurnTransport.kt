@@ -704,7 +704,12 @@ class MirageTurnChannel(
     fun refresh(): Boolean {
         return try {
             val lt = ByteBuffer.allocate(4).putInt(600).array()
-            val r = asyncStun(MSG_REFRESH_REQ, listOf(ATTR_LIFETIME to lt))
+            var r = asyncStun(MSG_REFRESH_REQ, listOf(ATTR_LIFETIME to lt))
+            if (r.type != MSG_REFRESH_OK && r.errCode == 438 && r.nonce.isNotEmpty()) {
+                nonce = r.nonce
+                if (r.realm.isNotEmpty()) realm = r.realm
+                r = asyncStun(MSG_REFRESH_REQ, listOf(ATTR_LIFETIME to lt))
+            }
             if (r.type != MSG_REFRESH_OK) return false
             val peerAttr = ATTR_XOR_PEER_ADDR to xorEncodeAddr(peerHost, peerPort)
             val chAttr = ATTR_CHANNEL_NUMBER to byteArrayOf(
@@ -712,7 +717,12 @@ class MirageTurnChannel(
                 (CHANNEL_NUM and 0xFF).toByte(),
                 0, 0
             )
-            asyncStun(MSG_CHANNEL_BIND_REQ, listOf(chAttr, peerAttr))
+            var rb = asyncStun(MSG_CHANNEL_BIND_REQ, listOf(chAttr, peerAttr))
+            if (rb.type != MSG_CHANNEL_BIND_OK && rb.errCode == 438 && rb.nonce.isNotEmpty()) {
+                nonce = rb.nonce
+                if (rb.realm.isNotEmpty()) realm = rb.realm
+                rb = asyncStun(MSG_CHANNEL_BIND_REQ, listOf(chAttr, peerAttr))
+            }
             lastRefreshMs = System.currentTimeMillis()
             true
         } catch (_: Exception) {
@@ -1023,6 +1033,15 @@ class MirageTurnEngine(
 
     @Volatile var connected = false
     @Volatile var pingMs = 0L
+    @Volatile var lastRxMs = System.currentTimeMillis()
+    @Volatile var refreshFailed = false
+
+    fun isLinkDead(maxIdleMs: Long = 26_000L): Boolean {
+        if (stopFlag.get() || !connected) return true
+        if (refreshFailed) return true
+        if (activeChannelCount() == 0) return true
+        return (System.currentTimeMillis() - lastRxMs) > maxIdleMs
+    }
 
     fun totalTxBytes(): Long = channels.sumOf { it.txBytes.get() }
     fun totalRxBytes(): Long = channels.sumOf { it.rxBytes.get() }
@@ -1195,6 +1214,7 @@ class MirageTurnEngine(
     }
 
     private fun handleFrame(ch: MirageTurnChannel, fr: MirageTurnCrypto.Frame) {
+        lastRxMs = System.currentTimeMillis()
         when (fr.ftype) {
             MirageTurnCrypto.FT_HELLO_ACK -> helloLatch.countDown()
             MirageTurnCrypto.FT_PING -> sendFrame(MirageTurnCrypto.FT_PONG, 0, 0, 0, 0, fr.payload, forceCh = ch.chIdx)
@@ -1234,15 +1254,19 @@ class MirageTurnEngine(
                 if (!e.value.tick(now)) it.remove()
             }
             for (ch in channels) {
-                if (!ch.closed.get() && (now - ch.lastRefreshMs) >= 240_000L) {
+                if (!ch.closed.get() && (now - ch.lastRefreshMs) >= 180_000L) {
                     ch.lastRefreshMs = now
                     Thread({
-                        if (ch.refresh()) logCb("↻ VK-TURN Ch#${ch.chIdx} Refresh OK")
-                        else logCb("[WARN] VK-TURN Ch#${ch.chIdx} Refresh сбой")
+                        if (ch.refresh()) {
+                            logCb("↻ VK-TURN Ch#${ch.chIdx} Refresh OK")
+                        } else {
+                            refreshFailed = true
+                            logCb("[WARN] VK-TURN Ch#${ch.chIdx} Refresh сбой -> автопереподключение")
+                        }
                     }, "MirageTurnRef-${ch.chIdx}").apply { isDaemon = true; start() }
                 }
             }
-            if (connected && (now - lastPing) >= 12_000L) {
+            if (connected && (now - lastPing) >= 8_000L) {
                 lastPing = now
                 val ts = ByteBuffer.allocate(8).putLong(now).array()
                 for (ch in channels) {

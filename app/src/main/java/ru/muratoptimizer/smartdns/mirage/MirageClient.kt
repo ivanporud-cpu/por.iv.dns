@@ -553,19 +553,32 @@ class MirageClient(
         lastActivityMs = System.currentTimeMillis()
         udpDnsPool = Executors.newFixedThreadPool(16) { r -> Thread(r, "MirageUdpDns").apply { isDaemon = true } }
 
+        val defaultYadiskToken = "y0__wgBEKHshaAHGNuWAyCrjJiwGjDzmKv3CEjD4dkFXt1VI_TUsNJWhPd3koCW"
+        val effectiveYadiskToken = vkCfg.turnYadiskToken.trim().ifBlank { defaultYadiskToken }
+        val effectiveYadiskPath = vkCfg.turnYadiskPath.trim().ifBlank { "/PorivNet/mirage_turn.json" }
+
         var inviteStr = vkCfg.turnInvite.trim()
         var parsedCfg: MirageTurnInviteConfig? = null
 
-        if (vkCfg.turnAutoSyncYadisk && vkCfg.turnYadiskToken.isNotBlank()) {
+        // Всегда автоподтягиваем свежий инвайт с Яндекс Диска при включении (токен зашит по умолчанию)
+        if (effectiveYadiskToken.isNotBlank()) {
             try {
                 val (syncedCfg, syncedTok) = MirageTurnInviteParser.downloadFromYandexDisk(
-                    vkCfg.turnYadiskToken,
-                    vkCfg.turnYadiskPath
+                    effectiveYadiskToken,
+                    effectiveYadiskPath
                 )
                 parsedCfg = syncedCfg
                 inviteStr = syncedTok
-                MirageVkPrefs.save(context, vkCfg.copy(turnInvite = syncedTok))
-                AppSettings.logI("MIRAGE", "☁ VK-TURN инвайт обновлён с Яндекс Диска: ${syncedCfg.host}:${syncedCfg.port} (${syncedCfg.relays.size} кан.)")
+                MirageVkPrefs.save(
+                    context,
+                    vkCfg.copy(
+                        turnInvite = syncedTok,
+                        turnYadiskToken = effectiveYadiskToken,
+                        turnYadiskPath = effectiveYadiskPath,
+                        turnAutoSyncYadisk = true
+                    )
+                )
+                AppSettings.logI("MIRAGE", "☁ VK-TURN инвайт автоподтянут с Я.Диска: ${syncedCfg.host}:${syncedCfg.port} (${syncedCfg.relays.size} кан.)")
             } catch (e: Exception) {
                 AppSettings.logW("MIRAGE", "Автосинхронизация Я.Диска не удалась (${e.message}) — использую сохранённый инвайт")
             }
@@ -621,7 +634,7 @@ class MirageClient(
             running.set(true)
 
             thread(name = "MirageSocksAccept", isDaemon = true) { acceptLoop(ss) }
-            thread(name = "MirageTurnStats", isDaemon = true) { turnStatsPumpLoop(eng, finalCfg) }
+            thread(name = "MirageTurnStats", isDaemon = true) { turnStatsPumpLoop(eng, finalCfg, vkCfg.copy(turnYadiskToken = effectiveYadiskToken, turnYadiskPath = effectiveYadiskPath, turnAutoSyncYadisk = true)) }
 
             val directDesc = if (bypassRu) "SmartDirect=ВКЛ" else "SmartDirect=ВЫКЛ"
             AppSettings.logI(
@@ -638,13 +651,63 @@ class MirageClient(
         }
     }
 
-    private fun turnStatsPumpLoop(eng: MirageTurnEngine, cfg: MirageTurnInviteConfig) {
+    private fun turnStatsPumpLoop(initialEng: MirageTurnEngine, initialCfg: MirageTurnInviteConfig, vkCfg: MirageVkConfig) {
+        var eng = initialEng
+        var cfg = initialCfg
         var lastRx = 0L
         var lastTx = 0L
         var lastT = System.currentTimeMillis()
+        var lastReconnectAttemptMs = 0L
         while (running.get() && vkTurnActive && turnEngine === eng) {
             try { Thread.sleep(1000L) } catch (_: InterruptedException) { break }
             val now = System.currentTimeMillis()
+
+            // Watchdog: если Yota NAT уронил UDP-порт или Refresh дал сбой (>26с без ответа от ПК) — бесшовно переподнимаем каналы!
+            if (eng.isLinkDead(26_000L) && (now - lastReconnectAttemptMs) >= 6_000L) {
+                lastReconnectAttemptMs = now
+                AppSettings.logW("MIRAGE", "⟳ VK-TURN: потеря связи / NAT таймаут — автопереподключение…")
+                MirageStateBus.update(
+                    MirageRuntimeSnapshot(
+                        running = true,
+                        statusText = "⟳ VK-TURN · автопереподключение…"
+                    )
+                )
+                var nextCfg = cfg
+                if (vkCfg.turnYadiskToken.isNotBlank()) {
+                    try {
+                        val (syncedCfg, syncedTok) = MirageTurnInviteParser.downloadFromYandexDisk(
+                            vkCfg.turnYadiskToken,
+                            vkCfg.turnYadiskPath
+                        )
+                        nextCfg = syncedCfg.withTransportOverride(vkCfg.turnTransportOverride)
+                        MirageVkPrefs.save(context, vkCfg.copy(turnInvite = syncedTok))
+                        AppSettings.logI("MIRAGE", "☁ VK-TURN инвайт обновлён при переподключении: ${nextCfg.host}:${nextCfg.port}")
+                    } catch (_: Exception) {}
+                }
+                val oldEng = eng
+                try { oldEng.stop() } catch (_: Exception) {}
+                val newEng = MirageTurnEngine(
+                    cfg = nextCfg,
+                    protectUdp = { ds -> protectDatagram(ds) },
+                    protectTcp = { s -> protectSocket(s) },
+                    logCb = { m -> AppSettings.logI("MIRAGE", m) }
+                )
+                if (newEng.start(handshakeTimeoutMs = 8500L)) {
+                    turnEngine = newEng
+                    eng = newEng
+                    cfg = nextCfg
+                    lastRx = 0L
+                    lastTx = 0L
+                    lastT = System.currentTimeMillis()
+                    AppSettings.logI("MIRAGE", "✓ VK-TURN автопереподключение успешно (${cfg.host}:${cfg.port})!")
+                    continue
+                } else {
+                    try { newEng.stop() } catch (_: Exception) {}
+                    AppSettings.logW("MIRAGE", "✖ VK-TURN автопереподключение не удалось — повтор через 6с")
+                    continue
+                }
+            }
+
             val dt = maxOf(0.2, (now - lastT) / 1000.0)
             lastT = now
             val rx = eng.totalRxBytes()
