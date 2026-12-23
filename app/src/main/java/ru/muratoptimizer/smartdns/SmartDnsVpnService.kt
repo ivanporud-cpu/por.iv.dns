@@ -1247,17 +1247,6 @@ class SmartDnsVpnService : VpnService() {
                 .addDnsServer(VIRTUAL_DNS_1)
                 .addDnsServer(VIRTUAL_DNS_2)
 
-            if (useMirageDisk) {
-                // Ловушка IPv6 для Mirage VK-TURN: перехватывает IPv6-пакеты в TUN (вместо зависания на IPv6 оператора)
-                // и мгновенно отбивает их RST / QUIC Version Negotiation -> быстрый откат приложений на IPv4 TCP!
-                try {
-                    builder.addAddress("fd00:10:215::2", 128)
-                    builder.addRoute("::", 0)
-                } catch (e: Exception) {
-                    AppSettings.logW("VPN", "IPv6-ловушка пропущена: ${e.message}")
-                }
-            }
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setMetered(false)
             }

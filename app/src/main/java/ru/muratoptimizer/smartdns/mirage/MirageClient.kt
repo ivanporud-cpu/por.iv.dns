@@ -241,8 +241,6 @@ class MirageClient(
     private val fakeDnsCount = AtomicLong(0L)
     private val directOkCount = AtomicLong(0L)
     private val blockedTrackersCount = AtomicLong(0L)
-    private val quicRejectedCount = AtomicLong(0L)
-    private val ipv6RejectedCount = AtomicLong(0L)
     private val count429 = AtomicLong(0L)
     private val openLogCount = AtomicInteger(0)
     private val fakeIpSeq = AtomicInteger(1)
@@ -467,8 +465,6 @@ class MirageClient(
         fakeDnsCount.set(0L)
         directOkCount.set(0L)
         blockedTrackersCount.set(0L)
-        quicRejectedCount.set(0L)
-        ipv6RejectedCount.set(0L)
         count429.set(0L)
         openLogCount.set(0)
         synchronized(upQueueLock) {
@@ -552,8 +548,6 @@ class MirageClient(
         fakeDnsCount.set(0L)
         directOkCount.set(0L)
         blockedTrackersCount.set(0L)
-        quicRejectedCount.set(0L)
-        ipv6RejectedCount.set(0L)
         openLogCount.set(0)
         lastError = ""
         lastActivityMs = System.currentTimeMillis()
@@ -1141,100 +1135,6 @@ class MirageClient(
         return out.toByteArray()
     }
 
-    /**
-     * RFC 9000 §17.2.1: Строит валидный пакет QUIC Version Negotiation с неподдерживаемой GREASE-версией.
-     * Cronet (YouTube / Chrome) получает его за ~1 мс и мгновенно переключается на TCP/HTTPS без 8-30с ожидания.
-     */
-    private fun buildQuicVersionNegotiation(pkt: ByteArray): ByteArray? {
-        if (pkt.size < 7) return null
-        if ((pkt[0].toInt() and 0x80) == 0) return null // не Long Header
-        val v0 = pkt[1].toInt() and 0xFF
-        val v1 = pkt[2].toInt() and 0xFF
-        val v2 = pkt[3].toInt() and 0xFF
-        val v3 = pkt[4].toInt() and 0xFF
-        if (v0 == 0 && v1 == 0 && v2 == 0 && v3 == 0) return null // уже Version Negotiation
-        val dcidLen = pkt[5].toInt() and 0xFF
-        if (6 + dcidLen >= pkt.size) return null
-        val scidLen = pkt[6 + dcidLen].toInt() and 0xFF
-        if (7 + dcidLen + scidLen > pkt.size) return null
-
-        val grease = if (v0 == 0x0A && v1 == 0x0A && v2 == 0x0A && v3 == 0x0A) {
-            byteArrayOf(0x1A, 0x2A, 0x3A, 0x4A)
-        } else {
-            byteArrayOf(0x0A, 0x0A, 0x0A, 0x0A)
-        }
-        val out = ByteArray(1 + 4 + 1 + scidLen + 1 + dcidLen + 4)
-        var pos = 0
-        out[pos++] = 0xC0.toByte() // Header Form = 1 (Long Header)
-        out[pos++] = 0; out[pos++] = 0; out[pos++] = 0; out[pos++] = 0 // Version = 0 (Version Negotiation)
-        out[pos++] = scidLen.toByte() // DCID ответа = SCID клиента
-        if (scidLen > 0) {
-            System.arraycopy(pkt, 7 + dcidLen, out, pos, scidLen)
-            pos += scidLen
-        }
-        out[pos++] = dcidLen.toByte() // SCID ответа = DCID клиента
-        if (dcidLen > 0) {
-            System.arraycopy(pkt, 6, out, pos, dcidLen)
-            pos += dcidLen
-        }
-        System.arraycopy(grease, 0, out, pos, 4)
-        return out
-    }
-
-    /** Мгновенный локальный DNS-ответ (0 мс) для режима VK-TURN: FakeIP для A, пустой NOERROR для AAAA/HTTPS/SVCB/прочих. */
-    private fun resolveInstantVkTurnDns(dnsQuery: ByteArray): ByteArray? {
-        val qInfo = parseDnsQuestion(dnsQuery) ?: return null
-        val (qHost, qType, qEnd) = qInfo
-        if (blockTrackers && isJunkTrackerHost(qHost)) {
-            blockedTrackersCount.incrementAndGet()
-            return buildNxDomainResponse(dnsQuery, qEnd)
-        }
-        if (qType == 1) {
-            return when {
-                qHost == "localhost" -> buildSyntheticAResponse(dnsQuery, qEnd, byteArrayOf(127, 0, 0, 1))
-                qHost.contains('.') && !qHost.endsWith(".local") && !qHost.endsWith(".arpa") -> {
-                    val fakeIp = allocateFakeIp(qHost)
-                    val fc = fakeDnsCount.incrementAndGet()
-                    if (fc <= 5L) {
-                        AppSettings.logI("MIRAGE", "⚡ Instant FakeIP-DNS для $qHost -> 198.${fakeIp[1].toInt() and 0xFF}.${fakeIp[2].toInt() and 0xFF}.${fakeIp[3].toInt() and 0xFF}")
-                    }
-                    buildSyntheticAResponse(dnsQuery, qEnd, fakeIp)
-                }
-                else -> buildEmptyNoErrorResponse(dnsQuery, qEnd)
-            }
-        }
-        // Мгновенный пустой NOERROR для AAAA (28), SVCB (64), HTTPS (65) и прочих типов — без ожидания операторского DNS
-        return buildEmptyNoErrorResponse(dnsQuery, qEnd)
-    }
-
-    /** Локальный 0-мс обработчик DNS-over-TCP (RFC 1035 §4.2.2) для режима VK-TURN. */
-    private fun handleInstantTcpDns(sock: Socket, inp: DataInputStream, out: OutputStream) {
-        try {
-            sock.soTimeout = 3000
-            while (running.get() && !sock.isClosed) {
-                val msgLen = try {
-                    inp.readUnsignedShort()
-                } catch (_: Exception) {
-                    break
-                }
-                if (msgLen < 12 || msgLen > 4096) break
-                val q = ByteArray(msgLen)
-                inp.readFully(q)
-                val resp = resolveInstantVkTurnDns(q) ?: break
-                val frame = ByteArray(2 + resp.size)
-                frame[0] = ((resp.size shr 8) and 0xFF).toByte()
-                frame[1] = (resp.size and 0xFF).toByte()
-                System.arraycopy(resp, 0, frame, 2, resp.size)
-                out.write(frame)
-                out.flush()
-                udpDnsOkCount.incrementAndGet()
-            }
-        } catch (_: Exception) {
-        } finally {
-            try { sock.close() } catch (_: Exception) {}
-        }
-    }
-
     // --- SOCKS5 UDP ASSOCIATE (cmd = 3) ---
 
     private fun handleUdpAssociate(ctrlSock: Socket, inp: DataInputStream, out: OutputStream) {
@@ -1274,21 +1174,7 @@ class MirageClient(
                         if (hdrEnd >= len) continue
                         val dstPort = ((data[hdrEnd - 2].toInt() and 0xFF) shl 8) or (data[hdrEnd - 1].toInt() and 0xFF)
 
-                        if (dstPort == 443 || dstPort == 853) {
-                            if (vkTurnActive) {
-                                val socksHdr = data.copyOfRange(0, hdrEnd)
-                                val quicPayload = data.copyOfRange(hdrEnd, len)
-                                val vn = buildQuicVersionNegotiation(quicPayload)
-                                if (vn != null) {
-                                    sendSocksUdpReply(udp, clientAddr, clientPort, socksHdr, vn)
-                                    val qc = quicRejectedCount.incrementAndGet()
-                                    if (qc <= 5L || qc == 25L) {
-                                        AppSettings.logI("MIRAGE", "⚡ QUIC (UDP:$dstPort) отбит Version Negotiation (#$qc) -> мгновенный TCP")
-                                    }
-                                }
-                            }
-                            continue
-                        }
+                        if (dstPort == 443 || dstPort == 853) continue
 
                         if (dstPort == 53) {
                             val socksHdr = data.copyOfRange(0, hdrEnd)
@@ -1349,11 +1235,28 @@ class MirageClient(
             return
         }
 
-        // В режиме VK-TURN резолвинг доменов идёт на ПК-мосте: отвечаем за 0 мс на все типы без операторского DNS!
-        if (vkTurnActive) {
-            val instantResp = resolveInstantVkTurnDns(dnsQuery)
-            if (instantResp != null) {
-                sendSocksUdpReply(relayUdp, clientAddr, clientPort, socksHdr, instantResp)
+        // В режиме VK-TURN резолвинг доменов идёт на ПК-мосте: отвечаем за 0 мс без ожидания операторского DNS!
+        if (vkTurnActive && qInfo != null) {
+            val (qHost, qType, qEnd) = qInfo
+            // Мгновенный пустой NOERROR для AAAA (28), SVCB (64) и HTTPS (65) — отключает задержки IPv6 и QUIC/HTTP3
+            if (qType == 28 || qType == 64 || qType == 65) {
+                sendSocksUdpReply(relayUdp, clientAddr, clientPort, socksHdr, buildEmptyNoErrorResponse(dnsQuery, qEnd))
+                return
+            }
+            if (qType == 1) {
+                val respBytes = when {
+                    qHost == "localhost" -> buildSyntheticAResponse(dnsQuery, qEnd, byteArrayOf(127, 0, 0, 1))
+                    qHost.contains('.') && !qHost.endsWith(".local") && !qHost.endsWith(".arpa") -> {
+                        val fakeIp = allocateFakeIp(qHost)
+                        val fc = fakeDnsCount.incrementAndGet()
+                        if (fc <= 5L) {
+                            AppSettings.logI("MIRAGE", "⚡ Instant FakeIP-DNS для $qHost -> 198.${fakeIp[1].toInt() and 0xFF}.${fakeIp[2].toInt() and 0xFF}.${fakeIp[3].toInt() and 0xFF}")
+                        }
+                        buildSyntheticAResponse(dnsQuery, qEnd, fakeIp)
+                    }
+                    else -> buildEmptyNoErrorResponse(dnsQuery, qEnd)
+                }
+                sendSocksUdpReply(relayUdp, clientAddr, clientPort, socksHdr, respBytes)
                 val cnt = udpDnsOkCount.incrementAndGet()
                 if (cnt == 1L || cnt == 10L) {
                     AppSettings.logI("MIRAGE", "✓ VK-TURN Instant FakeIP-DNS доставил $cnt ответов (0 мс)")
@@ -1481,35 +1384,10 @@ class MirageClient(
                 handleUdpAssociate(sock, inp, out)
                 return
             }
-            if (cmd != 1) {
+            if (cmd != 1 || rawHost == "ipv6") {
                 out.write(byteArrayOf(5, 7, 0, 1, 0, 0, 0, 0, 0, 0))
                 out.flush()
                 sock.close()
-                return
-            }
-            if (rawHost == "ipv6") {
-                // Отдаём 0x05 (Connection Refused) -> hev-socks5-tunnel мгновенно шлёт TCP RST, и приложение переходит на IPv4!
-                val c6 = ipv6RejectedCount.incrementAndGet()
-                if (c6 <= 5L) {
-                    AppSettings.logI("MIRAGE", "⚡ IPv6 TCP:$port отбит (RST #$c6) -> мгновенный переход на IPv4")
-                }
-                out.write(byteArrayOf(5, 5, 0, 1, 0, 0, 0, 0, 0, 0))
-                out.flush()
-                sock.close()
-                return
-            }
-
-            // В режиме VK-TURN мгновенно отбиваем DoT (TCP:853) на любые IP и обслуживаем TCP:53 локально за 0 мс
-            if (vkTurnActive && port == 853) {
-                out.write(byteArrayOf(5, 5, 0, 1, 0, 0, 0, 0, 0, 0))
-                out.flush()
-                sock.close()
-                return
-            }
-            if (vkTurnActive && port == 53) {
-                out.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 0))
-                out.flush()
-                handleInstantTcpDns(sock, inp, out)
                 return
             }
 
