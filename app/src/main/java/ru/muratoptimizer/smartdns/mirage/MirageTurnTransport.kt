@@ -541,7 +541,7 @@ class MirageTurnChannel(
     private val sendLock = Any()
     private val pacerLock = Any()
     private val rateBps = maxOf(0.3, paceMbps) * 1_000_000.0 / 8.0
-    private val maxBurst = 48000.0
+    private val maxBurst = 8000.0
     private var tokens = maxBurst
     private var lastPacerNs = System.nanoTime()
 
@@ -904,7 +904,7 @@ class MirageTurnChannel(
                     return
                 }
                 val need = bytes - tokens
-                sleepMs = maxOf(1L, minOf(12L, ((need / rateBps) * 1000.0).toLong()))
+                sleepMs = maxOf(1L, minOf(8L, ((need / rateBps) * 1000.0).toLong()))
             }
             try { Thread.sleep(sleepMs) } catch (_: InterruptedException) { return }
         }
@@ -958,6 +958,12 @@ class MirageArqStream(
 ) {
     companion object {
         private const val WINDOW_PKTS = 64
+        private const val CWND_INIT = 16.0
+        private const val CWND_MIN = 6.0
+        private const val SSTHRESH_INIT = 40.0
+        private const val MAX_RTO_PER_BURST = 4
+        private const val RTO_BURST_GAP_MS = 16L
+        private const val MAX_FAST_RETX = 4
         private const val BASE_RETX_MS = 140L
     }
 
@@ -979,6 +985,10 @@ class MirageArqStream(
     private var nextTxSeq = 0
     private val txUnacked = TreeMap<Int, Unacked>()
     private var srttMs = 80.0
+    private var cwnd = CWND_INIT
+    private var ssthresh = SSTHRESH_INIT
+    private var lastCcDropMs = 0L
+    private var lastRtoBurstMs = 0L
 
     private var rxExpected = 0
     private val rxOoo = HashMap<Int, Triple<Int, Int, ByteArray>>()
@@ -989,6 +999,19 @@ class MirageArqStream(
     @Volatile var lastActivityMs = System.currentTimeMillis()
 
     fun hasUnackedTx(): Boolean = lock.withLock { txUnacked.isNotEmpty() }
+
+    private fun onCongestionLocked(now: Long, isRto: Boolean) {
+        val cooldown = maxOf(80L, srttMs.toLong())
+        if (now - lastCcDropMs < cooldown) return
+        lastCcDropMs = now
+        if (isRto) {
+            ssthresh = maxOf(8.0, cwnd * 0.55)
+            cwnd = maxOf(CWND_MIN, cwnd * 0.5)
+        } else {
+            ssthresh = maxOf(8.0, cwnd * 0.7)
+            cwnd = maxOf(CWND_MIN, cwnd * 0.7)
+        }
+    }
 
     fun queueReliable(
         ftype: Int,
@@ -1001,10 +1024,10 @@ class MirageArqStream(
         val ackNow: Int
         val ws = AtomicLong(0L)
         lock.withLock {
-            while (txUnacked.size >= WINDOW_PKTS && !closed) {
+            while (ftype != MirageTurnCrypto.FT_TCP_CLOSE && txUnacked.size >= maxOf(CWND_MIN.toInt(), cwnd.toInt()) && !closed) {
                 val rem = dl - System.currentTimeMillis()
                 if (rem <= 0) return false
-                canSend.awaitNanos(minOf(100L, rem) * 1_000_000L)
+                canSend.awaitNanos(minOf(50L, rem) * 1_000_000L)
             }
             if (closed && ftype != MirageTurnCrypto.FT_TCP_CLOSE) return false
             seq = nextTxSeq++
@@ -1038,6 +1061,11 @@ class MirageArqStream(
                     if (e.value.retx == 0 && wt > 0L) {
                         val rtt = maxOf(10.0, minOf(1200.0, (now - wt).toDouble()))
                         srttMs = 0.8 * srttMs + 0.2 * rtt
+                        if (cwnd < ssthresh) {
+                            cwnd = minOf(WINDOW_PKTS.toDouble(), cwnd + 0.5)
+                        } else {
+                            cwnd = minOf(WINDOW_PKTS.toDouble(), cwnd + 1.0 / maxOf(1.0, cwnd))
+                        }
                     }
                     it.remove()
                     removedAny = true
@@ -1055,12 +1083,12 @@ class MirageArqStream(
                     }
                 }
                 // RFC 6675-стиль: быстрый повтор только если пакет реально ушёл в сокет (wireStamp > 0),
-                // выше него подтверждено >= 3 пакета и прошло >= max(65мс, 1.15 * srttMs). Лимит: 6 за один SACK.
+                // выше него подтверждено >= 3 пакета и прошло >= max(65мс, 1.15 * srttMs). Лимит: 4 за один SACK.
                 val sackedSeqs = txUnacked.entries.filter { it.value.sacked }.map { it.key }
                 if (sackedSeqs.size >= 3) {
                     val minWait = maxOf(65L, (srttMs * 1.15).toLong())
                     for ((s, ent) in txUnacked) {
-                        if (fastRetx.size >= 6 || s >= highest) break
+                        if (fastRetx.size >= MAX_FAST_RETX || s >= highest) break
                         if (ent.sacked) continue
                         val wt = ent.wireStamp.get()
                         if (wt <= 0L) continue
@@ -1074,6 +1102,9 @@ class MirageArqStream(
                             fastRetx.add(Triple(s, ent, newWs))
                         }
                     }
+                }
+                if (fastRetx.isNotEmpty()) {
+                    onCongestionLocked(now, isRto = false)
                 }
                 ackNow = rxExpected
             }
@@ -1147,29 +1178,36 @@ class MirageArqStream(
         lock.withLock {
             val rto = maxOf(BASE_RETX_MS, minOf(1600L, (srttMs * 2.4).toLong()))
             ackNow = rxExpected
-            for ((s, ent) in txUnacked) {
-                if (ent.sacked) continue
-                val wt = ent.wireStamp.get()
-                val refMs = if (wt <= 0L) {
-                    if (ent.queued && (now - ent.enqMs) < 2000L) continue
-                    ent.enqMs
-                } else {
-                    wt
-                }
-                val mult = when (minOf(ent.retx, 4)) {
-                    0 -> 1.0; 1 -> 1.35; 2 -> 1.82; 3 -> 2.45; else -> 3.2
-                }
-                if (now - refMs >= (rto * mult).toLong()) {
-                    if (ent.retx >= 8) {
-                        dead = true
-                        break
+            if (txUnacked.isNotEmpty() && (now - lastRtoBurstMs) >= RTO_BURST_GAP_MS) {
+                for ((s, ent) in txUnacked) {
+                    if (ent.sacked) continue
+                    val wt = ent.wireStamp.get()
+                    val refMs = if (wt <= 0L) {
+                        if (ent.queued && (now - ent.enqMs) < 2000L) continue
+                        ent.enqMs
+                    } else {
+                        wt
                     }
-                    val newWs = AtomicLong(0L)
-                    ent.enqMs = now
-                    ent.wireStamp = newWs
-                    ent.queued = true
-                    ent.retx++
-                    retxList.add(Triple(s, ent, newWs))
+                    val mult = when (minOf(ent.retx, 4)) {
+                        0 -> 1.0; 1 -> 1.35; 2 -> 1.82; 3 -> 2.45; else -> 3.2
+                    }
+                    if (now - refMs >= (rto * mult).toLong()) {
+                        if (ent.retx >= 8) {
+                            dead = true
+                            break
+                        }
+                        val newWs = AtomicLong(0L)
+                        ent.enqMs = now
+                        ent.wireStamp = newWs
+                        ent.queued = true
+                        ent.retx++
+                        retxList.add(Triple(s, ent, newWs))
+                        if (retxList.size >= MAX_RTO_PER_BURST) break
+                    }
+                }
+                if (retxList.isNotEmpty() && !dead) {
+                    lastRtoBurstMs = now
+                    onCongestionLocked(now, isRto = true)
                 }
             }
             if (ackDirtyMs > 0L && (now - ackDirtyMs) >= 4L) {
