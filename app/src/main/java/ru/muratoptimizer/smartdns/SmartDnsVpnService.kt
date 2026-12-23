@@ -1007,7 +1007,11 @@ class SmartDnsVpnService : VpnService() {
 
         var useMirageDisk = false
         if (cfg.mirageEnabled && !wantVlessXray) {
-            val mCli = ru.muratoptimizer.smartdns.mirage.MirageClient(this) { sock -> protect(sock) }
+            val mCli = ru.muratoptimizer.smartdns.mirage.MirageClient(
+                context = this,
+                protectSocket = { sock -> protect(sock) },
+                protectDatagram = { ds -> protect(ds) }
+            )
             val (mOk, mErr) = mCli.start(cfg)
             if (mOk) {
                 mirageClient = mCli
@@ -1253,7 +1257,13 @@ class SmartDnsVpnService : VpnService() {
             hostCacheFilePath = hostCachePath
         )
         val effectiveBanner = if (useMirageDisk) {
-            if (cfg.mirageIsolatedTestMode) "Mirage Pure-Disk (Тест)" else "Mirage Pure-Disk"
+            val mCfg = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.load(this)
+            val mName = when {
+                mCfg.isTurnMode -> "Mirage VK-TURN"
+                mCfg.isVkMode -> "Mirage Quad-VK"
+                else -> "Mirage Pure-Disk"
+            }
+            if (cfg.mirageIsolatedTestMode) "$mName (Тест)" else mName
         } else if (wantVlessXray && !useVlessXray) {
             "DPIOff (VLESS: нет живых)"
         } else {

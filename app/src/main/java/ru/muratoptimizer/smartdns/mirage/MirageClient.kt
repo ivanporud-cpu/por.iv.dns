@@ -7,7 +7,9 @@ import android.util.Base64
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.Dns
+import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -36,6 +38,7 @@ import java.util.ArrayDeque
 import java.util.TreeMap
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -89,27 +92,15 @@ object MirageStateBus {
 }
 
 /**
- * Клиент «Split-Carrier Mirage · Pure-Disk» v8 (Zero-429 · Dual-Disk · Zero-Loss · Smart DIRECT).
- *
- * Ключевые улучшения v8:
- * 1. ПОДДЕРЖКА 2-ГО ЯНДЕКС ДИСКА (Dual-Disk):
- *    - Диск 1 (`mirageDiskToken`) — только АПЛИНК (`tx00..tx31`).
- *    - Диск 2 (`mirageDiskDlToken`, опционально) — только ДАУНЛИНК (`rx00..rx15` + `dl_00..dl_31.jpg`).
- *    Удваивает квоту API Яндекс Диска и полностью разводит потоки чтения и записи.
- * 2. ЖЁСТКИЙ TOKEN-BUCKET RATE LIMITER + ZERO-LOSS RETRY:
- *    Плавная подача запросов к `cloud-api.yandex.net` с общим backoff при HTTP 429 — исключает
- *    штормы 429 и вечные зависания Chrome/DeepSeek/Grok.
- * 3. УМНЫЙ DIRECT С ПРОВЕРКОЙ TLS (1,25 с) + АВТО-ФОЛБЭК В MIRAGE:
- *    Белые РФ-домены (`yandex.*`, `vk.com`, `gosuslugi.ru`) летят напрямую за ~90 мс (экономя >50%
- *    квоты Диска); если вышка Yota режет TLS у `userapi.com` (картинки/видео VK), клиент за 1,25 с
- *    бесшовно переводит этот хост в туннель Mirage на 15 мин.
- * 4. БЛОКИРОВЩИК МУСОРНОЙ ТЕЛЕМЕТРИИ И РЕКЛАМЫ (`*.shalltry.com`, `clog.geniex.com`, `appmetrica`,
- *    `mixpanel`, `hightouch`, `appsflyer`, `googleads`, `firebaselogging`): убирает ~35% лишних потоков.
- * 5. ЗАЩИТА ОТ ЗАВИСШИХ ПОТОКОВ (20с gap watchdog) + 3× автоповтор скачивания `dl_*.jpg`.
+ * Клиент «Split-Carrier Mirage» v10:
+ * - Режим 1: Pure-Disk Quad-Disk (1..4 Яндекс Диска, Zero-429).
+ * - Режим 2: VK Bots Long Poll (потоковый мост через api.vk.com + lp.vk.com,
+ *   сквозное CTR-HMAC-SHA256 шифрование, батчинг, мультипарт-чанки и Smart DIRECT).
  */
 class MirageClient(
     private val context: Context,
-    private val protectSocket: (Socket) -> Boolean = { true }
+    private val protectSocket: (Socket) -> Boolean = { true },
+    private val protectDatagram: (DatagramSocket) -> Boolean = { true }
 ) {
     companion object {
         const val LOCAL_MIRAGE_SOCKS_PORT = 1097
@@ -120,8 +111,10 @@ class MirageClient(
         )
         private const val TX_SLOTS = 32
         private const val B64_SLICE_CHARS = 920
+        private const val VK_B64_SLICE_CHARS = 3800
+        private const val VK_API_VERSION = "5.199"
         private const val DIRECT_BLOCK_TTL_MS = 15 * 60_000L
-        private const val STREAM_GAP_TIMEOUT_MS = 20_000L
+        private const val STREAM_GAP_TIMEOUT_MS = 45_000L
 
         private const val FRAME_OPEN = 1
         private const val FRAME_DATA = 2
@@ -137,6 +130,7 @@ class MirageClient(
             'M'.code.toByte(), 'R'.code.toByte(), 'G'.code.toByte(), '4'.code.toByte()
         )
         private val MEDIA_TYPE_JSON = "application/json; charset=utf-8".toMediaType()
+        private val MEDIA_TYPE_OCTET = "application/octet-stream".toMediaType()
 
         private val TRACKER_SUFFIXES = listOf(
             "shalltry.com",
@@ -163,25 +157,45 @@ class MirageClient(
             "crashlyticsreports-pa.googleapis.com",
             "firebase-settings.crashlytics.com",
             "www.google-analytics.com",
-            "www.googletagmanager.com"
+            "www.googletagmanager.com",
+            "optimizationguide-pa.googleapis.com",
+            "update.googleapis.com",
+            "clientservices.googleapis.com",
+            "chromesyncpreview.pa.googleapis.com",
+            "firebaseinstallations.googleapis.com",
+            "clients2.google.com",
+            "clients4.google.com",
+            "public-api.uxfeedback.ru"
         )
     }
 
-    private class DiskRateLimiter(rps: Double) {
-        private val minIntervalMs: Long = (1000.0 / rps.coerceAtLeast(1.0)).toLong().coerceAtLeast(80L)
+    private class DiskRateLimiter(rps: Double, minMs: Long = 80L, private val maxPerMin: Int = 0) {
+        private val minIntervalMs: Long = (1000.0 / rps.coerceAtLeast(0.15)).toLong().coerceAtLeast(minMs)
         private val lock = Any()
         private var nextAllowedMs: Long = 0L
         private var backoffUntilMs: Long = 0L
         private var consecutive429: Int = 0
+        private val windowTs = ArrayDeque<Long>()
 
         fun acquire(runningFlag: AtomicBoolean): Boolean {
             while (runningFlag.get()) {
                 val waitMs = synchronized(lock) {
                     val now = System.currentTimeMillis()
-                    val target = maxOf(nextAllowedMs, backoffUntilMs)
+                    var winWait = 0L
+                    if (maxPerMin > 0) {
+                        val cutoff = now - 60_000L
+                        while (windowTs.isNotEmpty() && windowTs.peekFirst() <= cutoff) {
+                            windowTs.removeFirst()
+                        }
+                        if (windowTs.size >= maxPerMin) {
+                            winWait = (windowTs.peekFirst() + 60_050L) - now
+                        }
+                    }
+                    val target = maxOf(nextAllowedMs, backoffUntilMs, now + winWait)
                     val diff = target - now
                     if (diff <= 0L) {
                         nextAllowedMs = now + minIntervalMs
+                        if (maxPerMin > 0) windowTs.addLast(now)
                         0L
                     } else {
                         diff
@@ -209,7 +223,7 @@ class MirageClient(
                 } else {
                     1100L + 550L * consecutive429
                 }
-                val pauseMs = baseMs.coerceIn(850L, 4500L)
+                val pauseMs = baseMs.coerceIn(450L, 4500L)
                 backoffUntilMs = maxOf(backoffUntilMs, System.currentTimeMillis() + pauseMs)
                 pauseMs
             }
@@ -217,6 +231,7 @@ class MirageClient(
     }
 
     private val running = AtomicBoolean(false)
+    private val vkLpReady = AtomicBoolean(false)
     private val streamIdSeq = AtomicInteger(1)
     private val upSeq = AtomicLong(0L)
     private val txSlotIdx = AtomicInteger(0)
@@ -251,10 +266,12 @@ class MirageClient(
 
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var apiHttpClient: OkHttpClient? = null
+    @Volatile private var vkLpHttpClient: OkHttpClient? = null
     @Volatile private var txBatchExec: ExecutorService? = null
     @Volatile private var txSlicePool: ExecutorService? = null
     @Volatile private var dlPool: ExecutorService? = null
     @Volatile private var udpDnsPool: ExecutorService? = null
+
     @Volatile private var upLimiter: DiskRateLimiter = DiskRateLimiter(5.5)
     @Volatile private var up2Limiter: DiskRateLimiter = DiskRateLimiter(5.5)
     @Volatile private var rxLimiter: DiskRateLimiter = DiskRateLimiter(6.0)
@@ -271,6 +288,46 @@ class MirageClient(
     @Volatile private var dualDiskActive: Boolean = false
     @Volatile private var hasSeparateUp2: Boolean = false
     @Volatile private var hasSeparateRx: Boolean = false
+
+    private class VkChannel(
+        val index: Int,
+        val groupId: Long,
+        val token: String,
+        val msgLimiter: DiskRateLimiter,
+        val apiLimiter: DiskRateLimiter
+    ) {
+        val uploadLock = Any()
+        val floodLock = Any()
+        @Volatile var uploadUrlCache: String = ""
+        @Volatile var uploadUrlExpMs: Long = 0L
+        @Volatile var floodUntilMs: Long = 0L
+        @Volatile var floodHits: Int = 0
+        @Volatile var docCooldownUntilMs: Long = 0L
+        @Volatile var docConsecFails: Int = 0
+        @Volatile var lpReady: Boolean = false
+
+        fun isFloodCooling(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < floodUntilMs
+        fun isDocCooling(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < docCooldownUntilMs
+        fun label(): String = "Гр.${index + 1}(club$groupId)"
+    }
+
+    @Volatile private var vkTurnActive: Boolean = false
+    @Volatile private var turnEngine: MirageTurnEngine? = null
+    @Volatile private var vkTransportActive: Boolean = false
+    @Volatile private var vkChannels: List<VkChannel> = emptyList()
+    private val vkFastRrIdx = AtomicInteger(0)
+    private val vkBulkRrIdx = AtomicInteger(0)
+    @Volatile private var vkUserId: Long = 0L
+    @Volatile private var vkApiHost: String = MirageVkPrefs.DEFAULT_API_HOST
+    @Volatile private var vkPacketMode: String = MirageVkPrefs.PACKET_MODE_HYBRID
+    @Volatile private var vkMaxDocBytes: Int = 1024 * 1024
+    @Volatile private var vkDocThresholdBytes: Int = 3 * 1024
+    @Volatile private var vkDocsUploadCooldownUntilMs: Long = 0L
+    private val vkDocsDlCount = AtomicLong(0L)
+    private val vkDocsUpCount = AtomicLong(0L)
+    private val vkConsecDocDlFails = AtomicInteger(0)
+    private val vkNoDocsSent = AtomicBoolean(false)
+
     @Volatile private var masterKey: ByteArray = ByteArray(0)
     @Volatile private var bypassRu: Boolean = true
     @Volatile private var blockTrackers: Boolean = true
@@ -310,40 +367,84 @@ class MirageClient(
 
     fun start(settings: SettingsSnapshot): Pair<Boolean, String> {
         stop()
-        val tokUp = settings.mirageDiskToken.trim()
-        val tokUp2Raw = settings.mirageDiskUp2Token.trim()
-        val tokRxRaw = settings.mirageDiskRxToken.trim()
-        val tokDlRaw = settings.mirageDiskDlToken.trim()
+        val vkCfg = MirageVkPrefs.load(context)
         val sec = settings.mirageSecret.trim()
-        if (tokUp.isEmpty() || sec.isEmpty()) {
-            val msg = "Mirage: не задан OAuth-токен Яндекс Диска или секретный ключ"
-            lastError = msg
-            MirageStateBus.update(MirageRuntimeSnapshot(running = false, statusText = msg, lastError = msg))
-            return false to msg
+
+        if (vkCfg.isTurnMode) {
+            return startVkTurnMode(settings, vkCfg)
         }
-        upOauthToken = tokUp
-        up2OauthToken = if (tokUp2Raw.isNotEmpty() && tokUp2Raw != tokUp) tokUp2Raw else ""
-        dlOauthToken = if (tokDlRaw.isNotEmpty()) tokDlRaw else tokUp
-        rxOauthToken = if (tokRxRaw.isNotEmpty()) tokRxRaw else dlOauthToken
+        vkTurnActive = false
+        vkTransportActive = vkCfg.isVkMode
+        vkLpReady.set(false)
 
-        hasSeparateUp2 = up2OauthToken.isNotEmpty()
-        hasSeparateRx = rxOauthToken != dlOauthToken
-        activeDiskCount = setOf(upOauthToken, up2OauthToken, rxOauthToken, dlOauthToken).count { it.isNotEmpty() }
-        dualDiskActive = activeDiskCount >= 2
-
-        val limMap = HashMap<String, DiskRateLimiter>()
-        fun getLim(tok: String, rps: Double): DiskRateLimiter = limMap.getOrPut(tok) { DiskRateLimiter(rps) }
-        if (dualDiskActive) {
-            upLimiter = getLim(upOauthToken, 6.0)
-            up2Limiter = if (hasSeparateUp2) getLim(up2OauthToken, 6.0) else upLimiter
-            rxLimiter = getLim(rxOauthToken, if (hasSeparateRx) 6.5 else 4.2)
-            dlLimiter = getLim(dlOauthToken, if (hasSeparateRx) 4.2 else 4.0)
+        if (vkTransportActive) {
+            val activeGrps = vkCfg.activeGroups()
+            if (activeGrps.isEmpty() || vkCfg.userId <= 0L || sec.isEmpty()) {
+                val msg = "Mirage VK: укажите хотя бы 1 токен телефона (vk1...), Group ID, User ID и секретный ключ"
+                lastError = msg
+                MirageStateBus.update(MirageRuntimeSnapshot(running = false, statusText = msg, lastError = msg))
+                return false to msg
+            }
+            vkUserId = vkCfg.userId
+            vkApiHost = vkCfg.apiHost.ifBlank { MirageVkPrefs.DEFAULT_API_HOST }
+            vkPacketMode = vkCfg.packetMode
+            vkMaxDocBytes = vkCfg.maxDocKb.coerceIn(16, 1024) * 1024
+            vkDocThresholdBytes = vkCfg.docThresholdKb.coerceIn(1, 64) * 1024
+            val rps = vkCfg.vkRps.toDouble().coerceIn(0.2, 12.0)
+            val minMs = (1000.0 / rps).toLong().coerceAtLeast(80L)
+            val capPerMin = (rps * 45.0).toInt().coerceIn(12, 90)
+            vkChannels = activeGrps.mapIndexed { idx, slot ->
+                VkChannel(
+                    index = idx,
+                    groupId = slot.groupId,
+                    token = slot.token.trim(),
+                    msgLimiter = DiskRateLimiter(rps, minMs = minMs, maxPerMin = capPerMin),
+                    apiLimiter = DiskRateLimiter(12.0, minMs = 60L)
+                )
+            }
+            vkFastRrIdx.set(0)
+            vkBulkRrIdx.set(0)
+            vkDocsUploadCooldownUntilMs = 0L
+            vkDocsDlCount.set(0L)
+            vkDocsUpCount.set(0L)
+            vkConsecDocDlFails.set(0)
+            vkNoDocsSent.set(false)
         } else {
-            val shared = DiskRateLimiter(4.6)
-            upLimiter = shared
-            up2Limiter = shared
-            rxLimiter = shared
-            dlLimiter = shared
+            val tokUp = settings.mirageDiskToken.trim()
+                .let { if (it == MirageVkPrefs.VK_TOKEN_SENTINEL) "" else it }
+            val tokUp2Raw = settings.mirageDiskUp2Token.trim()
+            val tokRxRaw = settings.mirageDiskRxToken.trim()
+            val tokDlRaw = settings.mirageDiskDlToken.trim()
+            if (tokUp.isEmpty() || sec.isEmpty()) {
+                val msg = "Mirage: не задан OAuth-токен Яндекс Диска или секретный ключ"
+                lastError = msg
+                MirageStateBus.update(MirageRuntimeSnapshot(running = false, statusText = msg, lastError = msg))
+                return false to msg
+            }
+            upOauthToken = tokUp
+            up2OauthToken = if (tokUp2Raw.isNotEmpty() && tokUp2Raw != tokUp) tokUp2Raw else ""
+            dlOauthToken = if (tokDlRaw.isNotEmpty()) tokDlRaw else tokUp
+            rxOauthToken = if (tokRxRaw.isNotEmpty()) tokRxRaw else dlOauthToken
+
+            hasSeparateUp2 = up2OauthToken.isNotEmpty()
+            hasSeparateRx = rxOauthToken != dlOauthToken
+            activeDiskCount = setOf(upOauthToken, up2OauthToken, rxOauthToken, dlOauthToken).count { it.isNotEmpty() }
+            dualDiskActive = activeDiskCount >= 2
+
+            val limMap = HashMap<String, DiskRateLimiter>()
+            fun getLim(tok: String, rps: Double): DiskRateLimiter = limMap.getOrPut(tok) { DiskRateLimiter(rps) }
+            if (dualDiskActive) {
+                upLimiter = getLim(upOauthToken, 6.0)
+                up2Limiter = if (hasSeparateUp2) getLim(up2OauthToken, 6.0) else upLimiter
+                rxLimiter = getLim(rxOauthToken, if (hasSeparateRx) 6.5 else 4.2)
+                dlLimiter = getLim(dlOauthToken, if (hasSeparateRx) 4.2 else 4.0)
+            } else {
+                val shared = DiskRateLimiter(4.6)
+                upLimiter = shared
+                up2Limiter = shared
+                rxLimiter = shared
+                dlLimiter = shared
+            }
         }
 
         masterKey = deriveMasterKey(sec)
@@ -371,20 +472,33 @@ class MirageClient(
             loUpFrames.clear()
         }
         txBatchSem.drainPermits()
-        txBatchSem.release(if (hasSeparateUp2) 4 else if (dualDiskActive) 2 else 1)
+        val vkChCount = vkChannels.size.coerceAtLeast(1)
+        txBatchSem.release(
+            if (vkTransportActive) maxOf(2, vkChCount) else if (hasSeparateUp2) 4 else if (dualDiskActive) 2 else 1
+        )
         lastSeenDlSeq = 0L
         lastError = ""
         bridgeAlive = false
         lastActivityMs = System.currentTimeMillis()
 
-        apiHttpClient = buildProtectedOkHttp(connectSec = 6, readSec = 16, writeSec = 16)
-        txBatchExec = Executors.newFixedThreadPool(if (dualDiskActive) 2 else 1) { r ->
-            Thread(r, "MirageTxBatch").apply { isDaemon = true }
+        apiHttpClient = buildProtectedOkHttp(connectSec = 8, readSec = 28, writeSec = 28)
+        if (vkTransportActive) {
+            vkLpHttpClient = buildProtectedOkHttp(connectSec = 8, readSec = 32, writeSec = 15)
+            txBatchExec = Executors.newFixedThreadPool(maxOf(2, vkChCount)) { r ->
+                Thread(r, "MirageVkTx").apply { isDaemon = true }
+            }
+            dlPool = Executors.newFixedThreadPool(maxOf(4, vkChCount * 2)) { r ->
+                Thread(r, "MirageVkDocDl").apply { isDaemon = true }
+            }
+        } else {
+            txBatchExec = Executors.newFixedThreadPool(if (dualDiskActive) 2 else 1) { r ->
+                Thread(r, "MirageTxBatch").apply { isDaemon = true }
+            }
+            txSlicePool = Executors.newFixedThreadPool(if (dualDiskActive) 8 else 4) { r ->
+                Thread(r, "MirageTxSlice").apply { isDaemon = true }
+            }
+            dlPool = Executors.newFixedThreadPool(6) { r -> Thread(r, "MirageDlWorker").apply { isDaemon = true } }
         }
-        txSlicePool = Executors.newFixedThreadPool(if (dualDiskActive) 8 else 4) { r ->
-            Thread(r, "MirageTxSlice").apply { isDaemon = true }
-        }
-        dlPool = Executors.newFixedThreadPool(6) { r -> Thread(r, "MirageDlWorker").apply { isDaemon = true } }
         udpDnsPool = Executors.newFixedThreadPool(16) { r -> Thread(r, "MirageUdpDns").apply { isDaemon = true } }
 
         return try {
@@ -395,16 +509,26 @@ class MirageClient(
             running.set(true)
 
             thread(name = "MirageSocksAccept", isDaemon = true) { acceptLoop(ss) }
-            thread(name = "MirageUplinkPump", isDaemon = true) { uplinkPumpLoop() }
-            thread(name = "MirageDownlinkPump", isDaemon = true) { downlinkPumpLoop() }
-            if (hasSeparateRx) {
-                thread(name = "MirageFastRxPump", isDaemon = true) { fastRxPumpLoop() }
+            if (vkTransportActive) {
+                for (ch in vkChannels) {
+                    thread(name = "MirageVkLP-${ch.index + 1}", isDaemon = true) { vkDownlinkPumpLoop(ch) }
+                }
+                thread(name = "MirageVkUplink", isDaemon = true) { vkUplinkPumpLoop() }
+                val directDesc = if (bypassRu) "SmartDirect=ВКЛ" else "SmartDirect=ВЫКЛ"
+                val gList = vkChannels.joinToString(",") { it.groupId.toString() }
+                publish("⟳ Mirage VK (${vkChannels.size}Гр) · подключение Long Poll…")
+                AppSettings.logI("MIRAGE", "Запущен MirageClient Quad-VK (${vkChannels.size} групп: [$gList]) на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT (user=$vkUserId, api=$vkApiHost, mode=$vkPacketMode, $directDesc, AdBlock=$blockTrackers)")
+            } else {
+                thread(name = "MirageUplinkPump", isDaemon = true) { uplinkPumpLoop() }
+                thread(name = "MirageDownlinkPump", isDaemon = true) { downlinkPumpLoop() }
+                if (hasSeparateRx) {
+                    thread(name = "MirageFastRxPump", isDaemon = true) { fastRxPumpLoop() }
+                }
+                val diskDesc = "${activeDiskCount}D" + if (activeDiskCount >= 4) " (2UP+RX+DL)" else ""
+                val directDesc = if (bypassRu) "SmartDirect=ВКЛ" else "SmartDirect=ВЫКЛ"
+                publish("⟳ Mirage v9 ($diskDesc) · рукопожатие с ПК…")
+                AppSettings.logI("MIRAGE", "Запущен MirageClient v9 на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT ($diskDesc, $directDesc, AdBlock=$blockTrackers)")
             }
-
-            val diskDesc = "${activeDiskCount}D" + if (activeDiskCount >= 4) " (2UP+RX+DL)" else ""
-            val directDesc = if (bypassRu) "SmartDirect=ВКЛ" else "SmartDirect=ВЫКЛ"
-            publish("⟳ Mirage v9 ($diskDesc) · рукопожатие с ПК…")
-            AppSettings.logI("MIRAGE", "Запущен MirageClient v9 на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT ($diskDesc, $directDesc, AdBlock=$blockTrackers)")
             true to ""
         } catch (e: Exception) {
             val msg = e.message ?: e.javaClass.simpleName
@@ -414,8 +538,227 @@ class MirageClient(
         }
     }
 
+    private fun startVkTurnMode(settings: SettingsSnapshot, vkCfg: MirageVkConfig): Pair<Boolean, String> {
+        bypassRu = settings.mirageBypassRu
+        blockTrackers = settings.mirageBlockTrackers
+        directBlockedHosts.clear()
+        hostToFakeIp.clear()
+        fakeIpToHost.clear()
+        udpDnsOkCount.set(0L)
+        fakeDnsCount.set(0L)
+        directOkCount.set(0L)
+        blockedTrackersCount.set(0L)
+        openLogCount.set(0)
+        lastError = ""
+        lastActivityMs = System.currentTimeMillis()
+        udpDnsPool = Executors.newFixedThreadPool(16) { r -> Thread(r, "MirageUdpDns").apply { isDaemon = true } }
+
+        var inviteStr = vkCfg.turnInvite.trim()
+        var parsedCfg: MirageTurnInviteConfig? = null
+
+        if (vkCfg.turnAutoSyncYadisk && vkCfg.turnYadiskToken.isNotBlank()) {
+            try {
+                val (syncedCfg, syncedTok) = MirageTurnInviteParser.downloadFromYandexDisk(
+                    vkCfg.turnYadiskToken,
+                    vkCfg.turnYadiskPath
+                )
+                parsedCfg = syncedCfg
+                inviteStr = syncedTok
+                MirageVkPrefs.save(context, vkCfg.copy(turnInvite = syncedTok))
+                AppSettings.logI("MIRAGE", "☁ VK-TURN инвайт обновлён с Яндекс Диска: ${syncedCfg.host}:${syncedCfg.port} (${syncedCfg.relays.size} кан.)")
+            } catch (e: Exception) {
+                AppSettings.logW("MIRAGE", "Автосинхронизация Я.Диска не удалась (${e.message}) — использую сохранённый инвайт")
+            }
+        }
+
+        if (parsedCfg == null) {
+            if (inviteStr.isBlank()) {
+                val msg = "Mirage VK-TURN: вставьте инвайт mirage-turn:// от ПК или настройте Я.Диск"
+                lastError = msg
+                MirageStateBus.update(MirageRuntimeSnapshot(running = false, statusText = msg, lastError = msg))
+                return false to msg
+            }
+            parsedCfg = try {
+                MirageTurnInviteParser.decodeInviteToken(inviteStr)
+            } catch (e: Exception) {
+                val msg = "Mirage VK-TURN: неверный инвайт (${e.message})"
+                lastError = msg
+                MirageStateBus.update(MirageRuntimeSnapshot(running = false, statusText = msg, lastError = msg))
+                return false to msg
+            }
+        }
+
+        val finalCfg = parsedCfg.withTransportOverride(vkCfg.turnTransportOverride)
+        val eng = MirageTurnEngine(
+            cfg = finalCfg,
+            protectUdp = { ds -> protectDatagram(ds) },
+            protectTcp = { s -> protectSocket(s) },
+            logCb = { m -> AppSettings.logI("MIRAGE", m) }
+        )
+
+        return try {
+            MirageStateBus.update(
+                MirageRuntimeSnapshot(
+                    running = true,
+                    statusText = "⟳ VK-TURN (${finalCfg.transport.uppercase()}:${finalCfg.port}) · подключение…"
+                )
+            )
+            if (!eng.start(handshakeTimeoutMs = 8500L)) {
+                eng.stop()
+                val msg = "VK-TURN: домашний ПК не ответил (проверьте мост и свежесть инвайта)"
+                lastError = msg
+                MirageStateBus.update(MirageRuntimeSnapshot(running = false, statusText = "✖ $msg", lastError = msg))
+                return false to msg
+            }
+
+            val ss = ServerSocket()
+            ss.reuseAddress = true
+            ss.bind(InetSocketAddress("127.0.0.1", LOCAL_MIRAGE_SOCKS_PORT), 128)
+            serverSocket = ss
+            turnEngine = eng
+            vkTurnActive = true
+            bridgeAlive = true
+            running.set(true)
+
+            thread(name = "MirageSocksAccept", isDaemon = true) { acceptLoop(ss) }
+            thread(name = "MirageTurnStats", isDaemon = true) { turnStatsPumpLoop(eng, finalCfg) }
+
+            val directDesc = if (bypassRu) "SmartDirect=ВКЛ" else "SmartDirect=ВЫКЛ"
+            AppSettings.logI(
+                "MIRAGE",
+                "🚀 Запущен Mirage VK-TURN (${finalCfg.relays.size} кан. · ${finalCfg.transport.uppercase()} ${finalCfg.host}:${finalCfg.port}) на 127.0.0.1:$LOCAL_MIRAGE_SOCKS_PORT ($directDesc, AdBlock=$blockTrackers)"
+            )
+            true to ""
+        } catch (e: Exception) {
+            try { eng.stop() } catch (_: Exception) {}
+            val msg = e.message ?: e.javaClass.simpleName
+            lastError = msg
+            MirageStateBus.update(MirageRuntimeSnapshot(running = false, statusText = "✖ VK-TURN: $msg", lastError = msg))
+            false to msg
+        }
+    }
+
+    private fun turnStatsPumpLoop(eng: MirageTurnEngine, cfg: MirageTurnInviteConfig) {
+        var lastRx = 0L
+        var lastTx = 0L
+        var lastT = System.currentTimeMillis()
+        while (running.get() && vkTurnActive && turnEngine === eng) {
+            try { Thread.sleep(1000L) } catch (_: InterruptedException) { break }
+            val now = System.currentTimeMillis()
+            val dt = maxOf(0.2, (now - lastT) / 1000.0)
+            lastT = now
+            val rx = eng.totalRxBytes()
+            val tx = eng.totalTxBytes()
+            val rxMbps = maxOf(0.0, (rx - lastRx) * 8.0 / (dt * 1_000_000.0))
+            val txMbps = maxOf(0.0, (tx - lastTx) * 8.0 / (dt * 1_000_000.0))
+            lastRx = rx
+            lastTx = tx
+            val pingTxt = if (eng.pingMs > 0L) "${eng.pingMs}мс" else "OK"
+            val stTxt = "🚀 VK-TURN (${eng.activeChannelCount()}/${eng.totalChannelCount()} ${cfg.transport.uppercase()} · $pingTxt) ↓%.2f/↑%.2f Мбит/с"
+                .format(rxMbps, txMbps)
+            MirageStateBus.update(
+                MirageRuntimeSnapshot(
+                    running = true,
+                    statusText = stTxt,
+                    activeStreams = eng.activeStreamCount(),
+                    chunksDownloaded = rx / 1024L,
+                    chunksUploaded = tx / 1024L,
+                    lastSeq = eng.pingMs,
+                    lastError = lastError
+                )
+            )
+        }
+    }
+
+    private fun handleTurnTcpStream(
+        sock: Socket,
+        inp: DataInputStream,
+        out: OutputStream,
+        host: String,
+        port: Int,
+        initialBytes: ByteArray
+    ) {
+        val eng = turnEngine ?: run {
+            try { sock.close() } catch (_: Exception) {}
+            return
+        }
+        var arq: MirageArqStream? = null
+        try {
+            if (openLogCount.incrementAndGet() <= 15) {
+                AppSettings.logI("MIRAGE", "→ VK-TURN $host:$port (0-RTT=${initialBytes.size}Б)")
+            }
+            val openLatch = CountDownLatch(1)
+            val openOk = AtomicBoolean(false)
+            val outLock = Any()
+
+            val st = eng.openTcpStream(
+                host = host,
+                port = port,
+                onData = { ftype, _, pl ->
+                    if (ftype == MirageTurnCrypto.FT_TCP_OPEN_OK) {
+                        openOk.set(true)
+                        openLatch.countDown()
+                    } else if (ftype == MirageTurnCrypto.FT_TCP_DATA && pl.isNotEmpty()) {
+                        try {
+                            synchronized(outLock) {
+                                out.write(pl)
+                                out.flush()
+                            }
+                        } catch (_: Exception) {
+                            try { sock.close() } catch (_: Exception) {}
+                        }
+                    }
+                },
+                onClose = {
+                    openLatch.countDown()
+                    try { sock.close() } catch (_: Exception) {}
+                }
+            )
+            arq = st
+
+            if (!openLatch.await(12, TimeUnit.SECONDS) || !openOk.get()) {
+                return
+            }
+
+            // Отправляем уже прочитанные 0-RTT байты (TLS ClientHello / HTTP) чанками по MAX_CHUNK_SIZE
+            if (initialBytes.isNotEmpty()) {
+                var off = 0
+                while (off < initialBytes.size && running.get() && !st.closed) {
+                    val end = minOf(initialBytes.size, off + MirageTurnCrypto.MAX_CHUNK_SIZE)
+                    if (!st.queueReliable(MirageTurnCrypto.FT_TCP_DATA, initialBytes.copyOfRange(off, end))) {
+                        return
+                    }
+                    off = end
+                }
+            }
+
+            sock.soTimeout = 1000
+            val buf = ByteArray(MirageTurnCrypto.MAX_CHUNK_SIZE)
+            while (running.get() && !st.closed) {
+                val n = try {
+                    inp.read(buf)
+                } catch (_: SocketTimeoutException) {
+                    continue
+                } catch (_: Exception) {
+                    -1
+                }
+                if (n <= 0) break
+                if (!st.queueReliable(MirageTurnCrypto.FT_TCP_DATA, buf.copyOf(n))) break
+            }
+        } catch (_: Exception) {
+        } finally {
+            arq?.let { eng.closeTcpStream(it) }
+            try { sock.close() } catch (_: Exception) {}
+        }
+    }
+
     fun stop() {
         running.set(false)
+        vkTurnActive = false
+        val te = turnEngine
+        turnEngine = null
+        try { te?.stop() } catch (_: Exception) {}
+        vkLpReady.set(false)
         synchronized(upQueueLock) { upQueueLock.notifyAll() }
         txBatchSem.release(4)
         try { serverSocket?.close() } catch (_: Exception) {}
@@ -427,6 +770,11 @@ class MirageClient(
         txSlicePool = null
         dlPool = null
         udpDnsPool = null
+        try { vkLpHttpClient?.dispatcher?.cancelAll() } catch (_: Exception) {}
+        try { vkLpHttpClient?.dispatcher?.executorService?.shutdownNow() } catch (_: Exception) {}
+        try { vkLpHttpClient?.connectionPool?.evictAll() } catch (_: Exception) {}
+        vkLpHttpClient = null
+        try { apiHttpClient?.dispatcher?.cancelAll() } catch (_: Exception) {}
         try { apiHttpClient?.dispatcher?.executorService?.shutdownNow() } catch (_: Exception) {}
         try { apiHttpClient?.connectionPool?.evictAll() } catch (_: Exception) {}
         apiHttpClient = null
@@ -612,7 +960,7 @@ class MirageClient(
     private fun buildNxDomainResponse(query: ByteArray, qEnd: Int): ByteArray {
         val out = ByteArrayOutputStream(qEnd)
         out.write(query[0].toInt()); out.write(query[1].toInt())
-        out.write(0x81); out.write(0x83) // QR=1, RD=1, RA=1, RCODE=3 (NXDOMAIN)
+        out.write(0x81); out.write(0x83)
         out.write(0); out.write(1)
         out.write(0); out.write(0)
         out.write(0); out.write(0)
@@ -714,7 +1062,6 @@ class MirageClient(
         dnsQuery: ByteArray
     ) {
         val qInfo = parseDnsQuestion(dnsQuery)
-        // Мгновенно режем мусорную телеметрию и рекламу ещё на уровне DNS (0 нагрузки на канал!)
         if (blockTrackers && qInfo != null && isJunkTrackerHost(qInfo.first)) {
             val nx = buildNxDomainResponse(dnsQuery, qInfo.third)
             blockedTrackersCount.incrementAndGet()
@@ -907,7 +1254,6 @@ class MirageClient(
                 return
             }
 
-            // Умный DIRECT для РФ-доменов: экономит >50% квоты Диска + авто-откат в Mirage, если Yota режет TLS!
             if (bypassRu && isDirectRuHost(effectiveHost) && !isDirectBlockedCached(effectiveHost)) {
                 val direct = openProtectedDirect(effectiveHost, port)
                 if (direct != null) {
@@ -932,7 +1278,7 @@ class MirageClient(
                     if (directVerified) {
                         val dc = directOkCount.incrementAndGet()
                         if (dc <= 8L) {
-                            AppSettings.logI("MIRAGE", "→ DIRECT ✓ $effectiveHost:$port (экономия квоты Диска)")
+                            AppSettings.logI("MIRAGE", "→ DIRECT ✓ $effectiveHost:$port")
                         }
                         if (firstDirectResp != null) {
                             out.write(firstDirectResp)
@@ -949,6 +1295,11 @@ class MirageClient(
                 } else {
                     markDirectBlocked(effectiveHost)
                 }
+            }
+
+            if (vkTurnActive) {
+                handleTurnTcpStream(sock, inp, out, effectiveHost, port, initialBytes)
+                return
             }
 
             streamId = streamIdSeq.getAndIncrement()
@@ -1059,7 +1410,7 @@ class MirageClient(
         }
     }
 
-    private fun drainUplinkBatch(targetMaxBytes: Int): ByteArray {
+    private fun drainUplinkBatch(targetMaxBytes: Int, waitMs: Long = 35L): ByteArray {
         val out = ByteArrayOutputStream(targetMaxBytes)
         synchronized(upQueueLock) {
             while (hiUpFrames.isEmpty() && loUpFrames.isEmpty() && running.get()) {
@@ -1067,22 +1418,30 @@ class MirageClient(
             }
             if (!running.get()) return ByteArray(0)
 
-            // 35 мс окно склейки: собирает несколько OPEN/DATA в 1 сжатый чанк -> меньше PATCH-запросов!
-            val deadline = System.currentTimeMillis() + 35L
+            // Если в очереди только 13-байтные CLOSE/CLOSE_SEQ (и мы в VK-режиме), ждём до 450мс, чтобы приклеить к реальному трафику!
+            val onlyCloses = vkTransportActive && loUpFrames.isEmpty() && hiUpFrames.isNotEmpty() &&
+                hiUpFrames.all { it.isNotEmpty() && (it[0].toInt() == FRAME_CLOSE || it[0].toInt() == FRAME_CLOSE_SEQ) }
+            val effWaitMs = if (onlyCloses) maxOf(waitMs, 450L) else waitMs
+            val deadline = System.currentTimeMillis() + effWaitMs
             while (running.get()) {
                 var queuedBytes = 0
+                var hasNonClose = false
                 for (f in hiUpFrames) {
                     queuedBytes += f.size
+                    if (f.isNotEmpty() && f[0].toInt() != FRAME_CLOSE && f[0].toInt() != FRAME_CLOSE_SEQ) hasNonClose = true
                     if (queuedBytes >= targetMaxBytes) break
                 }
                 if (queuedBytes < targetMaxBytes) {
                     for (f in loUpFrames) {
                         queuedBytes += f.size
+                        hasNonClose = true
                         if (queuedBytes >= targetMaxBytes) break
                     }
                 }
                 if (queuedBytes >= targetMaxBytes) break
-                val rem = deadline - System.currentTimeMillis()
+                // Если к CLOSE приклеился реальный пакет — больше не держим 450мс, переходим на штатное окно waitMs
+                val activeDeadline = if (onlyCloses && hasNonClose) minOf(deadline, System.currentTimeMillis() + waitMs) else deadline
+                val rem = activeDeadline - System.currentTimeMillis()
                 if (rem <= 0L) break
                 try { upQueueLock.wait(rem) } catch (_: InterruptedException) { break }
             }
@@ -1132,6 +1491,636 @@ class MirageClient(
             raw
         }
     }
+
+    // ==================== ТРАНСПОРТ 2: QUAD-VK BOTS LONG POLL (ДО 4 ГРУПП + ГИБРИД 1 МБ + FAILOVER [9]) ====================
+
+    private fun markVkChannelFlood(ch: VkChannel) {
+        val now = System.currentTimeMillis()
+        val coolMin: Long
+        synchronized(ch.floodLock) {
+            // Защита от повторной эскалации 10->20->30 мин из параллельных потоков
+            if (now < ch.floodUntilMs) return
+            val hits = (ch.floodHits + 1).coerceAtMost(3)
+            ch.floodHits = hits
+            val cooldownMs = (600_000L * hits).coerceAtMost(1_800_000L) // 10..30 мин
+            ch.floodUntilMs = now + cooldownMs
+            coolMin = cooldownMs / 60_000L
+        }
+        AppSettings.logW("MIRAGE", "⚠ [${ch.label()}] Flood Control [9] -> пауза ${coolMin} мин (перенос на остальные группы)")
+        publishStatusNow()
+    }
+
+    private fun pickVkChannelOrder(wantFile: Boolean): List<VkChannel> {
+        val all = vkChannels
+        if (all.isEmpty()) return emptyList()
+        val now = System.currentTimeMillis()
+        val healthy = all.filter { !it.isFloodCooling(now) }
+        if (healthy.isEmpty()) return emptyList()
+        if (healthy.size == 1) return healthy
+
+        // Равномерный Round-Robin по ВСЕМ здоровым группам (Гр.1..4) — не перегружаем Гр.1!
+        val ordered = ArrayList<VkChannel>(healthy.size)
+        val idx = ((if (wantFile) vkBulkRrIdx else vkFastRrIdx).getAndIncrement() and 0x7FFFFFFF) % healthy.size
+        for (k in healthy.indices) {
+            ordered.add(healthy[(idx + k) % healthy.size])
+        }
+        return ordered
+    }
+
+    private fun vkApiCall(
+        ch: VkChannel,
+        method: String,
+        params: Map<String, String>,
+        limiter: DiskRateLimiter? = ch.apiLimiter
+    ): Triple<Int, JSONObject?, String> {
+        val cli = apiHttpClient ?: return Triple(-1, null, "client_stopped")
+        if (limiter != null && !limiter.acquire(running)) return Triple(-2, null, "stopped")
+        return try {
+            val fb = FormBody.Builder()
+            for ((k, v) in params) fb.add(k, v)
+            fb.add("access_token", ch.token)
+            fb.add("v", VK_API_VERSION)
+
+            val req = Request.Builder()
+                .url("https://$vkApiHost/method/$method")
+                .header("User-Agent", "PorivNet-MirageVK/10.3")
+                .post(fb.build())
+                .build()
+
+            cli.newCall(req).execute().use { resp ->
+                val httpCode = resp.code
+                val body = resp.body?.string().orEmpty()
+                if (httpCode == 429) {
+                    count429.incrementAndGet()
+                    limiter?.note429(1.2)
+                    return Triple(429, null, "HTTP 429")
+                }
+                if (httpCode !in 200..299) {
+                    return Triple(httpCode, null, "HTTP $httpCode ${body.take(120)}")
+                }
+                val json = JSONObject(body)
+                if (json.has("error")) {
+                    val err = json.optJSONObject("error")
+                    val ec = err?.optInt("error_code", -1) ?: -1
+                    val em = err?.optString("error_msg", "vk_err").orEmpty()
+                    if (ec == 6 || ec == 29) {
+                        count429.incrementAndGet()
+                        limiter?.note429(0.7)
+                    } else if (ec == 9) {
+                        count429.incrementAndGet()
+                        ch.msgLimiter.note429(4.5)
+                    }
+                    return Triple(ec, null, "VK[$ec] $em")
+                }
+                limiter?.noteOk()
+                Triple(0, json, "")
+            }
+        } catch (e: Exception) {
+            Triple(-1, null, "${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun vkSendMessageOnChannel(ch: VkChannel, text: String, attachment: String? = null): Triple<Int, Boolean, String> {
+        var lastErr = ""
+        var lastCode = -1
+        for (attempt in 0 until 4) {
+            if (!running.get()) return Triple(-2, false, "stopped")
+            val rid = (rng.nextInt() and 0x7FFFFFFF).coerceAtLeast(1)
+            val params = LinkedHashMap<String, String>()
+            params["peer_id"] = vkUserId.toString()
+            params["random_id"] = rid.toString()
+            params["message"] = text
+            if (!attachment.isNullOrEmpty()) {
+                params["attachment"] = attachment
+            }
+            val (code, _, err) = vkApiCall(ch, "messages.send", params, limiter = ch.msgLimiter)
+            if (code == 0) {
+                ch.floodHits = 0
+                return Triple(0, true, "")
+            }
+            lastCode = code
+            lastErr = err
+            if (code == 9) {
+                markVkChannelFlood(ch)
+                return Triple(9, false, err)
+            }
+            val sleepMs = if (code == 6) 400L * (attempt + 1) else 300L * (attempt + 1)
+            try { Thread.sleep(minOf(sleepMs, 3000L)) } catch (_: InterruptedException) { return Triple(-2, false, "interrupted") }
+        }
+        return Triple(lastCode, false, lastErr)
+    }
+
+    private fun vkGetDocUploadUrl(ch: VkChannel, forceRefresh: Boolean): Pair<String?, String> {
+        val now = System.currentTimeMillis()
+        synchronized(ch.uploadLock) {
+            if (!forceRefresh && ch.uploadUrlCache.isNotEmpty() && now < ch.uploadUrlExpMs) {
+                return ch.uploadUrlCache to ""
+            }
+        }
+        val (code, json, err) = vkApiCall(
+            ch = ch,
+            method = "docs.getMessagesUploadServer",
+            params = mapOf("type" to "doc", "peer_id" to vkUserId.toString()),
+            limiter = ch.apiLimiter
+        )
+        if (code != 0 || json == null) return null to err
+        val url = json.optJSONObject("response")?.optString("upload_url", "").orEmpty()
+        if (url.isEmpty()) return null to "empty_upload_url"
+        synchronized(ch.uploadLock) {
+            ch.uploadUrlCache = url
+            ch.uploadUrlExpMs = System.currentTimeMillis() + 120_000L
+        }
+        return url to ""
+    }
+
+    private fun sendChunkViaVkDocOnChannel(ch: VkChannel, seq: Long, encBlob: ByteArray): Triple<Int, Boolean, String> {
+        val cli = apiHttpClient ?: return Triple(-1, false, "client_stopped")
+        var lastErr = ""
+        for (attempt in 0 until 3) {
+            if (!running.get()) return Triple(-2, false, "stopped")
+            val (uploadUrl, urlErr) = vkGetDocUploadUrl(ch, forceRefresh = attempt > 0)
+            if (uploadUrl == null) {
+                lastErr = "getUploadUrl: $urlErr"
+                continue
+            }
+            try {
+                val fname = "m_u_${seq}.txt"
+                val mbody = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("file", fname, encBlob.toRequestBody(MEDIA_TYPE_OCTET))
+                    .build()
+                val upReq = Request.Builder()
+                    .url(uploadUrl)
+                    .header("Connection", "close")
+                    .header("User-Agent", "PorivNet-MirageVK/10.4")
+                    .post(mbody)
+                    .build()
+                val fileField = cli.newCall(upReq).execute().use { r ->
+                    val b = r.body?.string().orEmpty()
+                    if (!r.isSuccessful) throw RuntimeException("upload HTTP ${r.code}")
+                    val j = JSONObject(b)
+                    if (j.has("error")) throw RuntimeException("upload err: ${j.optString("error")}")
+                    j.optString("file", "")
+                }
+                if (fileField.isEmpty()) throw RuntimeException("empty_file_field")
+
+                val (saveCode, saveJson, saveErr) = vkApiCall(
+                    ch = ch,
+                    method = "docs.save",
+                    params = mapOf("file" to fileField, "title" to fname),
+                    limiter = ch.apiLimiter
+                )
+                if (saveCode != 0 || saveJson == null) {
+                    lastErr = "docs.save: $saveErr"
+                    continue
+                }
+                val respObj = saveJson.optJSONObject("response")
+                val docObj = respObj?.optJSONObject("doc")
+                    ?: saveJson.optJSONArray("response")?.optJSONObject(0)
+                    ?: respObj
+                val ownerId = docObj?.optLong("owner_id", 0L) ?: 0L
+                val docId = docObj?.optLong("id", 0L) ?: 0L
+                if (docId == 0L) {
+                    lastErr = "docs.save_no_id"
+                    continue
+                }
+                val attach = "doc${ownerId}_${docId}"
+                val (mCode, mOk, mErr) = vkSendMessageOnChannel(ch, "MUF|$epoch|$seq", attachment = attach)
+                if (mOk) {
+                    ch.docConsecFails = 0
+                    ch.docCooldownUntilMs = 0L
+                    vkDocsUpCount.incrementAndGet()
+                    return Triple(0, true, "VK-FILE[${ch.index + 1}](${encBlob.size / 1024}КБ)")
+                }
+                return Triple(mCode, false, mErr)
+            } catch (e: Exception) {
+                synchronized(ch.uploadLock) {
+                    ch.uploadUrlCache = ""
+                    ch.uploadUrlExpMs = 0L
+                }
+                lastErr = "docUpload: ${e.message}"
+            }
+        }
+        return Triple(-1, false, lastErr)
+    }
+
+    private fun sendChunkViaVkTextOnChannel(ch: VkChannel, seq: Long, encBlob: ByteArray): Triple<Int, Boolean, String> {
+        val b64 = Base64.encodeToString(encBlob, Base64.NO_WRAP)
+        val slices = ArrayList<String>((b64.length / VK_B64_SLICE_CHARS) + 1)
+        var offset = 0
+        while (offset < b64.length) {
+            val end = minOf(b64.length, offset + VK_B64_SLICE_CHARS)
+            slices.add(b64.substring(offset, end))
+            offset = end
+        }
+        if (slices.isEmpty()) return Triple(0, true, "VK[${ch.index + 1}](0p)")
+        val total = slices.size
+        for (idx in 0 until total) {
+            val msg = "MU|$epoch|$seq|$idx|$total|${slices[idx]}"
+            val (code, ok, err) = vkSendMessageOnChannel(ch, msg)
+            if (!ok) return Triple(code, false, err)
+        }
+        return Triple(0, true, "VK[${ch.index + 1}](${total}p)")
+    }
+
+    private fun sendChunkViaVk(seq: Long, encBlob: ByteArray): Pair<Boolean, String> {
+        val now = System.currentTimeMillis()
+        val docsAllowed = vkPacketMode != MirageVkPrefs.PACKET_MODE_TEXT_ONLY &&
+            now >= vkDocsUploadCooldownUntilMs
+        val fitsInOneText = ((encBlob.size + 2) / 3) * 4 <= VK_B64_SLICE_CHARS
+        val wantDoc = docsAllowed && (
+            !fitsInOneText ||
+                encBlob.size >= vkDocThresholdBytes ||
+                (vkPacketMode == MirageVkPrefs.PACKET_MODE_ANTIFLOOD && encBlob.size >= 1536)
+            )
+
+        val candidates = pickVkChannelOrder(wantFile = wantDoc)
+        if (candidates.isEmpty()) return false to "ALL_FLOOD_COOLING"
+
+        var lastErr = ""
+        for (ch in candidates) {
+            if (!running.get()) return false to "stopped"
+            if (wantDoc) {
+                if (!ch.isDocCooling()) {
+                    val (code, ok, info) = sendChunkViaVkDocOnChannel(ch, seq, encBlob)
+                    if (ok) return true to info
+                    lastErr = info
+                    if (code == 9) {
+                        continue
+                    }
+                    ch.docConsecFails++
+                    if (ch.docConsecFails >= 3) {
+                        ch.docCooldownUntilMs = System.currentTimeMillis() + 30_000L
+                    }
+                    logWarnThrottled("↑ [${ch.label()}] Файл VK не прошёл ($info) -> следующая группа")
+                    if (encBlob.size > 8192 && candidates.size > 1) {
+                        continue
+                    }
+                } else if (encBlob.size > 8192 && candidates.size > 1) {
+                    continue
+                }
+            }
+            val (tCode, tOk, tInfo) = sendChunkViaVkTextOnChannel(ch, seq, encBlob)
+            if (tOk) return true to tInfo
+            lastErr = tInfo
+            if (tCode == 9) {
+                continue
+            }
+        }
+        return false to lastErr
+    }
+
+    private fun vkUplinkPumpLoop() {
+        val waitStart = System.currentTimeMillis()
+        while (running.get() && !vkLpReady.get() && (System.currentTimeMillis() - waitStart) < 2500L) {
+            try { Thread.sleep(100L) } catch (_: InterruptedException) { return }
+        }
+        if (!running.get()) return
+
+        enqueueUplinkFrame(FRAME_PING, 0, "MIRAGE_HELLO".toByteArray(Charsets.US_ASCII), highPriority = true)
+        var lastHelloMs = System.currentTimeMillis()
+
+        while (running.get()) {
+            if (!bridgeAlive && (System.currentTimeMillis() - lastHelloMs) >= 12_000L) {
+                lastHelloMs = System.currentTimeMillis()
+                enqueueUplinkFrame(FRAME_PING, 0, "MIRAGE_HELLO".toByteArray(Charsets.US_ASCII), highPriority = true)
+            }
+
+            try { txBatchSem.acquire() } catch (_: InterruptedException) { break }
+            if (!running.get()) {
+                txBatchSem.release()
+                break
+            }
+
+            val docsActive = vkPacketMode != MirageVkPrefs.PACKET_MODE_TEXT_ONLY &&
+                System.currentTimeMillis() >= vkDocsUploadCooldownUntilMs
+            val maxBatch = if (docsActive) vkMaxDocBytes else 2650
+            val waitWindow = when {
+                vkPacketMode == MirageVkPrefs.PACKET_MODE_ANTIFLOOD -> 220L
+                docsActive -> 140L
+                else -> 120L
+            }
+
+            val raw = drainUplinkBatch(targetMaxBytes = maxBatch, waitMs = waitWindow)
+            if (raw.isEmpty()) {
+                txBatchSem.release()
+                continue
+            }
+
+            val seq = upSeq.incrementAndGet()
+            val prepared = maybeCompressUplink(raw)
+            val inner = packInner(epoch, seq, 0, prepared)
+            val enc = encryptMirage(epoch, seq, 0, inner)
+            val exec = txBatchExec
+            if (exec == null) {
+                txBatchSem.release()
+                break
+            }
+            try {
+                exec.execute {
+                    try {
+                        val (ok, infoOrErr) = sendChunkViaVk(seq, enc)
+                        if (ok) {
+                            chunksUp.incrementAndGet()
+                            if (chunksUp.get() <= 8L) {
+                                AppSettings.logI("MIRAGE", "↑ [$infoOrErr] seq=$seq (${enc.size}Б, raw=${raw.size}Б)")
+                            }
+                            publishStatusNow()
+                        } else if (running.get()) {
+                            if (infoOrErr == "ALL_FLOOD_COOLING") {
+                                logWarnThrottled("⏸ Все группы VK в паузе Flood [9] — жду 25с, не долблю API")
+                                synchronized(upQueueLock) {
+                                    hiUpFrames.addFirst(raw)
+                                    upQueueLock.notifyAll()
+                                }
+                                try { Thread.sleep(25_000L) } catch (_: InterruptedException) {}
+                            } else {
+                                logWarnThrottled("↑ Ошибка VK аплинка seq=$seq: $infoOrErr")
+                                synchronized(upQueueLock) {
+                                    hiUpFrames.addFirst(raw)
+                                    upQueueLock.notifyAll()
+                                }
+                                try { Thread.sleep(2000L) } catch (_: InterruptedException) {}
+                            }
+                        }
+                    } finally {
+                        txBatchSem.release()
+                    }
+                }
+            } catch (_: Exception) {
+                txBatchSem.release()
+            }
+        }
+    }
+
+    private fun ingestVkDownlinkText(text: String, readyOut: MutableList<DecryptedMirage>) {
+        if (!text.startsWith("MD|")) return
+        val parts = text.split("|", limit = 6)
+        if (parts.size != 6) return
+        val ep = parts[1].toIntOrNull() ?: return
+        val sq = parts[2].toLongOrNull() ?: return
+        val pIdx = parts[3].toIntOrNull() ?: return
+        val pTot = parts[4].toIntOrNull() ?: return
+        val slice = parts[5]
+        if (pTot <= 0 || pIdx < 0 || pIdx >= pTot) return
+
+        val key = "$ep:$sq"
+        if (seenDlKeys.contains(key)) return
+
+        val fullB64 = if (pTot == 1) {
+            slice
+        } else {
+            val asm = rxReassembly.computeIfAbsent(key) { RxAssembly(pTot) }
+            asm.parts[pIdx] = slice
+            if (asm.parts.size < pTot) return
+            rxReassembly.remove(key)
+            buildString {
+                for (i in 0 until pTot) {
+                    val s = asm.parts[i] ?: return
+                    append(s)
+                }
+            }
+        }
+
+        val blob = try { Base64.decode(fullB64, Base64.DEFAULT) } catch (_: Exception) { return }
+        val (parsed, decErr) = decryptMirage(blob)
+        if (parsed == null) {
+            logWarnThrottled("↓ Ошибка расшифровки VK MD|$ep|$sq: $decErr")
+            return
+        }
+        if (parsed.direction != 1) return
+        if (!seenDlKeys.add("${parsed.epoch}:${parsed.seq}")) return
+        if (seenDlKeys.size > 16384) seenDlKeys.clear()
+        readyOut.add(parsed)
+    }
+
+    private fun scheduleVkDocDownload(ch: VkChannel, textTag: String, msgObj: JSONObject) {
+        val parts = textTag.split("|", limit = 3)
+        if (parts.size != 3) return
+        val ep = parts[1].toIntOrNull() ?: return
+        val sq = parts[2].toLongOrNull() ?: return
+        val dedupKey = "$ep:$sq"
+        if (seenDlKeys.contains(dedupKey)) return
+
+        val atts = msgObj.optJSONArray("attachments") ?: return
+        var docObj: JSONObject? = null
+        for (i in 0 until atts.length()) {
+            val a = atts.optJSONObject(i) ?: continue
+            if (a.optString("type") == "doc") {
+                docObj = a.optJSONObject("doc")
+                if (docObj != null) break
+            }
+        }
+        val doc = docObj ?: return
+        val initialUrl = doc.optString("url", "")
+        val ownerId = doc.optLong("owner_id", 0L)
+        val docId = doc.optLong("id", 0L)
+        val accessKey = doc.optString("access_key", "")
+
+        val inflightTag = "vkdoc:$dedupKey"
+        if (!inFlightDlMd5.add(inflightTag)) return
+        val pool = dlPool ?: run {
+            inFlightDlMd5.remove(inflightTag)
+            return
+        }
+        try {
+            pool.execute {
+                try {
+                    var targetUrl = initialUrl
+                    if (targetUrl.isBlank() && docId != 0L) {
+                        val docSpec = if (accessKey.isNotEmpty()) "${ownerId}_${docId}_${accessKey}" else "${ownerId}_${docId}"
+                        val (c, j, _) = vkApiCall(ch, "docs.getById", mapOf("docs" to docSpec), limiter = ch.apiLimiter)
+                        if (c == 0 && j != null) {
+                            targetUrl = j.optJSONArray("response")?.optJSONObject(0)?.optString("url", "").orEmpty()
+                        }
+                    }
+                    if (targetUrl.isBlank()) {
+                        logWarnThrottled("↓ [${ch.label()}] MDF|$dedupKey: пустая ссылка doc.url")
+                        return@execute
+                    }
+
+                    var blob: ByteArray? = null
+                    var lastErr = ""
+                    for (attempt in 0 until 3) {
+                        if (!running.get()) return@execute
+                        val (b, err) = downloadDirectUrl(targetUrl)
+                        if (b != null) {
+                            blob = b
+                            break
+                        }
+                        lastErr = err
+                        try { Thread.sleep(250L * (attempt + 1)) } catch (_: InterruptedException) { return@execute }
+                    }
+
+                    if (blob == null) {
+                        logWarnThrottled("↓ [${ch.label()}] Ошибка скачивания MDF|$dedupKey: $lastErr")
+                        val fails = vkConsecDocDlFails.incrementAndGet()
+                        if (fails >= 3 && vkNoDocsSent.compareAndSet(false, true)) {
+                            AppSettings.logW("MIRAGE", "⚠ Оператор режет загрузку файлов VK (doc.url) -> сообщаю ПК о переходе на текст!")
+                            vkDocsUploadCooldownUntilMs = System.currentTimeMillis() + 600_000L
+                            enqueueUplinkFrame(FRAME_PING, 0, "MIRAGE_NO_DOCS".toByteArray(Charsets.US_ASCII), highPriority = true)
+                        }
+                        return@execute
+                    }
+
+                    vkConsecDocDlFails.set(0)
+                    val (parsed, decErr) = decryptMirage(blob)
+                    if (parsed == null) {
+                        logWarnThrottled("↓ [${ch.label()}] Ошибка расшифровки MDF|$dedupKey: $decErr")
+                        return@execute
+                    }
+                    if (parsed.direction == 1 && seenDlKeys.add("${parsed.epoch}:${parsed.seq}")) {
+                        if (seenDlKeys.size > 16384) seenDlKeys.clear()
+                        lastSeenDlSeq = maxOf(lastSeenDlSeq, parsed.seq)
+                        chunksDl.incrementAndGet()
+                        val fc = vkDocsDlCount.incrementAndGet()
+                        if (fc <= 8L) {
+                            AppSettings.logI("MIRAGE", "↓ [VK-FILE/${ch.index + 1}] seq=${parsed.seq} (${blob.size / 1024}КБ)")
+                        }
+                        lastActivityMs = System.currentTimeMillis()
+                        dispatchDownlinkFrames(parsed.payload)
+                        publishStatusNow()
+                    }
+                } finally {
+                    inFlightDlMd5.remove(inflightTag)
+                }
+            }
+        } catch (_: Exception) {
+            inFlightDlMd5.remove(inflightTag)
+        }
+    }
+
+    private fun vkDownlinkPumpLoop(ch: VkChannel) {
+        val (setCode, _, setErr) = vkApiCall(
+            ch = ch,
+            method = "groups.setLongPollSettings",
+            params = mapOf(
+                "group_id" to ch.groupId.toString(),
+                "enabled" to "1",
+                "api_version" to VK_API_VERSION,
+                "message_new" to "1",
+                "message_reply" to "1"
+            ),
+            limiter = null
+        )
+        if (setCode == 0) {
+            AppSettings.logI("MIRAGE", "✓ [${ch.label()}] Long Poll Settings подтверждены (message_reply=1)")
+        } else if (running.get()) {
+            AppSettings.logW("MIRAGE", "[${ch.label()}] setLongPollSettings: $setErr")
+        }
+
+        while (running.get()) {
+            try {
+                val (lpCode, lpRoot, lpErr) = vkApiCall(
+                    ch = ch,
+                    method = "groups.getLongPollServer",
+                    params = mapOf("group_id" to ch.groupId.toString()),
+                    limiter = null
+                )
+                if (lpCode != 0 || lpRoot == null) {
+                    logWarnThrottled("↓ [${ch.label()}] getLongPollServer: $lpErr")
+                    publishStatusNow()
+                    try { Thread.sleep(2500L) } catch (_: InterruptedException) { break }
+                    continue
+                }
+                val resp = lpRoot.optJSONObject("response")
+                val server = resp?.optString("server", "").orEmpty()
+                val key = resp?.optString("key", "").orEmpty()
+                var ts = resp?.opt("ts")?.toString().orEmpty()
+                if (server.isEmpty() || key.isEmpty()) {
+                    logWarnThrottled("↓ [${ch.label()}] Long Poll вернул пустой server/key")
+                    try { Thread.sleep(2500L) } catch (_: InterruptedException) { break }
+                    continue
+                }
+
+                ch.lpReady = true
+                vkLpReady.set(true)
+                AppSettings.logI("MIRAGE", "✓ [${ch.label()}] Long Poll подключён (ts=$ts)")
+                publishStatusNow()
+
+                val lpCli = vkLpHttpClient ?: break
+                while (running.get()) {
+                    val url = "$server?act=a_check" +
+                        "&key=${URLEncoder.encode(key, "UTF-8")}" +
+                        "&ts=${URLEncoder.encode(ts, "UTF-8")}" +
+                        "&wait=20"
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", "PorivNet-MirageVK/10.3")
+                        .get()
+                        .build()
+
+                    val evBody = lpCli.newCall(req).execute().use { r ->
+                        if (!r.isSuccessful) throw RuntimeException("LP HTTP ${r.code}")
+                        r.body?.string().orEmpty()
+                    }
+                    if (!running.get()) break
+
+                    val ev = JSONObject(evBody)
+                    if (ev.has("failed")) {
+                        val fCode = ev.optInt("failed", 0)
+                        if (fCode == 1) {
+                            ts = ev.opt("ts")?.toString().orEmpty()
+                            continue
+                        }
+                        AppSettings.logW("MIRAGE", "[${ch.label()}] LP failed=$fCode — обновляю ключ…")
+                        break
+                    }
+
+                    ts = ev.opt("ts")?.toString().orEmpty()
+                    val nowMs = System.currentTimeMillis()
+                    if (rxReassembly.isNotEmpty()) {
+                        val itStale = rxReassembly.entries.iterator()
+                        while (itStale.hasNext()) {
+                            if (nowMs - itStale.next().value.firstSeenMs > 25_000L) itStale.remove()
+                        }
+                    }
+                    sweepStaleGapStreams()
+
+                    val updates = ev.optJSONArray("updates")
+                    if (updates != null && updates.length() > 0) {
+                        val readyChunks = ArrayList<DecryptedMirage>()
+                        for (i in 0 until updates.length()) {
+                            val upd = updates.optJSONObject(i) ?: continue
+                            val etype = upd.optString("type", "")
+                            if (etype != "message_reply" && etype != "message_new") continue
+                            val obj = upd.optJSONObject("object") ?: continue
+                            val msg = obj.optJSONObject("message") ?: obj
+                            val peerId = msg.optLong("peer_id", 0L)
+                            if (peerId != 0L && peerId != vkUserId) continue
+                            val txt = msg.optString("text", "")
+                            if (txt.startsWith("MD|")) {
+                                ingestVkDownlinkText(txt, readyChunks)
+                            } else if (txt.startsWith("MDF|")) {
+                                scheduleVkDocDownload(ch, txt, msg)
+                            }
+                        }
+                        if (readyChunks.isNotEmpty()) {
+                            readyChunks.sortWith(compareBy<DecryptedMirage> { it.epoch }.thenBy { it.seq })
+                            for (chunk in readyChunks) {
+                                lastSeenDlSeq = maxOf(lastSeenDlSeq, chunk.seq)
+                                chunksDl.incrementAndGet()
+                                dispatchDownlinkFrames(chunk.payload)
+                            }
+                            lastActivityMs = System.currentTimeMillis()
+                            publishStatusNow()
+                        }
+                    }
+                }
+            } catch (_: InterruptedException) {
+                break
+            } catch (e: Exception) {
+                if (!running.get()) break
+                ch.lpReady = false
+                logWarnThrottled("↓ [${ch.label()}] LP reconnect: ${e.javaClass.simpleName}: ${e.message}")
+                publishStatusNow()
+                try { Thread.sleep(1500L) } catch (_: InterruptedException) { break }
+            }
+        }
+        ch.lpReady = false
+    }
+
+    // ==================== ТРАНСПОРТ 1: PURE-DISK QUAD-DISK ====================
 
     private fun ensureFolderFor(token: String, limiter: DiskRateLimiter, label: String): String {
         for (cand in DISK_FOLDERS_CANDIDATES) {
@@ -1778,7 +2767,7 @@ class MirageClient(
                 .url(url)
                 .header("Authorization", "OAuth $token")
                 .header("Accept", "application/json")
-                .header("User-Agent", "PorivNet-MirageClient/8.0")
+                .header("User-Agent", "PorivNet-MirageClient/10.0")
             when (method) {
                 "PUT" -> rb.put(ByteArray(0).toRequestBody(null))
                 "PATCH" -> rb.patch((jsonBody ?: "{}").toRequestBody(MEDIA_TYPE_JSON))
@@ -1845,7 +2834,7 @@ class MirageClient(
         return try {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "PorivNet-MirageClient/8.0")
+                .header("User-Agent", "PorivNet-MirageClient/10.0")
                 .get()
                 .build()
             cli.newCall(req).execute().use { resp ->
@@ -1927,10 +2916,14 @@ class MirageClient(
             h.contains("vkuser.net") || h.contains("mail.ru") || h.contains("gosuslugi.ru") ||
             h.contains("sberbank.ru") || h.contains("tbank.ru") || h.contains("ozon.ru") ||
             h.contains("wb.ru") || h.contains("wbbasket.ru") || h.contains("avito.ru") ||
-            h.contains("okcdn.ru") || h.contains("dzen.ru")
+            h.contains("okcdn.ru") || h.contains("dzen.ru") ||
+            h.contains("ozonusercontent.com") || h.contains("ozone.ru") ||
+            h.contains("vk.ru") || h.contains("vk.me") || h.contains("rustore.ru") ||
+            h.contains("wildberries.ru") || h.contains("max.ru") || h.contains("2gis.ru") ||
+            h.contains("alfabank.ru") || h.contains("vtb.ru")
     }
 
-    // --- Криптография v2–v8 (CTR-HMAC-SHA256) ---
+    // --- Криптография v2–v10 (CTR-HMAC-SHA256) ---
 
     private fun deriveMasterKey(secretStr: String): ByteArray {
         val spec = PBEKeySpec(
@@ -2054,12 +3047,26 @@ class MirageClient(
     }
 
     private fun publishStatusNow() {
-        val dTag = "${activeDiskCount}D"
-        val tag = if (bridgeAlive) "✓ Mirage v9($dTag)" else "⟳ Mirage v9($dTag · жду ПК)"
+        val tag = if (vkTransportActive) {
+            val mTag = when (vkPacketMode) {
+                MirageVkPrefs.PACKET_MODE_ANTIFLOOD -> "F"
+                MirageVkPrefs.PACKET_MODE_TEXT_ONLY -> "T"
+                else -> "H"
+            }
+            val nowMs = System.currentTimeMillis()
+            val totG = vkChannels.size
+            val okG = vkChannels.count { !it.isFloodCooling(nowMs) }
+            val gTag = if (okG == totG) "${totG}Гр" else "$okG/${totG}Гр"
+            if (bridgeAlive) "✓ Mirage VK($gTag·$mTag)" else if (vkLpReady.get()) "⟳ Mirage VK($gTag·жду ПК)" else "⟳ Mirage VK($gTag·LP…)"
+        } else {
+            val dTag = "${activeDiskCount}D"
+            if (bridgeAlive) "✓ Mirage v9($dTag)" else "⟳ Mirage v9($dTag · жду ПК)"
+        }
+        val fileTag = if (vkTransportActive) " f=${vkDocsDlCount.get()}/${vkDocsUpCount.get()}" else ""
         val errSuffix = if (lastError.isNotEmpty() && !bridgeAlive) " · $lastError" else ""
         publish(
-            "$tag · пот=${streams.size} ↓${chunksDl.get()} ↑${chunksUp.get()} " +
-                "dir=${directOkCount.get()} ads=${blockedTrackersCount.get()} 429=${count429.get()}$errSuffix"
+            "$tag · пот=${streams.size} ↓${chunksDl.get()} ↑${chunksUp.get()}$fileTag " +
+                "dir=${directOkCount.get()} ads=${blockedTrackersCount.get()} lim=${count429.get()}$errSuffix"
         )
     }
 
