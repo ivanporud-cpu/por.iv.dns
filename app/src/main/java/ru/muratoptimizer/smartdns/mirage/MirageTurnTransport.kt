@@ -243,6 +243,7 @@ class MirageTurnCrypto(pskRaw: ByteArray, private val direction: Int) {
 
         const val FLAG_RELIABLE = 0x01
         const val FLAG_FIN = 0x02
+        const val FLAG_RST = 0x04
 
         const val MAX_CHUNK_SIZE = 1060
 
@@ -822,7 +823,7 @@ class MirageTurnChannel(
         }
     }
 
-    fun sendRtpEncrypted(encBlob: ByteArray, bypassPacer: Boolean = false) {
+    fun sendRtpEncrypted(encBlob: ByteArray, bypassPacer: Boolean = false, wireStamp: AtomicLong? = null) {
         if (closed.get()) return
         val seq = rtpSeq.incrementAndGet() and 0xFFFF
         val rtp = MirageTurnCrypto.wrapRtp(encBlob, seq, chIdx)
@@ -836,6 +837,7 @@ class MirageTurnChannel(
         wire[3] = (rtp.size and 0xFF).toByte()
         System.arraycopy(rtp, 0, wire, 4, rtp.size)
         sendRaw(wire)
+        wireStamp?.set(System.currentTimeMillis())
     }
 
     fun close() {
@@ -863,22 +865,24 @@ class MirageTurnChannel(
 
 class MirageArqStream(
     val streamId: Int,
-    private val sendFn: (Int, Int, Int, Int, Int, ByteArray) -> Unit,
+    private val sendFn: (Int, Int, Int, Int, Int, ByteArray, AtomicLong?) -> Boolean,
     private val onDataFn: (Int, Int, ByteArray) -> Unit,
     private val onCloseFn: () -> Unit
 ) {
     companion object {
         private const val WINDOW_PKTS = 64
-        private const val BASE_RETX_MS = 120L
+        private const val BASE_RETX_MS = 140L
     }
 
     private data class Unacked(
         val ftype: Int,
         val flags: Int,
         val payload: ByteArray,
-        var sentMs: Long,
+        var enqMs: Long,
+        var wireStamp: AtomicLong,
         var retx: Int = 0,
-        var sacked: Boolean = false
+        var sacked: Boolean = false,
+        var queued: Boolean = true
     )
 
     private val lock = ReentrantLock()
@@ -887,7 +891,7 @@ class MirageArqStream(
 
     private var nextTxSeq = 0
     private val txUnacked = TreeMap<Int, Unacked>()
-    private var srttMs = 60.0
+    private var srttMs = 80.0
 
     private var rxExpected = 0
     private val rxOoo = HashMap<Int, Triple<Int, Int, ByteArray>>()
@@ -896,6 +900,8 @@ class MirageArqStream(
 
     @Volatile var closed = false
     @Volatile var lastActivityMs = System.currentTimeMillis()
+
+    fun hasUnackedTx(): Boolean = lock.withLock { txUnacked.isNotEmpty() }
 
     fun queueReliable(
         ftype: Int,
@@ -906,6 +912,7 @@ class MirageArqStream(
         val dl = System.currentTimeMillis() + waitMs
         val seq: Int
         val ackNow: Int
+        val ws = AtomicLong(0L)
         lock.withLock {
             while (txUnacked.size >= WINDOW_PKTS && !closed) {
                 val rem = dl - System.currentTimeMillis()
@@ -916,18 +923,22 @@ class MirageArqStream(
             seq = nextTxSeq++
             ackNow = rxExpected
             val fl = flags or MirageTurnCrypto.FLAG_RELIABLE
-            txUnacked[seq] = Unacked(ftype, fl, payload, System.currentTimeMillis())
+            val nowMs = System.currentTimeMillis()
+            txUnacked[seq] = Unacked(ftype, fl, payload, nowMs, ws)
             rxSinceAck = 0
             ackDirtyMs = 0L
-            lastActivityMs = System.currentTimeMillis()
+            lastActivityMs = nowMs
         }
-        sendFn(ftype, flags or MirageTurnCrypto.FLAG_RELIABLE, streamId, seq, ackNow, payload)
+        val ok = sendFn(ftype, flags or MirageTurnCrypto.FLAG_RELIABLE, streamId, seq, ackNow, payload, ws)
+        if (!ok) {
+            lock.withLock { txUnacked[seq]?.queued = false }
+        }
         return true
     }
 
     fun onAckReceived(ackNum: Int, sackMask: Int) {
         val now = System.currentTimeMillis()
-        val fastRetx = mutableListOf<Pair<Int, Unacked>>()
+        val fastRetx = mutableListOf<Triple<Int, Unacked, AtomicLong>>()
         var ackNow = 0
         lock.withLock {
             lastActivityMs = now
@@ -936,15 +947,16 @@ class MirageArqStream(
             while (it.hasNext()) {
                 val e = it.next()
                 if (e.key < ackNum) {
-                    if (e.value.retx == 0) {
-                        val rtt = maxOf(10.0, minOf(1500.0, (now - e.value.sentMs).toDouble()))
+                    val wt = e.value.wireStamp.get()
+                    if (e.value.retx == 0 && wt > 0L) {
+                        val rtt = maxOf(10.0, minOf(1200.0, (now - wt).toDouble()))
                         srttMs = 0.8 * srttMs + 0.2 * rtt
                     }
                     it.remove()
                     removedAny = true
                 } else break
             }
-            if (sackMask != 0) {
+            if (sackMask != 0 && !closed) {
                 var highest = ackNum
                 for (bit in 0 until 32) {
                     if ((sackMask and (1 shl bit)) != 0) {
@@ -955,20 +967,36 @@ class MirageArqStream(
                         }
                     }
                 }
-                val minWait = maxOf(45L, (srttMs * 0.9).toLong())
-                for ((s, ent) in txUnacked) {
-                    if (s < highest && !ent.sacked && (now - ent.sentMs) >= minWait) {
-                        ent.sentMs = now
-                        ent.retx++
-                        fastRetx.add(s to ent)
+                // RFC 6675-стиль: быстрый повтор только если пакет реально ушёл в сокет (wireStamp > 0),
+                // выше него подтверждено >= 3 пакета и прошло >= max(65мс, 1.15 * srttMs). Лимит: 6 за один SACK.
+                val sackedSeqs = txUnacked.entries.filter { it.value.sacked }.map { it.key }
+                if (sackedSeqs.size >= 3) {
+                    val minWait = maxOf(65L, (srttMs * 1.15).toLong())
+                    for ((s, ent) in txUnacked) {
+                        if (fastRetx.size >= 6 || s >= highest) break
+                        if (ent.sacked) continue
+                        val wt = ent.wireStamp.get()
+                        if (wt <= 0L) continue
+                        val aboveCnt = sackedSeqs.count { it > s }
+                        if (aboveCnt >= 3 && (now - wt) >= minWait) {
+                            val newWs = AtomicLong(0L)
+                            ent.enqMs = now
+                            ent.wireStamp = newWs
+                            ent.queued = true
+                            ent.retx++
+                            fastRetx.add(Triple(s, ent, newWs))
+                        }
                     }
                 }
                 ackNow = rxExpected
             }
             if (removedAny) canSend.signalAll()
         }
-        for ((s, ent) in fastRetx) {
-            sendFn(ent.ftype, ent.flags, streamId, s, ackNow, ent.payload)
+        for ((s, ent, ws) in fastRetx) {
+            val ok = sendFn(ent.ftype, ent.flags, streamId, s, ackNow, ent.payload, ws)
+            if (!ok) {
+                lock.withLock { txUnacked[s]?.queued = false }
+            }
         }
     }
 
@@ -1020,31 +1048,41 @@ class MirageArqStream(
                 ackDirtyMs = 0L
             }
             val pl = ByteBuffer.allocate(4).putInt(sackMask).array()
-            sendFn(MirageTurnCrypto.FT_ACK, 0, streamId, 0, ackVal, pl)
+            sendFn(MirageTurnCrypto.FT_ACK, 0, streamId, 0, ackVal, pl, null)
         }
     }
 
     fun tick(now: Long): Boolean {
-        val retxList = mutableListOf<Pair<Int, Unacked>>()
+        val retxList = mutableListOf<Triple<Int, Unacked, AtomicLong>>()
         var delayedAck: Pair<Int, Int>? = null
         var ackNow = 0
         var dead = false
         lock.withLock {
-            val rto = maxOf(BASE_RETX_MS, minOf(1500L, (srttMs * 2.2).toLong()))
+            val rto = maxOf(BASE_RETX_MS, minOf(1600L, (srttMs * 2.4).toLong()))
             ackNow = rxExpected
             for ((s, ent) in txUnacked) {
                 if (ent.sacked) continue
-                val mult = when (minOf(ent.retx, 4)) {
-                    0 -> 1.0; 1 -> 1.3; 2 -> 1.7; 3 -> 2.2; else -> 2.8
+                val wt = ent.wireStamp.get()
+                val refMs = if (wt <= 0L) {
+                    if (ent.queued && (now - ent.enqMs) < 2000L) continue
+                    ent.enqMs
+                } else {
+                    wt
                 }
-                if (now - ent.sentMs >= (rto * mult).toLong()) {
-                    if (ent.retx >= 10) {
+                val mult = when (minOf(ent.retx, 4)) {
+                    0 -> 1.0; 1 -> 1.35; 2 -> 1.82; 3 -> 2.45; else -> 3.2
+                }
+                if (now - refMs >= (rto * mult).toLong()) {
+                    if (ent.retx >= 8) {
                         dead = true
                         break
                     }
-                    ent.sentMs = now
+                    val newWs = AtomicLong(0L)
+                    ent.enqMs = now
+                    ent.wireStamp = newWs
+                    ent.queued = true
                     ent.retx++
-                    retxList.add(s to ent)
+                    retxList.add(Triple(s, ent, newWs))
                 }
             }
             if (ackDirtyMs > 0L && (now - ackDirtyMs) >= 4L) {
@@ -1056,18 +1094,21 @@ class MirageArqStream(
                 rxSinceAck = 0
                 ackDirtyMs = 0L
             }
-            if (closed && txUnacked.isEmpty() && (now - lastActivityMs) > 3000L) return false
+            if (closed && txUnacked.isEmpty() && (now - lastActivityMs) > 2000L) return false
             if ((now - lastActivityMs) > 180_000L) dead = true
         }
         if (dead) {
-            closeLocal(notify = true)
+            resetLocal(notify = true)
             return false
         }
-        for ((s, ent) in retxList) {
-            sendFn(ent.ftype, ent.flags, streamId, s, ackNow, ent.payload)
+        for ((s, ent, ws) in retxList) {
+            val ok = sendFn(ent.ftype, ent.flags, streamId, s, ackNow, ent.payload, ws)
+            if (!ok) {
+                lock.withLock { txUnacked[s]?.queued = false }
+            }
         }
         delayedAck?.let { (av, sm) ->
-            sendFn(MirageTurnCrypto.FT_ACK, 0, streamId, 0, av, ByteBuffer.allocate(4).putInt(sm).array())
+            sendFn(MirageTurnCrypto.FT_ACK, 0, streamId, 0, av, ByteBuffer.allocate(4).putInt(sm).array(), null)
         }
         return true
     }
@@ -1076,6 +1117,21 @@ class MirageArqStream(
         val wasClosed = lock.withLock {
             val prev = closed
             closed = true
+            canSend.signalAll()
+            prev
+        }
+        if (notify && !wasClosed) {
+            try { onCloseFn() } catch (_: Exception) {}
+        }
+    }
+
+    fun resetLocal(notify: Boolean) {
+        val wasClosed = lock.withLock {
+            val prev = closed
+            closed = true
+            txUnacked.clear()
+            rxOoo.clear()
+            ackDirtyMs = 0L
             canSend.signalAll()
             prev
         }
@@ -1099,6 +1155,7 @@ class MirageTurnEngine(
         val prio: Int,
         val order: Long,
         val bypassPacer: Boolean,
+        val wireStamp: AtomicLong?,
         val enc: ByteArray
     ) : Comparable<TxItem> {
         override fun compareTo(other: TxItem): Int {
@@ -1113,6 +1170,7 @@ class MirageTurnEngine(
     private val rrIdx = AtomicInteger(0)
 
     private val streams = ConcurrentHashMap<Int, MirageArqStream>()
+    private val rstSentMs = ConcurrentHashMap<Int, Long>()
     private val udpCallbacks = ConcurrentHashMap<Int, (String, Int, ByteArray) -> Unit>()
     private val nextSid = AtomicInteger(1)
     private val helloLatch = CountDownLatch(1)
@@ -1194,7 +1252,7 @@ class MirageTurnEngine(
         val sid = nextSid.getAndIncrement()
         val st = MirageArqStream(
             streamId = sid,
-            sendFn = { ft, fl, s, sq, ak, pl -> sendFrame(ft, fl, s, sq, ak, pl) },
+            sendFn = { ft, fl, s, sq, ak, pl, ws -> sendFrame(ft, fl, s, sq, ak, pl, wireStamp = ws) },
             onDataFn = onData,
             onCloseFn = {
                 streams.remove(sid)
@@ -1210,10 +1268,27 @@ class MirageTurnEngine(
 
     fun closeTcpStream(st: MirageArqStream) {
         if (!st.closed) {
+            if (!st.hasUnackedTx()) {
+                // Исходящих неподтверждённых данных нет — шлём мгновенный RST, чтобы ПК сразу остановил отправку!
+                sendFrame(MirageTurnCrypto.FT_TCP_CLOSE, MirageTurnCrypto.FLAG_RST, st.streamId, 0, 0, byteArrayOf(0x72, 0x73, 0x74))
+                st.resetLocal(notify = false)
+                streams.remove(st.streamId)
+                return
+            }
             st.queueReliable(MirageTurnCrypto.FT_TCP_CLOSE, ByteArray(0), MirageTurnCrypto.FLAG_RELIABLE or MirageTurnCrypto.FLAG_FIN, 1500L)
             st.closeLocal(notify = false)
+        } else {
+            streams.remove(st.streamId)
         }
-        streams.remove(st.streamId)
+    }
+
+    private fun sendRstThrottled(streamId: Int, ackVal: Int) {
+        val now = System.currentTimeMillis()
+        val prev = rstSentMs[streamId] ?: 0L
+        if (now - prev < 120L) return
+        if (rstSentMs.size > 512) rstSentMs.clear()
+        rstSentMs[streamId] = now
+        sendFrame(MirageTurnCrypto.FT_TCP_CLOSE, MirageTurnCrypto.FLAG_RST, streamId, 0, ackVal, byteArrayOf(0x72, 0x73, 0x74))
     }
 
     fun registerUdpSession(cb: (String, Int, ByteArray) -> Unit): Int {
@@ -1243,7 +1318,7 @@ class MirageTurnEngine(
         if (n == 0) return -1
         if (streamId > 0) {
             val pref = streamId % n
-            if (!channels[pref].closed.get() && txQueues[pref].size < 48) {
+            if (!channels[pref].closed.get()) {
                 return pref
             }
         }
@@ -1275,16 +1350,25 @@ class MirageTurnEngine(
             ftype == MirageTurnCrypto.FT_TCP_CLOSE
     }
 
-    private fun sendFrame(ftype: Int, flags: Int, streamId: Int, seq: Int, ack: Int, payload: ByteArray, forceCh: Int? = null) {
-        if (stopFlag.get()) return
+    private fun sendFrame(
+        ftype: Int,
+        flags: Int,
+        streamId: Int,
+        seq: Int,
+        ack: Int,
+        payload: ByteArray,
+        forceCh: Int? = null,
+        wireStamp: AtomicLong? = null
+    ): Boolean {
+        if (stopFlag.get()) return false
         val chI = forceCh ?: pickChannel(streamId)
-        if (chI < 0 || chI >= channels.size) return
+        if (chI < 0 || chI >= channels.size) return false
         val plain = MirageTurnCrypto.packFrame(ftype, flags, streamId, seq, ack, payload)
         val enc = crypto.encrypt(plain, chI)
         val q = txQueues[chI]
         val hi = isHighPriority(ftype)
-        if (!hi && q.size >= 512) return
-        q.offer(TxItem(if (hi) 0 else 1, txOrder.getAndIncrement(), hi, enc))
+        if (!hi && q.size >= 512) return false
+        return q.offer(TxItem(if (hi) 0 else 1, txOrder.getAndIncrement(), hi, wireStamp, enc))
     }
 
     private fun txLoop(ch: MirageTurnChannel) {
@@ -1292,7 +1376,7 @@ class MirageTurnEngine(
         while (!stopFlag.get() && !ch.closed.get()) {
             val item = try { q.poll(200, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { break } ?: continue
             try {
-                ch.sendRtpEncrypted(item.enc, bypassPacer = item.bypassPacer)
+                ch.sendRtpEncrypted(item.enc, bypassPacer = item.bypassPacer, wireStamp = item.wireStamp)
             } catch (e: Exception) {
                 if (!stopFlag.get()) logCb("[WARN] VK-TURN Ch#${ch.chIdx} TX: ${e.message}")
             }
@@ -1349,7 +1433,25 @@ class MirageTurnEngine(
                 }
             }
             else -> {
-                streams[fr.streamId]?.onReliablePacket(fr.ftype, fr.flags, fr.seq, fr.ack, fr.payload)
+                if (fr.ftype == MirageTurnCrypto.FT_TCP_CLOSE &&
+                    ((fr.flags and MirageTurnCrypto.FLAG_RST) != 0 || (fr.flags and MirageTurnCrypto.FLAG_RELIABLE) == 0)
+                ) {
+                    streams.remove(fr.streamId)?.resetLocal(notify = true)
+                    return
+                }
+                val st = streams[fr.streamId]
+                if (st != null && !st.closed) {
+                    st.onReliablePacket(fr.ftype, fr.flags, fr.seq, fr.ack, fr.payload)
+                } else if (st != null && st.closed) {
+                    if (fr.ftype == MirageTurnCrypto.FT_TCP_CLOSE) {
+                        st.onReliablePacket(fr.ftype, fr.flags, fr.seq, fr.ack, fr.payload)
+                    } else if (fr.ftype == MirageTurnCrypto.FT_TCP_DATA || fr.ftype == MirageTurnCrypto.FT_TCP_OPEN_OK) {
+                        sendRstThrottled(fr.streamId, fr.seq + 1)
+                    }
+                } else if (fr.ftype == MirageTurnCrypto.FT_TCP_DATA || fr.ftype == MirageTurnCrypto.FT_TCP_OPEN_OK) {
+                    // Поток уже закрыт на телефоне — сразу шлём RST на ПК, чтобы убрать зомби-повторы!
+                    sendRstThrottled(fr.streamId, fr.seq + 1)
+                }
             }
         }
     }
