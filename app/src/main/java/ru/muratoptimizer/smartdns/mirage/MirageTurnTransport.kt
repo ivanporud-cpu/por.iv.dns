@@ -212,6 +212,42 @@ object MirageTurnInviteParser {
         return if (body2.isNotBlank()) JSONObject(body2) else null
     }
 
+    fun getYandexDiskModifiedSig(oauthToken: String, remotePath: String): String {
+        val tok = oauthToken.trim()
+        if (tok.isEmpty()) return ""
+        val authHdr = if (tok.lowercase().startsWith("oauth ")) tok else "OAuth $tok"
+        var rpath = remotePath.trim().ifEmpty { MirageVkPrefs.DEFAULT_TURN_YADISK_PATH }
+        if (!rpath.startsWith("/") && !rpath.startsWith("app:/")) rpath = "/$rpath"
+
+        val metaUrl = "https://cloud-api.yandex.net/v1/disk/resources?path=" +
+            URLEncoder.encode(rpath, "UTF-8").replace("+", "%20") +
+            "&fields=modified,md5"
+        val conn = (URL(metaUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 5000
+            readTimeout = 5000
+            useCaches = false
+            setRequestProperty("Authorization", authHdr)
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
+            setRequestProperty("Pragma", "no-cache")
+        }
+        return try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                ""
+            } else {
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val obj = JSONObject(body)
+                val mod = obj.optString("modified", "").trim()
+                val md5 = obj.optString("md5", "").trim()
+                if (mod.isNotEmpty() || md5.isNotEmpty()) "$mod|$md5" else ""
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun downloadFromYandexDisk(oauthToken: String, remotePath: String): Pair<MirageTurnInviteConfig, String> {
         val tok = oauthToken.trim()
         require(tok.isNotEmpty()) { "Укажите OAuth-токен Яндекс Диска" }
