@@ -112,6 +112,55 @@ object MirageTurnInviteParser {
         return MirageTurnInviteConfig(host, port, tr, user, pass, pskBytes, relays, pace, ts)
     }
 
+    fun sendPcCommand(oauthToken: String, basePath: String, cmd: String): Long {
+        val tok = oauthToken.trim()
+        require(tok.isNotEmpty()) { "Не указан OAuth-токен Яндекс Диска" }
+        val cleanBase = basePath.trim().ifEmpty { "/PorivNet/mirage_turn.json" }
+        val dirPath = if (cleanBase.contains("/")) cleanBase.substringBeforeLast("/") else "/PorivNet"
+        val cmdPath = "$dirPath/mirage_cmd.json"
+        val encPath = URLEncoder.encode(cmdPath, "UTF-8").replace("+", "%20")
+
+        val metaUrl = "https://cloud-api.yandex.net/v1/disk/resources/upload?path=$encPath&overwrite=true"
+        val c1 = (URL(metaUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8000
+            readTimeout = 8000
+            setRequestProperty("Authorization", "OAuth $tok")
+        }
+        val code1 = c1.responseCode
+        val body1 = (if (code1 in 200..299) c1.inputStream else c1.errorStream)
+            ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        c1.disconnect()
+        if (code1 !in 200..299) {
+            throw IllegalStateException("Яндекс Диск upload HTTP $code1")
+        }
+        val href = JSONObject(body1).optString("href", "")
+        require(href.isNotBlank()) { "Яндекс Диск не вернул ссылку загрузки" }
+
+        val cmdId = System.currentTimeMillis() / 1000L
+        val payload = JSONObject()
+            .put("id", cmdId)
+            .put("cmd", cmd.trim().lowercase())
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+
+        val c2 = (URL(href).openConnection() as HttpURLConnection).apply {
+            requestMethod = "PUT"
+            doOutput = true
+            connectTimeout = 8000
+            readTimeout = 8000
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setFixedLengthStreamingMode(payload.size)
+        }
+        c2.outputStream.use { it.write(payload) }
+        val code2 = c2.responseCode
+        c2.disconnect()
+        if (code2 !in 200..299) {
+            throw IllegalStateException("Ошибка записи команды на Я.Диск (HTTP $code2)")
+        }
+        return cmdId
+    }
+
     fun downloadFromYandexDisk(oauthToken: String, remotePath: String): Pair<MirageTurnInviteConfig, String> {
         val tok = oauthToken.trim()
         require(tok.isNotEmpty()) { "Укажите OAuth-токен Яндекс Диска" }

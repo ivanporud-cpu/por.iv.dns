@@ -46,6 +46,14 @@ class PorivNetVkTurnTileService : TileService() {
         val running = VpnStateBus.isRunning()
         val isVkTurnRunning = running && cur.mirageEnabled && !cur.vlessEnabled
 
+        val netNow = WifiProfileMonitor.queryCurrentNetwork(this)
+        val tKey = when (netNow.kind) {
+            ActiveNetKind.WIFI, ActiveNetKind.ETHERNET -> "WIFI"
+            ActiveNetKind.MOBILE -> "MOBILE"
+            ActiveNetKind.NONE -> ""
+        }
+        if (tKey.isNotEmpty()) MirageVkPrefs.setManualOverrideTransport(this, tKey)
+
         if (isVkTurnRunning) {
             DiagLogger.i("TILE_TURN", "Выключение VK-TURN из шторки")
             syncTile(activeOverride = false, subtitleOverride = "Выключаю…")
@@ -119,7 +127,7 @@ class PorivNetVkTurnTileService : TileService() {
         val active = activeOverride ?: (running && cfg.mirageEnabled && !cfg.vlessEnabled)
 
         tile.label = "VK-TURN"
-        tile.icon = Icon.createWithResource(this, R.drawable.ic_tile_smartdns)
+        tile.icon = Icon.createWithResource(this, R.drawable.ic_tile_vk_turn)
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val mSnap = MirageStateBus.snapshot

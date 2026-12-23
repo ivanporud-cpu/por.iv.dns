@@ -79,6 +79,8 @@ object MirageVkPrefs {
     private const val KEY_TURN_YADISK_TOKEN = "vk_turn_yadisk_token"
     private const val KEY_TURN_YADISK_PATH = "vk_turn_yadisk_path"
     private const val KEY_TURN_AUTO_SYNC = "vk_turn_auto_sync"
+    private const val KEY_TURN_AUTO_MOBILE = "vk_turn_auto_mobile"
+    private const val KEY_TURN_MANUAL_OVERRIDE = "vk_turn_manual_override"
 
     fun normalizeTransport(raw: String?): String = when (raw?.trim()) {
         TRANSPORT_VK_TURN -> TRANSPORT_VK_TURN
@@ -202,5 +204,30 @@ object MirageVkPrefs {
             ed.putLong("vk_group_id_$i", padded[i].groupId)
         }
         ed.apply()
+    }
+
+    fun isAutoMobileEnabled(context: Context): Boolean {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sp.getBoolean(KEY_TURN_AUTO_MOBILE, true)
+    }
+
+    fun setAutoMobileEnabled(context: Context, enabled: Boolean) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sp.edit().putBoolean(KEY_TURN_AUTO_MOBILE, enabled).apply()
+    }
+
+    fun getManualOverrideTransport(context: Context): String {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sp.getString(KEY_TURN_MANUAL_OVERRIDE, "").orEmpty()
+    }
+
+    fun setManualOverrideTransport(context: Context, transportKey: String) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sp.edit().putString(KEY_TURN_MANUAL_OVERRIDE, transportKey).apply()
+    }
+
+    fun clearManualOverrideTransport(context: Context) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sp.edit().remove(KEY_TURN_MANUAL_OVERRIDE).apply()
     }
 }

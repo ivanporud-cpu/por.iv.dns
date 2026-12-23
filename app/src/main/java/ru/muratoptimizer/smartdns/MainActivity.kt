@@ -806,6 +806,15 @@ class MainActivity : AppCompatActivity() {
         if (now - lastPowerTapMs < 600L || vkTurnStarting) return
         lastPowerTapMs = now
 
+        val netNow = WifiProfileMonitor.queryCurrentNetwork(this)
+        val tKey = when (netNow.kind) {
+            ActiveNetKind.WIFI, ActiveNetKind.ETHERNET -> "WIFI"
+            ActiveNetKind.MOBILE -> "MOBILE"
+            ActiveNetKind.NONE -> ""
+        }
+        if (tKey.isNotEmpty()) {
+            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setManualOverrideTransport(this, tKey)
+        }
         val isVkTurnRunning = VpnStateBus.isRunning() && settings.mirageEnabled && !settings.vlessEnabled
         if (isVkTurnRunning) {
             tvHeaderStatus.text = "Отключение VK-TURN…"
@@ -865,6 +874,96 @@ class MainActivity : AppCompatActivity() {
             } else {
                 updateSettings(next, reloadVpn = false)
                 requestStartVpn()
+            }
+        }
+    }
+
+
+    private fun showVkTurnRemoteDialog() {
+        val autoMob = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isAutoMobileEnabled(this)
+        val items = arrayOf(
+            "🔄 Перехват ключей на ПК (Chrome CDP)",
+            "↻ Перезапустить каналы на ПК",
+            "📡 Проверить связь с ПК (Ping)",
+            "📶 Авто ВКЛ на мобильной / ВЫКЛ на Wi-Fi: ${if (autoMob) "ВКЛ" else "ВЫКЛ"}"
+        )
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("Управление ПК-мостом (Яндекс Диск)")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> sendPcRemoteCommand("reharvest", waitAndConnect = true)
+                    1 -> sendPcRemoteCommand("restart", waitAndConnect = true)
+                    2 -> sendPcRemoteCommand("ping", waitAndConnect = false)
+                    3 -> {
+                        val next = !autoMob
+                        ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setAutoMobileEnabled(this, next)
+                        Toast.makeText(
+                            this,
+                            if (next) "Автопереключение VK-TURN (LTE/Wi-Fi) включено" else "Автопереключение VK-TURN выключено",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+            .setNegativeButton("Закрыть", null)
+            .showTv()
+    }
+
+    private fun sendPcRemoteCommand(cmd: String, waitAndConnect: Boolean) {
+        showNotice("📡 Отправляю команду «$cmd» на ПК через Яндекс Диск…", "#38BDF8")
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                try {
+                    val vkCfg = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.load(this@MainActivity)
+                    val tok = vkCfg.turnYadiskToken.trim()
+                        .ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_TOKEN }
+                    val path = vkCfg.turnYadiskPath.trim()
+                        .ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_PATH }
+                    val cmdId = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.sendPcCommand(tok, path, cmd)
+                    if (!waitAndConnect) {
+                        return@withContext "OK:Команда «$cmd» отправлена на ПК"
+                    }
+                    // Ждём до 45 сек, пока ПК выполнит команду и выгрузит свежий mirage_turn.json (ts >= cmdId)
+                    val dl = System.currentTimeMillis() + 45_000L
+                    while (System.currentTimeMillis() < dl) {
+                        try { Thread.sleep(3500L) } catch (_: InterruptedException) { break }
+                        try {
+                            val (cfg, freshTok) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.downloadFromYandexDisk(tok, path)
+                            if (cfg.ts >= cmdId) {
+                                ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.save(
+                                    this@MainActivity,
+                                    vkCfg.copy(
+                                        transport = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.TRANSPORT_VK_TURN,
+                                        turnInvite = freshTok,
+                                        turnYadiskToken = tok,
+                                        turnYadiskPath = path,
+                                        turnAutoSyncYadisk = true
+                                    )
+                                )
+                                return@withContext "FRESH:${cfg.host}:${cfg.port}"
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    "TIMEOUT"
+                } catch (e: Exception) {
+                    "ERR:${e.message ?: e.javaClass.simpleName}"
+                }
+            }
+            if (isFinishing || isDestroyed) return@launch
+            when {
+                res.startsWith("FRESH:") -> {
+                    showNotice("✓ ПК обновил инвайт (${res.removePrefix("FRESH:")}) — подключаюсь…", "#34D399")
+                    val next = settings.copy(mirageEnabled = true, vlessEnabled = false)
+                    if (VpnStateBus.isRunning()) {
+                        updateSettings(next, reloadVpn = true)
+                    } else {
+                        updateSettings(next, reloadVpn = false)
+                        requestStartVpn()
+                    }
+                }
+                res.startsWith("OK:") -> showNotice("✓ ${res.removePrefix("OK:")}", "#34D399")
+                res == "TIMEOUT" -> showNotice("⚠ Команда отправлена, но ПК не обновил инвайт за 45с", "#FBBF24")
+                else -> showNotice("✖ ${res.removePrefix("ERR:")}", "#F87171")
             }
         }
     }
@@ -1716,6 +1815,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnPowerVkTurn?.setOnClickListener { toggleVkTurnQuickStart() }
+        btnPowerVkTurn?.setOnLongClickListener {
+            showVkTurnRemoteDialog()
+            true
+        }
         btnHomeVlessToggle.setOnClickListener { toggleVlessMode() }
         btnHomeVlessNext.setOnClickListener {
             if (!VpnStateBus.isRunning() || !settings.vlessEnabled) {

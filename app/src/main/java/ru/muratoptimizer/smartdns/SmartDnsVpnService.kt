@@ -275,6 +275,15 @@ class SmartDnsVpnService : VpnService() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Удерживаем VPN-сервис в фоне даже при смахивании PorivNet из списка недавних (Android / HiOS)
+        if (running.get() || VpnStateBus.isRunning()) {
+            AppSettings.logI("VPN", "onTaskRemoved: удерживаю активный туннель в фоне")
+            try { updateNotification() } catch (_: Exception) {}
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onRevoke() {
         AppSettings.logW("VPN", "Система отозвала разрешение VPN (onRevoke)")
         abortInFlightStart()
@@ -746,6 +755,51 @@ class SmartDnsVpnService : VpnService() {
                 currentSettings = updated
                 AppSettings.save(this, updated)
                 needReload = true
+            }
+
+            // 2.5. Автопереключение VK-TURN: Мобильная сеть = ВКЛ (со свежим инвайтом Я.Диск), Wi-Fi = ВЫКЛ (если не включено вручную)
+            if (isTransportFlip) {
+                ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.clearManualOverrideTransport(this)
+            }
+            if (ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isAutoMobileEnabled(this)) {
+                val tKey = when (id.kind) {
+                    ActiveNetKind.WIFI, ActiveNetKind.ETHERNET -> "WIFI"
+                    ActiveNetKind.MOBILE -> "MOBILE"
+                    ActiveNetKind.NONE -> ""
+                }
+                val manualOv = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getManualOverrideTransport(this)
+                if (tKey.isNotEmpty() && manualOv != tKey) {
+                    val curAfterVless = AppSettings.load(this)
+                    if (id.kind == ActiveNetKind.MOBILE && !curAfterVless.mirageEnabled) {
+                        AppSettings.logI("MIRAGE_AUTO", "Переход на мобильную сеть: подтягиваю инвайт Я.Диск и включаю VK-TURN")
+                        val vkCfg = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.load(this)
+                        val tok = vkCfg.turnYadiskToken.trim().ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_TOKEN }
+                        val path = vkCfg.turnYadiskPath.trim().ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_PATH }
+                        var updatedVk = vkCfg.copy(
+                            transport = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.TRANSPORT_VK_TURN,
+                            turnYadiskToken = tok,
+                            turnYadiskPath = path,
+                            turnAutoSyncYadisk = true
+                        )
+                        try {
+                            val (_, syncedTok) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.downloadFromYandexDisk(tok, path)
+                            updatedVk = updatedVk.copy(turnInvite = syncedTok)
+                        } catch (e: Exception) {
+                            AppSettings.logW("MIRAGE_AUTO", "Не удалось скачать инвайт с Я.Диска (${e.message}) — использую сохранённый")
+                        }
+                        ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.save(this, updatedVk)
+                        val updated = curAfterVless.copy(mirageEnabled = true, vlessEnabled = false)
+                        currentSettings = updated
+                        AppSettings.save(this, updated)
+                        needReload = true
+                    } else if ((id.kind == ActiveNetKind.WIFI || id.kind == ActiveNetKind.ETHERNET) && curAfterVless.mirageEnabled) {
+                        AppSettings.logI("MIRAGE_AUTO", "Переход на Wi-Fi: выключаю VK-TURN (можно включить вручную)")
+                        val updated = curAfterVless.copy(mirageEnabled = false)
+                        currentSettings = updated
+                        AppSettings.save(this, updated)
+                        needReload = true
+                    }
+                }
             }
 
             // 3. На Wi-Fi проверяем часовое фоновое обновление списков БС
