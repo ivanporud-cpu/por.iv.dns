@@ -757,6 +757,20 @@ class MirageTurnChannel(
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        // Освобождаем слот квоты VK TURN (lifetime=0), чтобы не ловить [486] Allocation Quota Reached
+        if (relayedAddrStr.isNotEmpty() && realm.isNotEmpty() && nonce.isNotEmpty()) {
+            try {
+                val txid = ByteArray(12).also { rng.nextBytes(it) }
+                val lt0 = ByteBuffer.allocate(4).putInt(0).array()
+                val pkt = buildStun(MSG_REFRESH_REQ, txid, listOf(ATTR_LIFETIME to lt0), auth = true)
+                if (transport == "udp") {
+                    udpSock?.send(DatagramPacket(pkt, pkt.size, resolvedAddr, port))
+                } else {
+                    tcpOut?.write(pkt)
+                    tcpOut?.flush()
+                }
+            } catch (_: Exception) {}
+        }
         try { udpSock?.close() } catch (_: Exception) {}
         try { tcpSock?.close() } catch (_: Exception) {}
         udpSock = null

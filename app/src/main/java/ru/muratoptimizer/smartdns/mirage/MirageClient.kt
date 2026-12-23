@@ -717,7 +717,13 @@ class MirageClient(
             arq = st
 
             if (!openLatch.await(12, TimeUnit.SECONDS) || !openOk.get()) {
+                if (openLogCount.get() <= 15) {
+                    AppSettings.logW("MIRAGE", "✖ VK-TURN OPEN таймаут/отказ: $host:$port (sid=${st.streamId})")
+                }
                 return
+            }
+            if (openLogCount.get() <= 10) {
+                AppSettings.logI("MIRAGE", "✓ VK-TURN OPEN_OK: $host:$port (sid=${st.streamId})")
             }
 
             // Отправляем уже прочитанные 0-RTT байты (TLS ClientHello / HTTP) чанками по MAX_CHUNK_SIZE
