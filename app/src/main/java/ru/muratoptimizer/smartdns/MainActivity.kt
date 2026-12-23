@@ -883,6 +883,7 @@ class MainActivity : AppCompatActivity() {
         val autoMob = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isAutoMobileEnabled(this)
         val items = arrayOf(
             "🔄 Перехват ключей на ПК (Chrome CDP)",
+            "⚡ Хард-ресет программы на ПК (перезапуск + дозвон)",
             "↻ Перезапустить каналы на ПК",
             "📡 Проверить связь с ПК (Ping)",
             "📶 Авто ВКЛ на мобильной / ВЫКЛ на Wi-Fi: ${if (autoMob) "ВКЛ" else "ВЫКЛ"}"
@@ -891,10 +892,11 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Управление ПК-мостом (Яндекс Диск)")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> sendPcRemoteCommand("reharvest", waitAndConnect = true)
-                    1 -> sendPcRemoteCommand("restart", waitAndConnect = true)
-                    2 -> sendPcRemoteCommand("ping", waitAndConnect = false)
-                    3 -> {
+                    0 -> sendPcRemoteCommand("reharvest", waitAndConnect = true, timeoutSec = 55)
+                    1 -> sendPcRemoteCommand("hard_reset", waitAndConnect = true, timeoutSec = 75)
+                    2 -> sendPcRemoteCommand("restart", waitAndConnect = true, timeoutSec = 45)
+                    3 -> sendPcRemoteCommand("ping", waitAndConnect = false, timeoutSec = 22)
+                    4 -> {
                         val next = !autoMob
                         ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setAutoMobileEnabled(this, next)
                         Toast.makeText(
@@ -909,8 +911,14 @@ class MainActivity : AppCompatActivity() {
             .showTv()
     }
 
-    private fun sendPcRemoteCommand(cmd: String, waitAndConnect: Boolean) {
-        showNotice("📡 Отправляю команду «$cmd» на ПК через Яндекс Диск…", "#38BDF8")
+    private fun sendPcRemoteCommand(cmd: String, waitAndConnect: Boolean, timeoutSec: Int = 50) {
+        val waitLabel = when (cmd) {
+            "hard_reset" -> "⚡ Отправляю хард-ресет на ПК (перезапуск + автодозвон, жду до ${timeoutSec}с)…"
+            "reharvest" -> "🔄 Отправляю перехват ключей на ПК (жду до ${timeoutSec}с)…"
+            "ping" -> "📡 Проверяю связь с ПК через Яндекс Диск…"
+            else -> "📡 Отправляю команду «$cmd» на ПК через Яндекс Диск…"
+        }
+        showNotice(waitLabel, "#38BDF8")
         uiScope.launch {
             val res = withContext(Dispatchers.IO) {
                 try {
@@ -919,17 +927,44 @@ class MainActivity : AppCompatActivity() {
                         .ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_TOKEN }
                     val path = vkCfg.turnYadiskPath.trim()
                         .ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_PATH }
+
+                    // Запоминаем текущий timestamp инвайта до отправки команды (защита от рассинхрона часов ПК/телефона)
+                    val prevTs = try {
+                        ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser
+                            .downloadFromYandexDisk(tok, path).first.timestamp
+                    } catch (_: Exception) { 0L }
+
                     val cmdId = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.sendPcCommand(tok, path, cmd)
+                    val dl = System.currentTimeMillis() + (timeoutSec * 1000L)
+
+                    if (cmd == "ping") {
+                        while (System.currentTimeMillis() < dl) {
+                            try { Thread.sleep(2500L) } catch (_: InterruptedException) { break }
+                            try {
+                                val pong = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.downloadPcPong(tok, path)
+                                if (pong != null && pong.optLong("id", 0L) >= cmdId) {
+                                    val run = pong.optBoolean("bridge_running", false)
+                                    val ch = pong.optInt("channels", 0)
+                                    val cl = pong.optInt("clients", 0)
+                                    val ver = pong.optString("version", "")
+                                    val st = if (run) "мост активен ($ch кан., клиентов: $cl)" else "мост остановлен"
+                                    return@withContext "OK:ПК онлайн (v$ver · $st)"
+                                }
+                            } catch (_: Exception) {}
+                        }
+                        return@withContext "PING_TIMEOUT"
+                    }
+
                     if (!waitAndConnect) {
                         return@withContext "OK:Команда «$cmd» отправлена на ПК"
                     }
-                    // Ждём до 45 сек, пока ПК выполнит команду и выгрузит свежий mirage_turn.json (ts >= cmdId)
-                    val dl = System.currentTimeMillis() + 45_000L
+
                     while (System.currentTimeMillis() < dl) {
                         try { Thread.sleep(3500L) } catch (_: InterruptedException) { break }
                         try {
                             val (cfg, freshTok) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.downloadFromYandexDisk(tok, path)
-                            if (cfg.timestamp >= cmdId) {
+                            val isNewer = (prevTs > 0L && cfg.timestamp > prevTs) || (prevTs == 0L && cfg.timestamp >= cmdId - 20L)
+                            if (isNewer) {
                                 ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.save(
                                     this@MainActivity,
                                     vkCfg.copy(
@@ -944,7 +979,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         } catch (_: Exception) {}
                     }
-                    "TIMEOUT"
+                    "TIMEOUT:$timeoutSec"
                 } catch (e: Exception) {
                     "ERR:${e.message ?: e.javaClass.simpleName}"
                 }
@@ -962,7 +997,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 res.startsWith("OK:") -> showNotice("✓ ${res.removePrefix("OK:")}", "#34D399")
-                res == "TIMEOUT" -> showNotice("⚠ Команда отправлена, но ПК не обновил инвайт за 45с", "#FBBF24")
+                res == "PING_TIMEOUT" -> showNotice("⚠ ПК не ответил на Ping за ${timeoutSec}с (проверьте, запущен ли мост v5.15)", "#FBBF24")
+                res.startsWith("TIMEOUT:") -> showNotice("⚠ Команда отправлена, но ПК не обновил инвайт за ${res.removePrefix("TIMEOUT:")}с", "#FBBF24")
                 else -> showNotice("✖ ${res.removePrefix("ERR:")}", "#F87171")
             }
         }

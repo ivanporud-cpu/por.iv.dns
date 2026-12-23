@@ -115,17 +115,32 @@ object MirageTurnInviteParser {
     fun sendPcCommand(oauthToken: String, basePath: String, cmd: String): Long {
         val tok = oauthToken.trim()
         require(tok.isNotEmpty()) { "Не указан OAuth-токен Яндекс Диска" }
+        val authHdr = if (tok.lowercase().startsWith("oauth ")) tok else "OAuth $tok"
         val cleanBase = basePath.trim().ifEmpty { "/PorivNet/mirage_turn.json" }
-        val dirPath = if (cleanBase.contains("/")) cleanBase.substringBeforeLast("/") else "/PorivNet"
+        val normBase = if (cleanBase.startsWith("/")) cleanBase else "/$cleanBase"
+        val dirPath = if (normBase.trim('/').contains("/")) normBase.substringBeforeLast("/") else "/PorivNet"
         val cmdPath = "$dirPath/mirage_cmd.json"
-        val encPath = URLEncoder.encode(cmdPath, "UTF-8").replace("+", "%20")
 
+        // На всякий случай создаём папку /PorivNet (409 = уже существует — игнорируем)
+        try {
+            val encDir = URLEncoder.encode(dirPath, "UTF-8").replace("+", "%20")
+            val cDir = (URL("https://cloud-api.yandex.net/v1/disk/resources?path=$encDir").openConnection() as HttpURLConnection).apply {
+                requestMethod = "PUT"
+                connectTimeout = 5000
+                readTimeout = 5000
+                setRequestProperty("Authorization", authHdr)
+            }
+            cDir.responseCode
+            cDir.disconnect()
+        } catch (_: Exception) {}
+
+        val encPath = URLEncoder.encode(cmdPath, "UTF-8").replace("+", "%20")
         val metaUrl = "https://cloud-api.yandex.net/v1/disk/resources/upload?path=$encPath&overwrite=true"
         val c1 = (URL(metaUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 8000
             readTimeout = 8000
-            setRequestProperty("Authorization", "OAuth $tok")
+            setRequestProperty("Authorization", authHdr)
         }
         val code1 = c1.responseCode
         val body1 = (if (code1 in 200..299) c1.inputStream else c1.errorStream)
@@ -159,6 +174,42 @@ object MirageTurnInviteParser {
             throw IllegalStateException("Ошибка записи команды на Я.Диск (HTTP $code2)")
         }
         return cmdId
+    }
+
+    fun downloadPcPong(oauthToken: String, basePath: String): JSONObject? {
+        val tok = oauthToken.trim()
+        if (tok.isEmpty()) return null
+        val authHdr = if (tok.lowercase().startsWith("oauth ")) tok else "OAuth $tok"
+        val cleanBase = basePath.trim().ifEmpty { "/PorivNet/mirage_turn.json" }
+        val normBase = if (cleanBase.startsWith("/")) cleanBase else "/$cleanBase"
+        val dirPath = if (normBase.trim('/').contains("/")) normBase.substringBeforeLast("/") else "/PorivNet"
+        val pongPath = "$dirPath/mirage_pong.json"
+        val encPath = URLEncoder.encode(pongPath, "UTF-8").replace("+", "%20")
+        val metaUrl = "https://cloud-api.yandex.net/v1/disk/resources/download?path=$encPath"
+        val c1 = (URL(metaUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 6000
+            readTimeout = 6000
+            setRequestProperty("Authorization", authHdr)
+            setRequestProperty("Cache-Control", "no-cache")
+        }
+        val code1 = c1.responseCode
+        val body1 = (if (code1 in 200..299) c1.inputStream else c1.errorStream)
+            ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        c1.disconnect()
+        if (code1 !in 200..299) return null
+        val href = JSONObject(body1).optString("href", "")
+        if (href.isBlank()) return null
+        val c2 = (URL(href).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 6000
+            readTimeout = 6000
+            setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
+        }
+        val code2 = c2.responseCode
+        val body2 = if (code2 in 200..299) c2.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() } else ""
+        c2.disconnect()
+        return if (body2.isNotBlank()) JSONObject(body2) else null
     }
 
     fun downloadFromYandexDisk(oauthToken: String, remotePath: String): Pair<MirageTurnInviteConfig, String> {
