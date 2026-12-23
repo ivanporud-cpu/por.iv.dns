@@ -151,6 +151,10 @@ class MainActivity : AppCompatActivity() {
 
     // --- Tab 1: Home ---
     private lateinit var btnPower: FrameLayout
+    private var btnPowerVkTurn: FrameLayout? = null
+    private var tvPowerVkTurnTitle: TextView? = null
+    private var tvPowerVkTurnSub: TextView? = null
+    private var vkTurnStarting = false
     private lateinit var viewPowerShimmer: CatafoteWaveView
     private lateinit var tvPowerTitle: TextView
     private lateinit var btnHomeVlessToggle: TextView
@@ -776,6 +780,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleAutoStartIntent(launchIntent: Intent?, allowFromSetting: Boolean) {
+        if (launchIntent?.getBooleanExtra("auto_start_vk_turn", false) == true) {
+            toggleVkTurnQuickStart()
+            return
+        }
         val explicitAutoStart = launchIntent?.getBooleanExtra("auto_start_vpn", false) == true
         if (launchIntent?.getBooleanExtra("auto_minimize", false) == true) {
             pendingAutoMinimize = true
@@ -789,6 +797,75 @@ class MainActivity : AppCompatActivity() {
             btnPower.postDelayed({
                 if (!isFinishing && !isDestroyed) moveTaskToBack(true)
             }, 400L)
+        }
+    }
+
+
+    private fun toggleVkTurnQuickStart() {
+        val now = System.currentTimeMillis()
+        if (now - lastPowerTapMs < 600L || vkTurnStarting) return
+        lastPowerTapMs = now
+
+        val isVkTurnRunning = VpnStateBus.isRunning() && settings.mirageEnabled && !settings.vlessEnabled
+        if (isVkTurnRunning) {
+            tvHeaderStatus.text = "Отключение VK-TURN…"
+            tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
+            tvPowerVkTurnSub?.text = "Отключение…"
+            SmartDnsVpnService.stopService(this)
+            return
+        }
+
+        vkTurnStarting = true
+        lastShownVpnError = ""
+        tvHeaderStatus.text = "☁ Скачиваю инвайт Я.Диск…"
+        tvHeaderStatus.setTextColor(Color.parseColor("#38BDF8"))
+        tvPowerVkTurnTitle?.text = "⟳ VK-TURN"
+        tvPowerVkTurnSub?.text = "Скачиваю свежий инвайт с Я.Диска…"
+
+        uiScope.launch {
+            val syncErr = withContext(Dispatchers.IO) {
+                val vkCfg = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.load(this@MainActivity)
+                val tok = vkCfg.turnYadiskToken.trim()
+                    .ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_TOKEN }
+                val path = vkCfg.turnYadiskPath.trim()
+                    .ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_PATH }
+                var updated = vkCfg.copy(
+                    transport = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.TRANSPORT_VK_TURN,
+                    turnYadiskToken = tok,
+                    turnYadiskPath = path,
+                    turnAutoSyncYadisk = true
+                )
+                var errMsg = ""
+                try {
+                    val (syncedCfg, syncedTok) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser
+                        .downloadFromYandexDisk(tok, path)
+                    updated = updated.copy(turnInvite = syncedTok)
+                    AppSettings.logI("MIRAGE", "☁ Кнопка VK-TURN: инвайт обновлён (${syncedCfg.host}:${syncedCfg.port})")
+                } catch (e: Exception) {
+                    errMsg = e.message ?: e.javaClass.simpleName
+                    AppSettings.logW("MIRAGE", "Кнопка VK-TURN: Я.Диск ошибка ($errMsg) — пробую сохранённый инвайт")
+                }
+                ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.save(this@MainActivity, updated)
+                errMsg
+            }
+
+            vkTurnStarting = false
+            if (isFinishing || isDestroyed) return@launch
+
+            if (syncErr.isNotEmpty()) {
+                showNotice("⚠ Я.Диск: $syncErr (пробую сохранённый инвайт)", "#FBBF24")
+            } else {
+                showNotice("☁ Свежий инвайт подтянут — подключаю VK-TURN…", "#38BDF8")
+            }
+
+            tvPowerVkTurnSub?.text = "Подключение к ПК…"
+            val next = settings.copy(mirageEnabled = true, vlessEnabled = false)
+            if (VpnStateBus.isRunning()) {
+                updateSettings(next, reloadVpn = true)
+            } else {
+                updateSettings(next, reloadVpn = false)
+                requestStartVpn()
+            }
         }
     }
 
@@ -972,6 +1049,9 @@ class MainActivity : AppCompatActivity() {
 
         // Home
         btnPower = findViewById(R.id.btnPower)
+        btnPowerVkTurn = findViewById(R.id.btnPowerVkTurn)
+        tvPowerVkTurnTitle = findViewById(R.id.tvPowerVkTurnTitle)
+        tvPowerVkTurnSub = findViewById(R.id.tvPowerVkTurnSub)
         viewPowerShimmer = findViewById(R.id.viewPowerShimmer)
         viewPowerShimmer.isPowerButton = true
         viewPowerShimmer.cornerRadiusDp = 20f
@@ -1635,6 +1715,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        btnPowerVkTurn?.setOnClickListener { toggleVkTurnQuickStart() }
         btnHomeVlessToggle.setOnClickListener { toggleVlessMode() }
         btnHomeVlessNext.setOnClickListener {
             if (!VpnStateBus.isRunning() || !settings.vlessEnabled) {
@@ -2632,6 +2713,17 @@ class MainActivity : AppCompatActivity() {
         val domSummaryText = "$packsStr · своих: ${settings.customDomains.size}"
         tvDomainsSummary.text = domSummaryText
         tvAiDomainsQuickSub.text = domSummaryText
+        val vkTurnActiveNow = snap.running && settings.mirageEnabled && !settings.vlessEnabled
+        if (!vkTurnStarting) {
+            btnPowerVkTurn?.setBackgroundResource(if (vkTurnActiveNow) R.drawable.bg_power_on else R.drawable.bg_power_off)
+            tvPowerVkTurnTitle?.text = if (vkTurnActiveNow) "🚀 VK-TURN · АКТИВЕН" else "🚀 VK-TURN"
+            tvPowerVkTurnSub?.text = if (vkTurnActiveNow) {
+                val mSt = ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot.statusText
+                mSt.ifBlank { "Туннель к ПК активен · нажмите для выключения" }
+            } else {
+                "Автоинвайт Я.Диск → туннель ПК"
+            }
+        }
         renderHomeVlessWidget(VlessStateBus.snapshot)
         renderPlusSubmenu()
         renderWifiStatusLine()

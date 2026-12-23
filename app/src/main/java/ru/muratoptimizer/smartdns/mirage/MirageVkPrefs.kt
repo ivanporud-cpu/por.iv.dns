@@ -57,6 +57,7 @@ object MirageVkPrefs {
     const val TURN_TR_TLS = "tls"
     const val TURN_TR_TCP = "tcp"
     const val DEFAULT_TURN_YADISK_PATH = "/PorivNet/mirage_turn.json"
+    const val DEFAULT_TURN_YADISK_TOKEN = "y0__wgBEKHshaAHGNuWAyCrjJiwGjDzmKv3CEjD4dkFXt1VI_TUsNJWhPd3koCW"
 
     const val PACKET_MODE_HYBRID = "hybrid"
     const val PACKET_MODE_ANTIFLOOD = "docs_only"
@@ -148,10 +149,11 @@ object MirageVkPrefs {
 
         val turnInvite = sp.getString(KEY_TURN_INVITE, "").orEmpty().trim()
         val turnTr = normalizeTurnOverride(sp.getString(KEY_TURN_TR_OVERRIDE, TURN_TR_AUTO))
-        val ydTok = sp.getString(KEY_TURN_YADISK_TOKEN, "").orEmpty().trim()
+        val ydTok = sp.getString(KEY_TURN_YADISK_TOKEN, DEFAULT_TURN_YADISK_TOKEN).orEmpty().trim()
+            .ifEmpty { DEFAULT_TURN_YADISK_TOKEN }
         val ydPath = sp.getString(KEY_TURN_YADISK_PATH, DEFAULT_TURN_YADISK_PATH).orEmpty().trim()
             .ifEmpty { DEFAULT_TURN_YADISK_PATH }
-        val ydAuto = sp.getBoolean(KEY_TURN_AUTO_SYNC, false)
+        val ydAuto = sp.getBoolean(KEY_TURN_AUTO_SYNC, true)
 
         return MirageVkConfig(
             transport = tr,

@@ -191,13 +191,33 @@ object GithubUpdater {
         }
         val updDir = File(context.cacheDir, "updates")
         if (!updDir.exists()) updDir.mkdirs()
+
+        val safeTag = release.tagName.ifBlank { release.versionClean }
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val safeName = "PorivNet_${safeTag}.apk"
+        val outFile = File(updDir, safeName)
+
+        // Кэш APK с привязкой к версии: если эта же версия уже скачана и целая — не перекачиваем!
+        if (outFile.exists() && outFile.length() >= 100_000L) {
+            val sizeOk = release.apkSizeBytes <= 0L || outFile.length() == release.apkSizeBytes
+            val zipMagicOk = try {
+                outFile.inputStream().use { inp ->
+                    val b0 = inp.read()
+                    val b1 = inp.read()
+                    b0 == 0x50 && b1 == 0x4B // 'PK'
+                }
+            } catch (_: Exception) { false }
+            if (sizeOk && zipMagicOk) {
+                DiagLogger.i("UPD", "Использую кэшированный APK для ${release.tagName}: ${outFile.name} (${outFile.length()} Б)")
+                onProgress(100)
+                return outFile to ""
+            }
+        }
+
+        // Новая версия или битый кэш — удаляем старые APK и качаем заново
         updDir.listFiles()?.forEach { f ->
             try { f.delete() } catch (_: Exception) {}
         }
-
-        val safeName = release.apkName.ifBlank { "PorivNet_${release.tagName}.apk" }
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val outFile = File(updDir, safeName)
 
         DiagLogger.i("UPD", "Скачивание APK: ${release.apkUrl}")
         val req = Request.Builder()

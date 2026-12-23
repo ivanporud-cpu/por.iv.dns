@@ -97,6 +97,17 @@
         </service>
 
         <service
+            android:name=".PorivNetVkTurnTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_smartdns"
+            android:label="VK-TURN"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
             android:name=".AutoStartJobService"
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />

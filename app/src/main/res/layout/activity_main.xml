@@ -370,6 +370,45 @@
                 </LinearLayout>
             </FrameLayout>
 
+
+            <!-- Отдельная кнопка включения VK-TURN (автоскачивание инвайта Я.Диск + запуск) -->
+            <FrameLayout
+                android:id="@+id/btnPowerVkTurn"
+                android:layout_width="match_parent"
+                android:layout_height="60dp"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_power_off"
+                android:clickable="true"
+                android:clipToOutline="true"
+                android:focusable="true">
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:clickable="false"
+                    android:focusable="false"
+                    android:gravity="center"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="16dp">
+                    <TextView
+                        android:id="@+id/tvPowerVkTurnTitle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:letterSpacing="0.05"
+                        android:text="🚀 VK-TURN"
+                        android:textColor="@color/text_primary"
+                        android:textSize="17sp"
+                        android:textStyle="bold" />
+                    <TextView
+                        android:id="@+id/tvPowerVkTurnSub"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="Автоинвайт Я.Диск → туннель ПК"
+                        android:textColor="#93A7C6"
+                        android:textSize="11sp" />
+                </LinearLayout>
+            </FrameLayout>
+
             <!-- Предупреждение о системном Частном DNS -->
             <LinearLayout
                 android:id="@+id/cardPrivateDnsWarning"
