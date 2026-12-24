@@ -651,15 +651,6 @@ class MirageClient(
         }
     }
 
-    private fun hasInviteChanged(cur: MirageTurnInviteConfig, fresh: MirageTurnInviteConfig): Boolean {
-        return fresh.timestamp != cur.timestamp ||
-            fresh.host != cur.host ||
-            fresh.port != cur.port ||
-            fresh.username != cur.username ||
-            fresh.password != cur.password ||
-            fresh.relays != cur.relays
-    }
-
     private fun turnStatsPumpLoop(initialEng: MirageTurnEngine, initialCfg: MirageTurnInviteConfig, vkCfg: MirageVkConfig) {
         var eng = initialEng
         var cfg = initialCfg
@@ -667,130 +658,56 @@ class MirageClient(
         var lastTx = 0L
         var lastT = System.currentTimeMillis()
         var lastReconnectAttemptMs = 0L
-        var lastInvitePollMs = System.currentTimeMillis()
-        var lastInviteSig = if (vkCfg.turnYadiskToken.isNotBlank()) {
-            try {
-                MirageTurnInviteParser.getYandexDiskModifiedSig(vkCfg.turnYadiskToken, vkCfg.turnYadiskPath)
-            } catch (_: Exception) {
-                ""
-            }
-        } else ""
-
         while (running.get() && vkTurnActive && turnEngine === eng) {
             try { Thread.sleep(1000L) } catch (_: InterruptedException) { break }
             val now = System.currentTimeMillis()
 
-            val linkDead = eng.isLinkDead(18_000L)
-            var reconnectReason: String? = null
-            var prefetchedCfg: MirageTurnInviteConfig? = null
-
-            // 1. Лёгкий опрос метаданных (modified+md5, ~120 Б) на Яндекс Диске каждые 12с, даже пока туннель жив!
-            if (!linkDead && vkCfg.turnYadiskToken.isNotBlank() && (now - lastInvitePollMs) >= 12_000L) {
-                lastInvitePollMs = now
-                try {
-                    val sig = MirageTurnInviteParser.getYandexDiskModifiedSig(
-                        vkCfg.turnYadiskToken,
-                        vkCfg.turnYadiskPath
-                    )
-                    if (sig.isNotEmpty() && sig != lastInviteSig) {
-                        lastInviteSig = sig
-                        val (syncedCfg, syncedTok) = MirageTurnInviteParser.downloadFromYandexDisk(
-                            vkCfg.turnYadiskToken,
-                            vkCfg.turnYadiskPath
-                        )
-                        val candidate = syncedCfg.withTransportOverride(vkCfg.turnTransportOverride)
-                        if (hasInviteChanged(cfg, candidate)) {
-                            MirageVkPrefs.save(context, vkCfg.copy(turnInvite = syncedTok))
-                            prefetchedCfg = candidate
-                            reconnectReason = "новый инвайт на Я.Диске (${candidate.host}:${candidate.port})"
-                            AppSettings.logI("MIRAGE", "☁ VK-TURN: обнаружен новый инвайт на Я.Диске — бесшовное переподключение!")
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-
-            // 2. Watchdog обрыва связи (>18с без ответа / Refresh сбой / 0 каналов): быстрый повтор каждые 6с
-            if (reconnectReason == null && linkDead && (now - lastReconnectAttemptMs) >= 6_000L) {
-                reconnectReason = "потеря связи / NAT таймаут"
-            }
-
-            if (reconnectReason != null) {
+            // Watchdog: если Yota NAT уронил UDP-порт или Refresh дал сбой (>26с без ответа от ПК) — бесшовно переподнимаем каналы!
+            if (eng.isLinkDead(26_000L) && (now - lastReconnectAttemptMs) >= 6_000L) {
                 lastReconnectAttemptMs = now
-                lastInvitePollMs = now
-                AppSettings.logW("MIRAGE", "⟳ VK-TURN ($reconnectReason) — автопереподключение…")
+                AppSettings.logW("MIRAGE", "⟳ VK-TURN: потеря связи / NAT таймаут — автопереподключение…")
                 MirageStateBus.update(
                     MirageRuntimeSnapshot(
                         running = true,
-                        statusText = "⟳ VK-TURN · переподключение…"
+                        statusText = "⟳ VK-TURN · автопереподключение…"
                     )
                 )
-                var nextCfg = prefetchedCfg ?: cfg
-                if (prefetchedCfg == null && vkCfg.turnYadiskToken.isNotBlank()) {
+                var nextCfg = cfg
+                if (vkCfg.turnYadiskToken.isNotBlank()) {
                     try {
-                        val sig = MirageTurnInviteParser.getYandexDiskModifiedSig(
-                            vkCfg.turnYadiskToken,
-                            vkCfg.turnYadiskPath
-                        )
-                        if (sig.isNotEmpty()) lastInviteSig = sig
                         val (syncedCfg, syncedTok) = MirageTurnInviteParser.downloadFromYandexDisk(
                             vkCfg.turnYadiskToken,
                             vkCfg.turnYadiskPath
                         )
                         nextCfg = syncedCfg.withTransportOverride(vkCfg.turnTransportOverride)
                         MirageVkPrefs.save(context, vkCfg.copy(turnInvite = syncedTok))
-                        AppSettings.logI("MIRAGE", "☁ VK-TURN инвайт обновлён с Я.Диска: ${nextCfg.host}:${nextCfg.port}")
+                        AppSettings.logI("MIRAGE", "☁ VK-TURN инвайт обновлён при переподключении: ${nextCfg.host}:${nextCfg.port}")
                     } catch (e: Exception) {
                         AppSettings.logW("MIRAGE", "Я.Диск при переподключении: ${e.message}")
                     }
                 }
-
                 val oldEng = eng
                 try { oldEng.stop() } catch (_: Exception) {}
-
                 val newEng = MirageTurnEngine(
                     cfg = nextCfg,
                     protectUdp = { ds -> protectDatagram(ds) },
                     protectTcp = { s -> protectSocket(s) },
                     logCb = { m -> AppSettings.logI("MIRAGE", m) }
                 )
-                val startedOk = try {
-                    newEng.start(handshakeTimeoutMs = 8500L)
-                } catch (e: Exception) {
-                    AppSettings.logW("MIRAGE", "✖ VK-TURN ошибка переподключения (${e.message ?: e.javaClass.simpleName}) — повтор через 6с")
-                    false
-                }
-
-                if (startedOk) {
+                if (newEng.start(handshakeTimeoutMs = 8500L)) {
                     turnEngine = newEng
                     eng = newEng
                     cfg = nextCfg
                     lastRx = 0L
                     lastTx = 0L
                     lastT = System.currentTimeMillis()
-                    lastError = ""
                     AppSettings.logI("MIRAGE", "✓ VK-TURN автопереподключение успешно (${cfg.host}:${cfg.port})!")
+                    continue
                 } else {
                     try { newEng.stop() } catch (_: Exception) {}
-                    MirageStateBus.update(
-                        MirageRuntimeSnapshot(
-                            running = true,
-                            statusText = "⟳ VK-TURN · жду свежий инвайт с ПК…"
-                        )
-                    )
-                    AppSettings.logW("MIRAGE", "✖ VK-TURN не подключился — повторная проверка Я.Диска через 6с")
+                    AppSettings.logW("MIRAGE", "✖ VK-TURN автопереподключение не удалось — повтор через 6с")
+                    continue
                 }
-                continue
-            }
-
-            if (linkDead) {
-                MirageStateBus.update(
-                    MirageRuntimeSnapshot(
-                        running = true,
-                        statusText = "⟳ VK-TURN · жду свежий инвайт с ПК…"
-                    )
-                )
-                continue
             }
 
             val dt = maxOf(0.2, (now - lastT) / 1000.0)

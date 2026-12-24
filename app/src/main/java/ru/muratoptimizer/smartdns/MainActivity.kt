@@ -911,6 +911,15 @@ class MainActivity : AppCompatActivity() {
             .showTv()
     }
 
+    private fun showPcPingPopup(title: String, message: String) {
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton("OK", null)
+            .showTv()
+    }
+
     private fun sendPcRemoteCommand(cmd: String, waitAndConnect: Boolean, timeoutSec: Int = 50) {
         val waitLabel = when (cmd) {
             "hard_reset" -> "⚡ Отправляю хард-ресет на ПК (перезапуск + автодозвон, жду до ${timeoutSec}с)…"
@@ -919,6 +928,8 @@ class MainActivity : AppCompatActivity() {
             else -> "📡 Отправляю команду «$cmd» на ПК через Яндекс Диск…"
         }
         showNotice(waitLabel, "#38BDF8")
+        Toast.makeText(this, waitLabel, Toast.LENGTH_SHORT).show()
+        val startedAtMs = System.currentTimeMillis()
         uiScope.launch {
             val res = withContext(Dispatchers.IO) {
                 try {
@@ -928,8 +939,8 @@ class MainActivity : AppCompatActivity() {
                     val path = vkCfg.turnYadiskPath.trim()
                         .ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_PATH }
 
-                    // Запоминаем текущий timestamp инвайта до отправки команды (защита от рассинхрона часов ПК/телефона)
-                    val prevTs = try {
+                    // Запоминаем текущий timestamp инвайта до отправки команды (для ping это не нужно)
+                    val prevTs = if (cmd == "ping") 0L else try {
                         ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser
                             .downloadFromYandexDisk(tok, path).first.timestamp
                     } catch (_: Exception) { 0L }
@@ -946,9 +957,24 @@ class MainActivity : AppCompatActivity() {
                                     val run = pong.optBoolean("bridge_running", false)
                                     val ch = pong.optInt("channels", 0)
                                     val cl = pong.optInt("clients", 0)
-                                    val ver = pong.optString("version", "")
+                                    val ver = pong.optString("version", "").trim()
+                                    val lastErr = pong.optString("last_error", "").trim()
+                                    val verTxt = if (ver.isNotEmpty()) "v$ver" else "не указана"
                                     val st = if (run) "мост активен ($ch кан., клиентов: $cl)" else "мост остановлен"
-                                    return@withContext "OK:ПК онлайн (v$ver · $st)"
+                                    val elapsedSec = ((System.currentTimeMillis() - startedAtMs) / 1000L).coerceAtLeast(1L)
+                                    val noticeLine = "ПК онлайн ($verTxt · $st)"
+                                    val popupBody = buildString {
+                                        append("Версия ПК-моста: ").append(verTxt).append('\n')
+                                        append("Статус: ").append(if (run) "Мост активен ✓" else "Мост остановлен ✖").append('\n')
+                                        if (run) {
+                                            append("Каналы TURN: ").append(ch).append(" · Клиентов: ").append(cl).append('\n')
+                                        }
+                                        if (lastErr.isNotEmpty()) {
+                                            append("Последняя ошибка: ").append(lastErr).append('\n')
+                                        }
+                                        append("Ответ получен за ").append(elapsedSec).append(" с")
+                                    }
+                                    return@withContext "PING_OK:$noticeLine\u0000$popupBody"
                                 }
                             } catch (_: Exception) {}
                         }
@@ -986,8 +1012,18 @@ class MainActivity : AppCompatActivity() {
             }
             if (isFinishing || isDestroyed) return@launch
             when {
+                res.startsWith("PING_OK:") -> {
+                    val payload = res.removePrefix("PING_OK:")
+                    val parts = payload.split("\u0000", limit = 2)
+                    val noticeLine = parts[0]
+                    val popupBody = parts.getOrElse(1) { noticeLine }
+                    showNotice("✓ $noticeLine", "#34D399")
+                    showPcPingPopup("📡 ПК-мост онлайн", popupBody)
+                }
                 res.startsWith("FRESH:") -> {
-                    showNotice("✓ ПК обновил инвайт (${res.removePrefix("FRESH:")}) — подключаюсь…", "#34D399")
+                    val msg = "✓ ПК обновил инвайт (${res.removePrefix("FRESH:")}) — подключаюсь…"
+                    showNotice(msg, "#34D399")
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                     val next = settings.copy(mirageEnabled = true, vlessEnabled = false)
                     if (VpnStateBus.isRunning()) {
                         updateSettings(next, reloadVpn = true)
@@ -996,10 +1032,32 @@ class MainActivity : AppCompatActivity() {
                         requestStartVpn()
                     }
                 }
-                res.startsWith("OK:") -> showNotice("✓ ${res.removePrefix("OK:")}", "#34D399")
-                res == "PING_TIMEOUT" -> showNotice("⚠ ПК не ответил на Ping за ${timeoutSec}с (проверьте, запущен ли мост v5.15)", "#FBBF24")
-                res.startsWith("TIMEOUT:") -> showNotice("⚠ Команда отправлена, но ПК не обновил инвайт за ${res.removePrefix("TIMEOUT:")}с", "#FBBF24")
-                else -> showNotice("✖ ${res.removePrefix("ERR:")}", "#F87171")
+                res.startsWith("OK:") -> {
+                    val msg = "✓ ${res.removePrefix("OK:")}"
+                    showNotice(msg, "#34D399")
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                }
+                res == "PING_TIMEOUT" -> {
+                    showNotice("⚠ ПК не ответил на Ping за ${timeoutSec}с (проверьте ПК-мост и Я.Диск)", "#FBBF24")
+                    showPcPingPopup(
+                        "⚠ ПК не ответил на Ping",
+                        "Ответ от ПК-моста не пришёл за ${timeoutSec} с.\nПроверьте, запущен ли ПК-мост и включена ли автовыгрузка на Яндекс Диск."
+                    )
+                }
+                res.startsWith("TIMEOUT:") -> {
+                    val msg = "⚠ Команда отправлена, но ПК не обновил инвайт за ${res.removePrefix("TIMEOUT:")}с"
+                    showNotice(msg, "#FBBF24")
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                }
+                else -> {
+                    val errText = res.removePrefix("ERR:")
+                    showNotice("✖ $errText", "#F87171")
+                    if (cmd == "ping") {
+                        showPcPingPopup("✖ Ошибка Ping", errText)
+                    } else {
+                        Toast.makeText(this@MainActivity, "✖ $errText", Toast.LENGTH_LONG).show()
+                    }
+                }
             }
         }
     }
