@@ -18,6 +18,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Локальный UDP + TCP DNS-сервер на 127.0.0.1:1053 (с авто-резервом портов).
@@ -44,6 +45,19 @@ class SmartDnsLocalDnsServer(
     @Volatile private var tcpServer: ServerSocket? = null
     @Volatile private var pool: ExecutorService? = null
     private val activeTcpClients = ConcurrentHashMap.newKeySet<Socket>()
+    private val mirageFastDnsHits = AtomicLong(0L)
+
+    private fun resolvePacketFast(query: ByteArray): ByteArray {
+        val instant = ru.muratoptimizer.smartdns.mirage.MirageClient.resolveInstantDnsIfActive(query)
+        if (instant != null) {
+            val cnt = mirageFastDnsHits.incrementAndGet()
+            if (cnt == 1L || cnt == 20L) {
+                DiagLogger.i("LOCAL_DNS", "⚡ VK-TURN 0-мс FakeIP-DNS (:1053) обслужил $cnt запросов без операторского DNS")
+            }
+            return instant
+        }
+        return resolver.resolvePacket(query, settingsProvider())
+    }
 
     @Volatile
     var boundPort: Int = port
@@ -131,7 +145,7 @@ class SmartDnsLocalDnsServer(
                     workers.execute {
                         if (!running.get()) return@execute
                         try {
-                            val resp = resolver.resolvePacket(query, settingsProvider())
+                            val resp = resolvePacketFast(query)
                             val outPkt = DatagramPacket(resp, resp.size, clientAddr, clientPort)
                             sock.send(outPkt)
                         } catch (_: Exception) {
@@ -175,7 +189,7 @@ class SmartDnsLocalDnsServer(
                 if (len in 12..4096) {
                     val query = ByteArray(len)
                     inp.readFully(query)
-                    val resp = resolver.resolvePacket(query, settingsProvider())
+                    val resp = resolvePacketFast(query)
                     out.writeShort(resp.size)
                     out.write(resp)
                     out.flush()

@@ -1224,7 +1224,8 @@ class MirageTurnEngine(
     private val rstSentMs = ConcurrentHashMap<Int, Long>()
     private val udpCallbacks = ConcurrentHashMap<Int, (String, Int, ByteArray) -> Unit>()
     private val nextSid = AtomicInteger(1)
-    private val helloLatch = CountDownLatch(1)
+    private val ackedChannels = ConcurrentHashMap.newKeySet<Int>()
+    @Volatile private var allHelloLatch = CountDownLatch(1)
 
     @Volatile var connected = false
     @Volatile var pingMs = 0L
@@ -1246,6 +1247,7 @@ class MirageTurnEngine(
 
     fun start(handshakeTimeoutMs: Long = 8500L): Boolean {
         stopFlag.set(false)
+        ackedChannels.clear()
         channels.clear()
         txQueues.clear()
 
@@ -1284,18 +1286,29 @@ class MirageTurnEngine(
         }
         Thread({ maintenanceLoop() }, "MirageTurnMaint").apply { isDaemon = true; start() }
 
+        val totalCh = channels.size
+        allHelloLatch = CountDownLatch(totalCh.coerceAtLeast(1))
         val dl = System.currentTimeMillis() + handshakeTimeoutMs
-        while (System.currentTimeMillis() < dl && !stopFlag.get() && helloLatch.count > 0) {
-            for (ch in channels) {
-                val pl = ByteArray(10)
-                System.arraycopy(sessionId, 0, pl, 0, 8)
-                pl[8] = ch.chIdx.toByte()
-                pl[9] = channels.size.toByte()
-                sendFrame(MirageTurnCrypto.FT_HELLO, 0, 0, 0, 0, pl, forceCh = ch.chIdx)
+        var firstAckAtMs = 0L
+        while (!stopFlag.get() && ackedChannels.size < totalCh) {
+            val now = System.currentTimeMillis()
+            if (now >= dl) break
+            if (ackedChannels.isNotEmpty()) {
+                if (firstAckAtMs == 0L) firstAckAtMs = now
+                if ((now - firstAckAtMs) >= 1800L) break
             }
-            helloLatch.await(350, TimeUnit.MILLISECONDS)
+            for (ch in channels) {
+                if (!ch.closed.get() && !ackedChannels.contains(ch.chIdx)) {
+                    sendHelloOnChannel(ch.chIdx)
+                }
+            }
+            val waitStep = if (ackedChannels.isNotEmpty()) 150L else 300L
+            allHelloLatch.await(waitStep, TimeUnit.MILLISECONDS)
         }
-        connected = (helloLatch.count == 0L)
+        connected = ackedChannels.isNotEmpty()
+        if (connected) {
+            logCb("✓ VK-TURN хэндшейк завершён: подтверждено ${ackedChannels.size}/$totalCh кан.")
+        }
         return connected
     }
 
@@ -1364,9 +1377,40 @@ class MirageTurnEngine(
         sendFrame(MirageTurnCrypto.FT_UDP_DGRAM, 0, sessId, 0, 0, pl)
     }
 
+    private fun sendHelloOnChannel(chIdx: Int) {
+        val pl = ByteArray(10)
+        System.arraycopy(sessionId, 0, pl, 0, 8)
+        pl[8] = chIdx.toByte()
+        pl[9] = channels.size.toByte()
+        sendFrame(MirageTurnCrypto.FT_HELLO, 0, 0, 0, 0, pl, forceCh = chIdx)
+    }
+
     private fun pickChannel(streamId: Int = 0): Int {
         val n = channels.size
         if (n == 0) return -1
+        // Маршрутизируем потоки ТОЛЬКО в подтверждённые ПК каналы (HELLO_ACK), чтобы не терять первые TCP на непривязанном Ch#1!
+        val confirmed = ArrayList<Int>(n)
+        for (i in 0 until n) {
+            if (!channels[i].closed.get() && ackedChannels.contains(i)) {
+                confirmed.add(i)
+            }
+        }
+        if (confirmed.isNotEmpty()) {
+            if (streamId > 0) {
+                return confirmed[streamId % confirmed.size]
+            }
+            var best = confirmed[0]
+            var bestSize = txQueues[best].size
+            for (i in 1 until confirmed.size) {
+                val ci = confirmed[i]
+                val qs = txQueues[ci].size
+                if (qs < bestSize) {
+                    bestSize = qs
+                    best = ci
+                }
+            }
+            return best
+        }
         if (streamId > 0) {
             val pref = streamId % n
             if (!channels[pref].closed.get()) {
@@ -1461,7 +1505,14 @@ class MirageTurnEngine(
     private fun handleFrame(ch: MirageTurnChannel, fr: MirageTurnCrypto.Frame) {
         lastRxMs = System.currentTimeMillis()
         when (fr.ftype) {
-            MirageTurnCrypto.FT_HELLO_ACK -> helloLatch.countDown()
+            MirageTurnCrypto.FT_HELLO_ACK -> {
+                val ackIdx = if (fr.payload.size >= 9) (fr.payload[8].toInt() and 0xFF) else ch.chIdx
+                val idxToMark = if (ackIdx in 0 until channels.size) ackIdx else ch.chIdx
+                if (ackedChannels.add(idxToMark)) {
+                    allHelloLatch.countDown()
+                    logCb("✓ VK-TURN Ch#$idxToMark подтверждён ПК (HELLO_ACK · ${ackedChannels.size}/${channels.size})")
+                }
+            }
             MirageTurnCrypto.FT_PING -> sendFrame(MirageTurnCrypto.FT_PONG, 0, 0, 0, 0, fr.payload, forceCh = ch.chIdx)
             MirageTurnCrypto.FT_PONG -> if (fr.payload.size >= 8) {
                 val t0 = ByteBuffer.wrap(fr.payload).long
@@ -1509,6 +1560,7 @@ class MirageTurnEngine(
 
     private fun maintenanceLoop() {
         var lastPing = 0L
+        var lastReHello = 0L
         while (!stopFlag.get()) {
             val now = System.currentTimeMillis()
             val it = streams.entries.iterator()
@@ -1529,11 +1581,25 @@ class MirageTurnEngine(
                     }, "MirageTurnRef-${ch.chIdx}").apply { isDaemon = true; start() }
                 }
             }
+            if (connected && ackedChannels.size < channels.size && (now - lastReHello) >= 2_000L) {
+                lastReHello = now
+                for (ch in channels) {
+                    if (!ch.closed.get() && !ackedChannels.contains(ch.chIdx)) {
+                        sendHelloOnChannel(ch.chIdx)
+                    }
+                }
+            }
             if (connected && (now - lastPing) >= 8_000L) {
                 lastPing = now
                 val ts = ByteBuffer.allocate(8).putLong(now).array()
                 for (ch in channels) {
-                    if (!ch.closed.get()) sendFrame(MirageTurnCrypto.FT_PING, 0, 0, 0, 0, ts, forceCh = ch.chIdx)
+                    if (!ch.closed.get()) {
+                        if (ackedChannels.contains(ch.chIdx)) {
+                            sendFrame(MirageTurnCrypto.FT_PING, 0, 0, 0, 0, ts, forceCh = ch.chIdx)
+                        } else {
+                            sendHelloOnChannel(ch.chIdx)
+                        }
+                    }
                 }
             }
             try { Thread.sleep(8) } catch (_: InterruptedException) { break }
@@ -1546,6 +1612,7 @@ class MirageTurnEngine(
         for (st in streams.values) st.closeLocal(notify = true)
         streams.clear()
         udpCallbacks.clear()
+        ackedChannels.clear()
         for (ch in channels) ch.close()
         channels.clear()
     }

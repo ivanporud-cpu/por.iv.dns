@@ -104,6 +104,19 @@ class MirageClient(
 ) {
     companion object {
         const val LOCAL_MIRAGE_SOCKS_PORT = 1097
+
+        @Volatile
+        private var activeVkTurnInstance: MirageClient? = null
+
+        /**
+         * Мгновенный 0-мс FakeIP-DNS перехват для SmartDnsLocalDnsServer (:1053 UDP/TCP),
+         * чтобы системные DNS-запросы при активном VK-TURN не уходили на операторский DNS.
+         */
+        fun resolveInstantDnsIfActive(dnsQuery: ByteArray): ByteArray? {
+            val inst = activeVkTurnInstance ?: return null
+            if (!inst.running.get() || !inst.vkTurnActive) return null
+            return inst.resolveInstantVkTurnDns(dnsQuery)
+        }
         private const val DISK_API_BASE = "https://cloud-api.yandex.net/v1/disk/resources"
         private val DISK_FOLDERS_CANDIDATES = listOf(
             "app:/porivnet_mirage",
@@ -639,6 +652,7 @@ class MirageClient(
             vkTurnActive = true
             bridgeAlive = true
             running.set(true)
+            activeVkTurnInstance = this
 
             thread(name = "MirageSocksAccept", isDaemon = true) { acceptLoop(ss) }
             thread(name = "MirageTurnStats", isDaemon = true) { turnStatsPumpLoop(eng, finalCfg, vkCfg.copy(turnYadiskToken = effectiveYadiskToken, turnYadiskPath = effectiveYadiskPath, turnAutoSyncYadisk = true)) }
@@ -831,6 +845,9 @@ class MirageClient(
     }
 
     fun stop() {
+        if (activeVkTurnInstance === this) {
+            activeVkTurnInstance = null
+        }
         running.set(false)
         vkTurnActive = false
         val te = turnEngine
@@ -1002,19 +1019,23 @@ class MirageClient(
 
     private fun allocateFakeIp(host: String): ByteArray {
         hostToFakeIp[host]?.let { return it }
-        val idx = (fakeIpSeq.getAndIncrement() and 0x7FFF).coerceAtLeast(1)
-        val b1 = 18 + ((idx shr 14) and 1)
-        val b2 = (idx shr 8) and 0xFF
-        val b3 = ((idx and 0xFF).coerceIn(1, 254))
-        val ipBytes = byteArrayOf(198.toByte(), b1.toByte(), b2.toByte(), b3.toByte())
-        val ipStr = "198.$b1.$b2.$b3"
-        if (fakeIpToHost.size > 4096) {
-            fakeIpToHost.clear()
-            hostToFakeIp.clear()
+        synchronized(hostToFakeIp) {
+            hostToFakeIp[host]?.let { return it }
+            if (fakeIpToHost.size > 4096) {
+                fakeIpToHost.clear()
+                hostToFakeIp.clear()
+            }
+            val idx = (fakeIpSeq.getAndIncrement() and 0x7FFF)
+            val b3 = (idx % 254) + 1
+            val rem = idx / 254
+            val b2 = rem and 0xFF
+            val b1 = 18 + ((rem ushr 8) and 1)
+            val ipBytes = byteArrayOf(198.toByte(), b1.toByte(), b2.toByte(), b3.toByte())
+            val ipStr = "198.$b1.$b2.$b3"
+            hostToFakeIp[host] = ipBytes
+            fakeIpToHost[ipStr] = host
+            return ipBytes
         }
-        hostToFakeIp[host] = ipBytes
-        fakeIpToHost[ipStr] = host
-        return ipBytes
     }
 
     private fun buildSyntheticAResponse(query: ByteArray, qEnd: Int, ipBytes: ByteArray): ByteArray {

@@ -1391,7 +1391,7 @@ class SmartDnsVpnService : VpnService() {
             host = targetProxyHost,
             port = targetProxyPort,
             dnsRedirectPort = actualDnsPort,
-            blockQuic = cfg.blockIpv6OnSmartDns,
+            blockQuic = if (useMirageDisk) false else cfg.blockIpv6OnSmartDns,
             tgRelayPort = if (useVlessXray) 0 else activeTgRelayPort,
             tunFd = dupFd,
             skipByeDpi = useVlessXray || useMirageDisk,
@@ -1402,7 +1402,7 @@ class SmartDnsVpnService : VpnService() {
 
         if (vpnGeneration.get() != gen) return
 
-        if (!ok && running.get() && !useVlessXray &&
+        if (!ok && running.get() && !useVlessXray && !useMirageDisk &&
             cfg.dpiCommand.trim() != DpiCatalog.DEFAULT_DPI_COMMAND &&
             !err.contains("libhev-socks5-tunnel", ignoreCase = true)
         ) {
