@@ -28,7 +28,7 @@ data class MirageVkConfig(
     val turnTransportOverride: String = MirageVkPrefs.TURN_TR_AUTO,
     val turnYadiskToken: String = "",
     val turnYadiskPath: String = MirageVkPrefs.DEFAULT_TURN_YADISK_PATH,
-    val turnAutoSyncYadisk: Boolean = false
+    val turnAutoSyncYadisk: Boolean = true
 ) {
     val isTurnMode: Boolean get() = transport == MirageVkPrefs.TRANSPORT_VK_TURN
     val isVkMode: Boolean get() = transport == MirageVkPrefs.TRANSPORT_VK_LP
@@ -81,6 +81,7 @@ object MirageVkPrefs {
     private const val KEY_TURN_AUTO_SYNC = "vk_turn_auto_sync"
     private const val KEY_TURN_AUTO_MOBILE = "vk_turn_auto_mobile"
     private const val KEY_TURN_MANUAL_OVERRIDE = "vk_turn_manual_override"
+    private const val KEY_OPTIMAL_DEFAULTS_V1114C = "vk_turn_optimal_defaults_v1114c"
 
     fun normalizeTransport(raw: String?): String = when (raw?.trim()) {
         TRANSPORT_VK_TURN -> TRANSPORT_VK_TURN
@@ -229,5 +230,15 @@ object MirageVkPrefs {
     fun clearManualOverrideTransport(context: Context) {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         sp.edit().remove(KEY_TURN_MANUAL_OVERRIDE).apply()
+    }
+
+    fun hasAppliedOptimalDefaultsV1114c(context: Context): Boolean {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sp.getBoolean(KEY_OPTIMAL_DEFAULTS_V1114C, false)
+    }
+
+    fun markOptimalDefaultsV1114cApplied(context: Context) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sp.edit().putBoolean(KEY_OPTIMAL_DEFAULTS_V1114C, true).apply()
     }
 }

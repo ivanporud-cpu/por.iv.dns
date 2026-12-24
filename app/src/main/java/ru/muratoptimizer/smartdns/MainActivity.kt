@@ -631,6 +631,33 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         settings = AppSettings.load(this)
+        if (!ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.hasAppliedOptimalDefaultsV1114c(this)) {
+            val tuned = settings.copy(
+                mirageBypassRu = false,
+                mirageBlockTrackers = true,
+                mirageIsolatedTestMode = true,
+                vlessAutoDetectWhitelist = false,
+                blockIpv6OnSmartDns = true,
+                loggingEnabled = false
+            )
+            settings = tuned
+            AppSettings.save(this, tuned)
+            val vkCur = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.load(this)
+            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.save(
+                this,
+                vkCur.copy(
+                    transport = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.TRANSPORT_VK_TURN,
+                    turnYadiskToken = vkCur.turnYadiskToken.trim()
+                        .ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_TOKEN },
+                    turnYadiskPath = vkCur.turnYadiskPath.trim()
+                        .ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_PATH },
+                    turnAutoSyncYadisk = true
+                )
+            )
+            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setAutoMobileEnabled(this, true)
+            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markOptimalDefaultsV1114cApplied(this)
+            AppSettings.logI("APP", "✓ Применены оптимальные настройки по умолчанию (v11.14c: сразу в туннель, AdBlock=ВКЛ, БС-детектор=ВЫКЛ, IPv6/QUIC-отбой=ВКЛ)")
+        }
         profiles = AppSettings.loadProfiles(this)
         // Тяжёлое чтение кэшей, списков сканов и CIDR-базы вынесено в Dispatchers.IO ниже,
         // чтобы первичный кадр UI отрисовался без задержек на главном потоке.

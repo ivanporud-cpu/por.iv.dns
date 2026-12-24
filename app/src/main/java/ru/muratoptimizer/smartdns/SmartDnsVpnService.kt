@@ -373,7 +373,7 @@ class SmartDnsVpnService : VpnService() {
             }
             AppSettings.logW("VPN", "Белый список включён, но ни одного установленного приложения не найдено — пропускаю весь трафик")
         }
-        val mirageAllApps = cfg.mirageEnabled && !cfg.vlessEnabled && (cfg.mirageIsolatedTestMode || !cfg.mirageBypassRu)
+        val mirageAllApps = cfg.mirageEnabled && !cfg.vlessEnabled
         if (mirageAllApps) {
             AppSettings.logI("MIRAGE", "🌐 Режим Mirage (весь трафик): все приложения телефона идут через туннель без исключений")
         } else if (cfg.plusBypassRuApps) {
@@ -732,10 +732,15 @@ class SmartDnsVpnService : VpnService() {
                 needReload = true
             }
 
-            // 2. Автопереключение БС/VLESS: Wi-Fi = ВЫКЛ, Мобильная сеть = ВКЛ (с проверкой БС в отдельном потоке)
+            // 2. Автопереключение БС/VLESS: если активен авто-VK-TURN на мобильной сети, пропускаем проверку блокировок БС!
             val freshCfg = AppSettings.load(this)
-            var desiredVless = AppSettings.resolveEffectiveVlessForNetwork(this, freshCfg, id.kind)
-            if (id.kind == ActiveNetKind.MOBILE && freshCfg.vlessAutoDetectWhitelist && AppSettings.getVlessManualOverrideTransport(this).isEmpty()) {
+            val vkTurnAutoMob = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isAutoMobileEnabled(this)
+            var desiredVless = if (vkTurnAutoMob && id.kind == ActiveNetKind.MOBILE) {
+                false
+            } else {
+                AppSettings.resolveEffectiveVlessForNetwork(this, freshCfg, id.kind)
+            }
+            if (!vkTurnAutoMob && id.kind == ActiveNetKind.MOBILE && freshCfg.vlessAutoDetectWhitelist && AppSettings.getVlessManualOverrideTransport(this).isEmpty()) {
                 val wlRes = ru.muratoptimizer.smartdns.vless.WhitelistDetector.detectBlocking(this)
                 if (netChangeGeneration.get() != nGen) return
                 if (wlRes == ru.muratoptimizer.smartdns.vless.WhitelistDetector.Result.WHITELIST_DETECTED) {
@@ -1246,6 +1251,17 @@ class SmartDnsVpnService : VpnService() {
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer(VIRTUAL_DNS_1)
                 .addDnsServer(VIRTUAL_DNS_2)
+
+            if (useMirageDisk) {
+                // Ловушка IPv6 для Mirage VK-TURN: перехватывает IPv6 в TUN (вместо зависания на IPv6 оператора)
+                // и мгновенно отбивает их RST / QUIC Version Negotiation -> быстрый переход на IPv4 TCP!
+                try {
+                    builder.addAddress("fd00:10:215::2", 128)
+                    builder.addRoute("::", 0)
+                } catch (e: Exception) {
+                    AppSettings.logW("VPN", "IPv6-ловушка пропущена: ${e.message}")
+                }
+            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setMetered(false)
