@@ -1180,9 +1180,12 @@ class MirageClient(
         try {
             val loopback = InetAddress.getByName("127.0.0.1")
             val udp = DatagramSocket(0, loopback)
-            udp.soTimeout = 5000
+            udp.soTimeout = 1500
             relaySock = udp
             val bndPort = udp.localPort
+            // КРИТИЧНО: Отдельный монитор на отправку! В Android/Java DatagramSocket.receive() сам синхронизирован на `this` —
+            // синхронизация на `udp` из рабочего потока блокировала каждый DNS-ответ на 5 секунд (дедлок)!
+            val udpSendLock = Any()
 
             val assocAlive = AtomicBoolean(true)
             val udpThread = thread(name = "MirageUdpRelay", isDaemon = true) {
@@ -1218,7 +1221,7 @@ class MirageClient(
                                 val quicPayload = data.copyOfRange(hdrEnd, len)
                                 val vn = buildQuicVersionNegotiation(quicPayload)
                                 if (vn != null) {
-                                    sendSocksUdpReply(udp, clientAddr, clientPort, socksHdr, vn)
+                                    sendSocksUdpReply(udp, udpSendLock, clientAddr, clientPort, socksHdr, vn)
                                     val qc = quicRejectedCount.incrementAndGet()
                                     if (qc <= 5L || qc == 25L) {
                                         AppSettings.logI("MIRAGE", "⚡ QUIC (UDP:$dstPort) отбит Version Negotiation (#$qc) -> мгновенный TCP")
@@ -1231,10 +1234,22 @@ class MirageClient(
                         if (dstPort == 53) {
                             val socksHdr = data.copyOfRange(0, hdrEnd)
                             val dnsPayload = data.copyOfRange(hdrEnd, len)
+                            // В режиме VK-TURN отвечаем FakeIP-DNS за <0.1 мс прямо здесь, без пула потоков и ожиданий!
+                            if (vkTurnActive) {
+                                val instantResp = resolveInstantVkTurnDns(dnsPayload)
+                                if (instantResp != null) {
+                                    sendSocksUdpReply(udp, udpSendLock, clientAddr, clientPort, socksHdr, instantResp)
+                                    val cnt = udpDnsOkCount.incrementAndGet()
+                                    if (cnt == 1L || cnt == 10L) {
+                                        AppSettings.logI("MIRAGE", "✓ VK-TURN Instant FakeIP-DNS доставил $cnt ответов (0 мс)")
+                                    }
+                                    continue
+                                }
+                            }
                             val pool = udpDnsPool ?: continue
                             try {
                                 pool.execute {
-                                    forwardUdpDnsToLocal1053(udp, clientAddr, clientPort, socksHdr, dnsPayload)
+                                    forwardUdpDnsToLocal1053(udp, udpSendLock, clientAddr, clientPort, socksHdr, dnsPayload)
                                 }
                             } catch (_: Exception) {
                             }
@@ -1274,6 +1289,7 @@ class MirageClient(
 
     private fun forwardUdpDnsToLocal1053(
         relayUdp: DatagramSocket,
+        sendLock: Any,
         clientAddr: InetAddress,
         clientPort: Int,
         socksHdr: ByteArray,
@@ -1283,7 +1299,7 @@ class MirageClient(
         if (blockTrackers && qInfo != null && isJunkTrackerHost(qInfo.first)) {
             val nx = buildNxDomainResponse(dnsQuery, qInfo.third)
             blockedTrackersCount.incrementAndGet()
-            sendSocksUdpReply(relayUdp, clientAddr, clientPort, socksHdr, nx)
+            sendSocksUdpReply(relayUdp, sendLock, clientAddr, clientPort, socksHdr, nx)
             return
         }
 
@@ -1291,7 +1307,7 @@ class MirageClient(
         if (vkTurnActive) {
             val instantResp = resolveInstantVkTurnDns(dnsQuery)
             if (instantResp != null) {
-                sendSocksUdpReply(relayUdp, clientAddr, clientPort, socksHdr, instantResp)
+                sendSocksUdpReply(relayUdp, sendLock, clientAddr, clientPort, socksHdr, instantResp)
                 val cnt = udpDnsOkCount.incrementAndGet()
                 if (cnt == 1L || cnt == 10L) {
                     AppSettings.logI("MIRAGE", "✓ VK-TURN Instant FakeIP-DNS доставил $cnt ответов (0 мс)")
@@ -1343,7 +1359,7 @@ class MirageClient(
         }
 
         val respOut = finalResp ?: return
-        sendSocksUdpReply(relayUdp, clientAddr, clientPort, socksHdr, respOut)
+        sendSocksUdpReply(relayUdp, sendLock, clientAddr, clientPort, socksHdr, respOut)
         val cnt = udpDnsOkCount.incrementAndGet()
         if (cnt == 1L || cnt == 10L) {
             AppSettings.logI("MIRAGE", "✓ SOCKS5 UDP-DNS (:1097 -> 127.0.0.1:$localDnsPort) доставил $cnt ответов")
@@ -1352,6 +1368,7 @@ class MirageClient(
 
     private fun sendSocksUdpReply(
         relayUdp: DatagramSocket,
+        sendLock: Any,
         clientAddr: InetAddress,
         clientPort: Int,
         socksHdr: ByteArray,
@@ -1362,7 +1379,7 @@ class MirageClient(
         System.arraycopy(socksHdr, 0, outBytes, 0, socksHdr.size)
         System.arraycopy(payload, 0, outBytes, socksHdr.size, payload.size)
         try {
-            synchronized(relayUdp) {
+            synchronized(sendLock) {
                 if (!relayUdp.isClosed) {
                     relayUdp.send(DatagramPacket(outBytes, outBytes.size, clientAddr, clientPort))
                 }
