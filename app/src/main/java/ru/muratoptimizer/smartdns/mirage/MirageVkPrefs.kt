@@ -83,6 +83,8 @@ object MirageVkPrefs {
     private const val KEY_TURN_MANUAL_OVERRIDE = "vk_turn_manual_override"
     private const val KEY_OPTIMAL_DEFAULTS_V1114C = "vk_turn_optimal_defaults_v1114c"
     private const val KEY_OPTIMAL_DEFAULTS_V1114F = "vk_turn_optimal_defaults_v1114f"
+    private const val KEY_LAST_YADISK_LOG_NAME = "vk_turn_last_yadisk_log_name"
+    private const val KEY_LAST_YADISK_LOG_TS = "vk_turn_last_yadisk_log_ts"
 
     fun normalizeTransport(raw: String?): String = when (raw?.trim()) {
         TRANSPORT_VK_TURN -> TRANSPORT_VK_TURN
@@ -251,5 +253,20 @@ object MirageVkPrefs {
     fun markOptimalDefaultsV1114fApplied(context: Context) {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         sp.edit().putBoolean(KEY_OPTIMAL_DEFAULTS_V1114F, true).apply()
+    }
+
+    fun saveLastUploadedLog(context: Context, fileName: String, tsMs: Long = System.currentTimeMillis()) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sp.edit()
+            .putString(KEY_LAST_YADISK_LOG_NAME, fileName.trim())
+            .putLong(KEY_LAST_YADISK_LOG_TS, tsMs)
+            .apply()
+    }
+
+    fun getLastUploadedLog(context: Context): Pair<String, Long> {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val name = sp.getString(KEY_LAST_YADISK_LOG_NAME, "").orEmpty().trim()
+        val ts = sp.getLong(KEY_LAST_YADISK_LOG_TS, 0L)
+        return name to ts
     }
 }

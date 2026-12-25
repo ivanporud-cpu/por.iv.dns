@@ -176,6 +176,80 @@ object MirageTurnInviteParser {
         return cmdId
     }
 
+    /**
+     * Загружает текстовый диагностический лог клиента на Яндекс Диск в папку <dir>/client_logs/<fileName>.
+     * Возвращает имя загруженного файла.
+     */
+    fun uploadClientLog(
+        oauthToken: String,
+        basePath: String,
+        fileName: String,
+        content: String
+    ): String {
+        val tok = oauthToken.trim()
+        require(tok.isNotEmpty()) { "Не указан OAuth-токен Яндекс Диска" }
+        val authHdr = if (tok.lowercase().startsWith("oauth ")) tok else "OAuth $tok"
+        val cleanBase = basePath.trim().ifEmpty { "/PorivNet/mirage_turn.json" }
+        val normBase = if (cleanBase.startsWith("/")) cleanBase else "/$cleanBase"
+        val dirPath = if (normBase.trim('/').contains("/")) normBase.substringBeforeLast("/") else "/PorivNet"
+        val logsDir = "$dirPath/client_logs"
+        val safeName = fileName.trim()
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .ifBlank { "porivnet_log_${System.currentTimeMillis() / 1000L}.txt" }
+        val remotePath = "$logsDir/$safeName"
+
+        // Создаём папки /PorivNet и /PorivNet/client_logs (409 = уже существуют — игнорируем)
+        for (folder in listOf(dirPath, logsDir)) {
+            try {
+                val encDir = URLEncoder.encode(folder, "UTF-8").replace("+", "%20")
+                val cDir = (URL("https://cloud-api.yandex.net/v1/disk/resources?path=$encDir").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "PUT"
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    setRequestProperty("Authorization", authHdr)
+                }
+                cDir.responseCode
+                cDir.disconnect()
+            } catch (_: Exception) {}
+        }
+
+        val encPath = URLEncoder.encode(remotePath, "UTF-8").replace("+", "%20")
+        val metaUrl = "https://cloud-api.yandex.net/v1/disk/resources/upload?path=$encPath&overwrite=true"
+        val c1 = (URL(metaUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 10000
+            readTimeout = 10000
+            setRequestProperty("Authorization", authHdr)
+            setRequestProperty("Accept", "application/json")
+        }
+        val code1 = c1.responseCode
+        val body1 = (if (code1 in 200..299) c1.inputStream else c1.errorStream)
+            ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        c1.disconnect()
+        if (code1 !in 200..299) {
+            throw IllegalStateException("Яндекс Диск upload HTTP $code1")
+        }
+        val href = JSONObject(body1).optString("href", "")
+        require(href.isNotBlank()) { "Яндекс Диск не вернул ссылку загрузки лога" }
+
+        val payload = content.toByteArray(Charsets.UTF_8)
+        val c2 = (URL(href).openConnection() as HttpURLConnection).apply {
+            requestMethod = "PUT"
+            doOutput = true
+            connectTimeout = 15000
+            readTimeout = 25000
+            setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+            setFixedLengthStreamingMode(payload.size)
+        }
+        c2.outputStream.use { it.write(payload) }
+        val code2 = c2.responseCode
+        c2.disconnect()
+        if (code2 !in 200..299) {
+            throw IllegalStateException("Ошибка загрузки лога на Я.Диск (HTTP $code2)")
+        }
+        return safeName
+    }
+
     fun downloadPcPong(oauthToken: String, basePath: String): JSONObject? {
         val tok = oauthToken.trim()
         if (tok.isEmpty()) return null

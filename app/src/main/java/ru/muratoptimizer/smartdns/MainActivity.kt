@@ -400,6 +400,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rowLoggingToggle: LinearLayout
     private lateinit var tvLoggingSub: TextView
     private lateinit var tvLoggingState: TextView
+    private var btnUploadLogYadisk: TextView? = null
+    private var tvLastYadiskLog: TextView? = null
     private lateinit var layoutLogsContainer: LinearLayout
     private lateinit var btnDownloadJournal: TextView
     private lateinit var btnDownloadLog: TextView
@@ -925,6 +927,7 @@ class MainActivity : AppCompatActivity() {
             "⚡ Хард-ресет программы на ПК (перезапуск + дозвон)",
             "↻ Перезапустить каналы на ПК",
             "📡 Проверить связь с ПК (Ping)",
+            "☁ Отправить полный лог на Я.Диск",
             "📶 Авто ВКЛ на мобильной / ВЫКЛ на Wi-Fi: ${if (autoMob) "ВКЛ" else "ВЫКЛ"}"
         )
         AlertDialog.Builder(this, R.style.TvDarkDialog)
@@ -936,6 +939,15 @@ class MainActivity : AppCompatActivity() {
                     2 -> sendPcRemoteCommand("restart", waitAndConnect = true, timeoutSec = 45)
                     3 -> sendPcRemoteCommand("ping", waitAndConnect = false, timeoutSec = 22)
                     4 -> {
+                        val btn = btnUploadLogYadisk ?: btnDownloadLog
+                        exportReport(
+                            isFullDiagLog = true,
+                            triggerBtn = btn,
+                            origLabel = "☁ Отправить полный лог на Я.Диск",
+                            cloudOnlyPrompt = true
+                        )
+                    }
+                    5 -> {
                         val next = !autoMob
                         ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setAutoMobileEnabled(this, next)
                         Toast.makeText(
@@ -1523,6 +1535,8 @@ class MainActivity : AppCompatActivity() {
         rowLoggingToggle = findViewById(R.id.rowLoggingToggle)
         tvLoggingSub = findViewById(R.id.tvLoggingSub)
         tvLoggingState = findViewById(R.id.tvLoggingState)
+        btnUploadLogYadisk = findViewById(R.id.btnUploadLogYadisk)
+        tvLastYadiskLog = findViewById(R.id.tvLastYadiskLog)
         layoutLogsContainer = findViewById(R.id.layoutLogsContainer)
         btnDownloadJournal = findViewById(R.id.btnDownloadJournal)
         btnDownloadLog = findViewById(R.id.btnDownloadLog)
@@ -1558,6 +1572,7 @@ class MainActivity : AppCompatActivity() {
                 btnResetStrategy, rowCustomDomains, rowAutoBoot, rowAutoCloseGui, btnRemoteServersFetch, btnRemoteServersPing, btnRemoteServersImportFile, btnRemoteServerAdd, btnRemoteServerApi, btnRemoteSessionLimit, btnRemoteAutoReconnectSame, rowIpv6Block, rowTgMediaGuard, rowQuickTile, rowUpdates,
                 rowLoggingToggle, rowMirageTestMode, btnDownloadJournal, btnDownloadLog, btnClearLog
             ))
+            btnUploadLogYadisk?.let { add(it) }
             addAll(serviceTiles.values.map { it.box })
         }
         for (v in focusables) {
@@ -2414,6 +2429,14 @@ class MainActivity : AppCompatActivity() {
 
         btnDownloadJournal.setOnClickListener { exportReport(isFullDiagLog = false, triggerBtn = btnDownloadJournal, origLabel = "⬇ Журнал DNS") }
         btnDownloadLog.setOnClickListener { exportReport(isFullDiagLog = true, triggerBtn = btnDownloadLog, origLabel = "⬇ Полный лог") }
+        btnUploadLogYadisk?.setOnClickListener {
+            exportReport(
+                isFullDiagLog = true,
+                triggerBtn = btnUploadLogYadisk ?: btnDownloadLog,
+                origLabel = "☁ Отправить полный лог на Я.Диск",
+                cloudOnlyPrompt = true
+            )
+        }
         btnClearLog.setOnClickListener {
             DiagLogger.clearAll()
             tvDnsLogs.text = "Журнал очищен…"
@@ -2936,6 +2959,7 @@ class MainActivity : AppCompatActivity() {
             "ВЫКЛ в штатном режиме — не нагружает память и интерфейс"
         }
         layoutLogsContainer.visibility = if (settings.loggingEnabled) View.VISIBLE else View.GONE
+        renderLastYadiskLogLabel()
 
         tvCustomDohVal.text = settings.customDohUrl.ifBlank { "Не задан (нажмите, чтобы указать)" }
 
@@ -5166,13 +5190,39 @@ class MainActivity : AppCompatActivity() {
         tvDiagLogs.text = if (recent.isEmpty()) "События появятся здесь…" else recent.takeLast(12).joinToString("\n")
     }
 
-    private fun exportReport(isFullDiagLog: Boolean, triggerBtn: TextView, origLabel: String) {
+    private fun renderLastYadiskLogLabel() {
+        val tv = tvLastYadiskLog ?: return
+        val (name, tsMs) = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getLastUploadedLog(this)
+        if (name.isBlank()) {
+            tv.text = "☁ Последний лог на Я.Диске: ещё не отправлялся"
+            tv.setTextColor(Color.parseColor("#93A7C6"))
+        } else {
+            val timeStr = if (tsMs > 0L) {
+                try {
+                    java.text.SimpleDateFormat("dd.MM HH:mm:ss", Locale.US).format(java.util.Date(tsMs))
+                } catch (_: Exception) { "" }
+            } else ""
+            val suffix = if (timeStr.isNotEmpty()) " ($timeStr)" else ""
+            tv.text = "☁ Последний лог на Я.Диске: $name$suffix"
+            tv.setTextColor(Color.parseColor("#34D399"))
+        }
+    }
+
+    private fun exportReport(
+        isFullDiagLog: Boolean,
+        triggerBtn: TextView,
+        origLabel: String,
+        cloudOnlyPrompt: Boolean = false
+    ) {
         triggerBtn.isEnabled = false
-        triggerBtn.text = if (isFullDiagLog) "Диагностика…" else "Сохранение…"
+        triggerBtn.text = if (isFullDiagLog) "Сбор и отправка…" else "Сохранение…"
+        if (cloudOnlyPrompt) {
+            Toast.makeText(this, "☁ Собираю полный лог и отправляю на Я.Диск…", Toast.LENGTH_SHORT).show()
+        }
 
         val cfgSnap = settings
         uiScope.launch {
-            val res = withContext(Dispatchers.IO) {
+            val bundle = withContext(Dispatchers.IO) {
                 val txt = if (isFullDiagLog) {
                     DiagLogger.buildDiagLogTxt(this@MainActivity, cfgSnap)
                 } else {
@@ -5180,27 +5230,93 @@ class MainActivity : AppCompatActivity() {
                 }
                 val finalTxt = if (cfgSnap.anonymizeLogs) LogExporter.anonymizeReport(txt) else txt
                 val prefix = if (isFullDiagLog) "porivnet_full_log" else "porivnet_dns_journal"
-                LogExporter.saveTextReport(this@MainActivity, prefix, finalTxt)
+                val localRes = LogExporter.saveTextReport(this@MainActivity, prefix, finalTxt)
+
+                var cloudName = ""
+                var cloudErr = ""
+                if (isFullDiagLog) {
+                    try {
+                        val vkCfg = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.load(this@MainActivity)
+                        val tok = vkCfg.turnYadiskToken.trim()
+                            .ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_TOKEN }
+                        val path = vkCfg.turnYadiskPath.trim()
+                            .ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_PATH }
+                        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date())
+                        val rawModel = (android.os.Build.MODEL ?: "android").trim()
+                            .replace(Regex("[^A-Za-z0-9_-]+"), "_")
+                            .trim('_')
+                            .take(24)
+                            .ifBlank { "android" }
+                        val remoteName = "porivnet_${rawModel}_${stamp}.txt"
+                        cloudName = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.uploadClientLog(
+                            oauthToken = tok,
+                            basePath = path,
+                            fileName = remoteName,
+                            content = finalTxt
+                        )
+                        ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.saveLastUploadedLog(
+                            this@MainActivity,
+                            cloudName,
+                            System.currentTimeMillis()
+                        )
+                        AppSettings.logI("MIRAGE", "☁ Полный лог отправлен на Я.Диск: /PorivNet/client_logs/$cloudName")
+                    } catch (e: Exception) {
+                        cloudErr = e.message ?: e.javaClass.simpleName
+                        AppSettings.logW("MIRAGE", "Не удалось отправить лог на Я.Диск: $cloudErr")
+                    }
+                }
+                Triple(localRes, cloudName, cloudErr)
             }
+            if (isFinishing || isDestroyed) return@launch
             triggerBtn.isEnabled = true
             triggerBtn.text = origLabel
+
+            val (res, cloudName, cloudErr) = bundle
+            renderLastYadiskLogLabel()
+
+            if (cloudOnlyPrompt) {
+                if (cloudName.isNotEmpty()) {
+                    val kb = String.format(Locale.US, "%.1f КБ", res.sizeBytes / 1024.0)
+                    showNotice("✓ Лог отправлен на Я.Диск ($kb): $cloudName", "#34D399")
+                    Toast.makeText(this@MainActivity, "☁ Отправлено на Я.Диск: $cloudName", Toast.LENGTH_LONG).show()
+                } else {
+                    val errTxt = cloudErr.ifBlank { res.error }
+                    showNotice("✖ Ошибка отправки лога на Я.Диск: $errTxt", "#F87171")
+                    Toast.makeText(this@MainActivity, "✖ Я.Диск: $errTxt", Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            }
 
             if (res.ok) {
                 val kb = String.format(Locale.US, "%.1f КБ", res.sizeBytes / 1024.0)
                 val title = if (isFullDiagLog) "Подробный лог сохранён" else "DNS-журнал сохранён"
-                showNotice("✓ $title ($kb):\n${res.displayPath}", "#34D399")
-                Toast.makeText(this@MainActivity, "Сохранено: ${res.displayPath}", Toast.LENGTH_LONG).show()
+                val cloudLine = when {
+                    cloudName.isNotEmpty() -> "\n☁ Я.Диск: $cloudName"
+                    isFullDiagLog && cloudErr.isNotEmpty() -> "\n⚠ Я.Диск: $cloudErr"
+                    else -> ""
+                }
+                showNotice("✓ $title ($kb):\n${res.displayPath}$cloudLine", "#34D399")
+                val toastTxt = if (cloudName.isNotEmpty()) "☁ Лог на Я.Диске: $cloudName" else "Сохранено: ${res.displayPath}"
+                Toast.makeText(this@MainActivity, toastTxt, Toast.LENGTH_LONG).show()
 
                 if (!isTelevision() && res.shareFile != null) {
+                    val cloudDesc = when {
+                        cloudName.isNotEmpty() -> "\n\n☁ Автоматически отправлен на Я.Диск:\n$cloudName"
+                        isFullDiagLog && cloudErr.isNotEmpty() -> "\n\n⚠ Не удалось отправить на Я.Диск: $cloudErr"
+                        else -> ""
+                    }
                     AlertDialog.Builder(this@MainActivity, R.style.TvDarkDialog)
                         .setTitle(title)
-                        .setMessage("Файл ($kb) сохранён:\n${res.displayPath}\n\nХотите сразу отправить его?")
+                        .setMessage("Файл ($kb) сохранён:\n${res.displayPath}$cloudDesc\n\nХотите также отправить его вручную?")
                         .setPositiveButton("Поделиться") { _, _ ->
                             awaitingExternalResult = true; LogExporter.shareFile(this@MainActivity, res.shareFile, title)
                         }
                         .setNegativeButton("ОК", null)
                         .showTv()
                 }
+            } else if (cloudName.isNotEmpty()) {
+                showNotice("✓ Лог отправлен на Я.Диск: $cloudName", "#34D399")
+                Toast.makeText(this@MainActivity, "☁ Отправлено на Я.Диск: $cloudName", Toast.LENGTH_LONG).show()
             } else {
                 showNotice("✖ Не удалось сохранить файл: ${res.error}", "#F87171")
                 Toast.makeText(this@MainActivity, "Ошибка сохранения: ${res.error}", Toast.LENGTH_LONG).show()

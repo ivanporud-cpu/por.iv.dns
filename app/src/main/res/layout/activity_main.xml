@@ -3972,6 +3972,34 @@
                     <TextView android:id="@+id/tvAnonymizeLogsState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВЫКЛ" android:textColor="@color/text_muted" android:textSize="12.5sp" android:textStyle="bold" />
                 </LinearLayout>
 
+
+                <TextView
+                    android:id="@+id/btnUploadLogYadisk"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_focus_item"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:padding="10dp"
+                    android:text="☁ Отправить полный лог на Я.Диск"
+                    android:textColor="#38BDF8"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvLastYadiskLog"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_panel"
+                    android:fontFamily="monospace"
+                    android:padding="8dp"
+                    android:text="☁ Последний лог на Я.Диске: ещё не отправлялся"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="10.5sp" />
+
                 <LinearLayout
                     android:id="@+id/layoutLogsContainer"
                     android:layout_width="match_parent"
