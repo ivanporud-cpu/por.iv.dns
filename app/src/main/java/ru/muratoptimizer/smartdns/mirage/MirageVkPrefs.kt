@@ -85,6 +85,7 @@ object MirageVkPrefs {
     private const val KEY_OPTIMAL_DEFAULTS_V1114F = "vk_turn_optimal_defaults_v1114f"
     private const val KEY_LAST_YADISK_LOG_NAME = "vk_turn_last_yadisk_log_name"
     private const val KEY_LAST_YADISK_LOG_TS = "vk_turn_last_yadisk_log_ts"
+    private const val KEY_LAST_INVITE_SYNC_MS = "vk_turn_last_invite_sync_ms"
 
     fun normalizeTransport(raw: String?): String = when (raw?.trim()) {
         TRANSPORT_VK_TURN -> TRANSPORT_VK_TURN
@@ -268,5 +269,15 @@ object MirageVkPrefs {
         val name = sp.getString(KEY_LAST_YADISK_LOG_NAME, "").orEmpty().trim()
         val ts = sp.getLong(KEY_LAST_YADISK_LOG_TS, 0L)
         return name to ts
+    }
+
+    fun markInviteSyncedNow(context: Context, tsMs: Long = System.currentTimeMillis()) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sp.edit().putLong(KEY_LAST_INVITE_SYNC_MS, tsMs).apply()
+    }
+
+    fun getLastInviteSyncMs(context: Context): Long {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sp.getLong(KEY_LAST_INVITE_SYNC_MS, 0L)
     }
 }

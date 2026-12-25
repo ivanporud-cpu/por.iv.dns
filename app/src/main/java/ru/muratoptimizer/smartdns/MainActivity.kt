@@ -890,6 +890,7 @@ class MainActivity : AppCompatActivity() {
                     val (syncedCfg, syncedTok) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser
                         .downloadFromYandexDisk(tok, path)
                     updated = updated.copy(turnInvite = syncedTok)
+                    ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markInviteSyncedNow(this@MainActivity)
                     AppSettings.logI("MIRAGE", "☁ Кнопка VK-TURN: инвайт обновлён (${syncedCfg.host}:${syncedCfg.port})")
                 } catch (e: Exception) {
                     errMsg = e.message ?: e.javaClass.simpleName
@@ -5248,11 +5249,15 @@ class MainActivity : AppCompatActivity() {
                             .take(24)
                             .ifBlank { "android" }
                         val remoteName = "porivnet_${rawModel}_${stamp}.txt"
+                        val socksPortForLog = if (ru.muratoptimizer.smartdns.mirage.MirageClient.isVkTurnRunning()) {
+                            ru.muratoptimizer.smartdns.mirage.MirageClient.LOCAL_MIRAGE_SOCKS_PORT
+                        } else 0
                         cloudName = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.uploadClientLog(
                             oauthToken = tok,
                             basePath = path,
                             fileName = remoteName,
-                            content = finalTxt
+                            content = finalTxt,
+                            preferSocks5Port = socksPortForLog
                         )
                         ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.saveLastUploadedLog(
                             this@MainActivity,

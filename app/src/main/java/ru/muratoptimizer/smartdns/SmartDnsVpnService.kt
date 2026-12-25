@@ -732,9 +732,20 @@ class SmartDnsVpnService : VpnService() {
             }
             var needReload = false
             if (!autoSwitchBlocked && matched != null && matched.id != curId) {
+                val vkTurnRunningOnMobile = (id.kind == ActiveNetKind.MOBILE) &&
+                    mirageClient != null &&
+                    (currentSettings?.mirageEnabled == true) &&
+                    (currentSettings?.vlessEnabled != true)
                 AppSettings.logI("WIFI", "Автопереключение профиля (${id.displayLabel()}) → ${matched.name}")
                 AppSettings.switchProfile(this, matched.id)
-                needReload = true
+                if (vkTurnRunningOnMobile) {
+                    val switchedCfg = AppSettings.load(this).copy(mirageEnabled = true, vlessEnabled = false)
+                    currentSettings = switchedCfg
+                    AppSettings.save(this, switchedCfg)
+                    AppSettings.logI("MIRAGE", "✓ Профиль обновлён (${matched.name}) без разрыва активного VK-TURN")
+                } else {
+                    needReload = true
+                }
             }
 
             // 2. Автопереключение БС/VLESS: если активен авто-VK-TURN на мобильной сети, пропускаем проверку блокировок БС!
@@ -794,6 +805,7 @@ class SmartDnsVpnService : VpnService() {
                         try {
                             val (_, syncedTok) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.downloadFromYandexDisk(tok, path)
                             updatedVk = updatedVk.copy(turnInvite = syncedTok)
+                            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markInviteSyncedNow(this)
                         } catch (e: Exception) {
                             AppSettings.logW("MIRAGE_AUTO", "Не удалось скачать инвайт с Я.Диска (${e.message}) — использую сохранённый")
                         }

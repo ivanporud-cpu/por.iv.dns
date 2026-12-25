@@ -9,7 +9,13 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
@@ -184,7 +190,8 @@ object MirageTurnInviteParser {
         oauthToken: String,
         basePath: String,
         fileName: String,
-        content: String
+        content: String,
+        preferSocks5Port: Int = 0
     ): String {
         val tok = oauthToken.trim()
         require(tok.isNotEmpty()) { "Не указан OAuth-токен Яндекс Диска" }
@@ -197,8 +204,24 @@ object MirageTurnInviteParser {
             .replace(Regex("[^A-Za-z0-9._-]"), "_")
             .ifBlank { "porivnet_log_${System.currentTimeMillis() / 1000L}.txt" }
         val remotePath = "$logsDir/$safeName"
+        val payload = content.toByteArray(Charsets.UTF_8)
 
-        // Создаём папки /PorivNet и /PorivNet/client_logs (409 = уже существуют — игнорируем)
+        if (preferSocks5Port > 0 && MirageClient.isVkTurnRunning()) {
+            try {
+                uploadClientLogViaSocks5(
+                    socksPort = preferSocks5Port,
+                    authHdr = authHdr,
+                    dirPath = dirPath,
+                    logsDir = logsDir,
+                    remotePath = remotePath,
+                    payload = payload
+                )
+                return safeName
+            } catch (_: Exception) {
+                // Фолбэк на прямой канал, если локальный SOCKS5 временно недоступен
+            }
+        }
+
         for (folder in listOf(dirPath, logsDir)) {
             try {
                 val encDir = URLEncoder.encode(folder, "UTF-8").replace("+", "%20")
@@ -232,7 +255,6 @@ object MirageTurnInviteParser {
         val href = JSONObject(body1).optString("href", "")
         require(href.isNotBlank()) { "Яндекс Диск не вернул ссылку загрузки лога" }
 
-        val payload = content.toByteArray(Charsets.UTF_8)
         val c2 = (URL(href).openConnection() as HttpURLConnection).apply {
             requestMethod = "PUT"
             doOutput = true
@@ -248,6 +270,75 @@ object MirageTurnInviteParser {
             throw IllegalStateException("Ошибка загрузки лога на Я.Диск (HTTP $code2)")
         }
         return safeName
+    }
+
+    /** Выгрузка лога через локальный SOCKS5 Mirage (:1097) + FakeIP DNS — работает даже под жёсткими белыми списками Yota/T2! */
+    private fun uploadClientLogViaSocks5(
+        socksPort: Int,
+        authHdr: String,
+        dirPath: String,
+        logsDir: String,
+        remotePath: String,
+        payload: ByteArray
+    ) {
+        val fakeDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                val fake = MirageClient.allocateFakeIpForHost(hostname)
+                if (fake != null) return listOf(fake)
+                return Dns.SYSTEM.lookup(hostname)
+            }
+        }
+        val http = OkHttpClient.Builder()
+            .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort)))
+            .dns(fakeDns)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+        try {
+            val emptyBody = ByteArray(0).toRequestBody(null)
+            for (folder in listOf(dirPath, logsDir)) {
+                try {
+                    val encDir = URLEncoder.encode(folder, "UTF-8").replace("+", "%20")
+                    val reqDir = Request.Builder()
+                        .url("https://cloud-api.yandex.net/v1/disk/resources?path=$encDir")
+                        .put(emptyBody)
+                        .header("Authorization", authHdr)
+                        .build()
+                    http.newCall(reqDir).execute().use { it.code }
+                } catch (_: Exception) {}
+            }
+
+            val encPath = URLEncoder.encode(remotePath, "UTF-8").replace("+", "%20")
+            val reqMeta = Request.Builder()
+                .url("https://cloud-api.yandex.net/v1/disk/resources/upload?path=$encPath&overwrite=true")
+                .get()
+                .header("Authorization", authHdr)
+                .header("Accept", "application/json")
+                .build()
+            val href = http.newCall(reqMeta).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("Я.Диск upload(SOCKS5) HTTP ${resp.code}")
+                }
+                val b = resp.body?.string().orEmpty()
+                JSONObject(b).optString("href", "")
+            }
+            require(href.isNotBlank()) { "Я.Диск не вернул href (SOCKS5)" }
+
+            val reqPut = Request.Builder()
+                .url(href)
+                .put(payload.toRequestBody("text/plain; charset=utf-8".toMediaType()))
+                .build()
+            http.newCall(reqPut).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("Я.Диск PUT(SOCKS5) HTTP ${resp.code}")
+                }
+            }
+        } finally {
+            try { http.dispatcher.executorService.shutdown() } catch (_: Exception) {}
+            try { http.connectionPool.evictAll() } catch (_: Exception) {}
+        }
     }
 
     fun downloadPcPong(oauthToken: String, basePath: String): JSONObject? {

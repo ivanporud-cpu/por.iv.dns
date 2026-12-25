@@ -117,6 +117,24 @@ class MirageClient(
             if (!inst.running.get() || !inst.vkTurnActive) return null
             return inst.resolveInstantVkTurnDns(dnsQuery)
         }
+
+        fun isVkTurnRunning(): Boolean {
+            val inst = activeVkTurnInstance ?: return false
+            return inst.running.get() && inst.vkTurnActive && inst.turnEngine != null
+        }
+
+        fun allocateFakeIpForHost(host: String): InetAddress? {
+            val inst = activeVkTurnInstance ?: return null
+            if (!inst.running.get() || !inst.vkTurnActive) return null
+            val clean = host.trim().lowercase().trimEnd('.')
+            if (clean.isEmpty()) return null
+            val bytes = inst.allocateFakeIp(clean)
+            return try {
+                InetAddress.getByAddress(clean, bytes)
+            } catch (_: Exception) {
+                null
+            }
+        }
         private const val DISK_API_BASE = "https://cloud-api.yandex.net/v1/disk/resources"
         private val DISK_FOLDERS_CANDIDATES = listOf(
             "app:/porivnet_mirage",
@@ -328,6 +346,7 @@ class MirageClient(
 
     @Volatile private var vkTurnActive: Boolean = false
     @Volatile private var turnEngine: MirageTurnEngine? = null
+    @Volatile private var statsThread: Thread? = null
     @Volatile private var vkTransportActive: Boolean = false
     @Volatile private var vkChannels: List<VkChannel> = emptyList()
     private val vkFastRrIdx = AtomicInteger(0)
@@ -580,8 +599,10 @@ class MirageClient(
         var inviteStr = vkCfg.turnInvite.trim()
         var parsedCfg: MirageTurnInviteConfig? = null
 
-        // Всегда автоподтягиваем свежий инвайт с Яндекс Диска при включении (токен зашит по умолчанию)
-        if (effectiveYadiskToken.isNotBlank()) {
+        // Подтягиваем свежий инвайт с Яндекс Диска, если кнопка/плитка не скачала его только что (< 8с назад)
+        val syncedRecently = inviteStr.isNotBlank() &&
+            (System.currentTimeMillis() - MirageVkPrefs.getLastInviteSyncMs(context)) in 0L..8_000L
+        if (effectiveYadiskToken.isNotBlank() && !syncedRecently) {
             try {
                 val (syncedCfg, syncedTok) = MirageTurnInviteParser.downloadFromYandexDisk(
                     effectiveYadiskToken,
@@ -598,6 +619,7 @@ class MirageClient(
                         turnAutoSyncYadisk = true
                     )
                 )
+                MirageVkPrefs.markInviteSyncedNow(context)
                 AppSettings.logI("MIRAGE", "☁ VK-TURN инвайт автоподтянут с Я.Диска: ${syncedCfg.host}:${syncedCfg.port} (${syncedCfg.relays.size} кан.)")
             } catch (e: Exception) {
                 AppSettings.logW("MIRAGE", "Автосинхронизация Я.Диска не удалась (${e.message}) — использую сохранённый инвайт")
@@ -655,7 +677,7 @@ class MirageClient(
             activeVkTurnInstance = this
 
             thread(name = "MirageSocksAccept", isDaemon = true) { acceptLoop(ss) }
-            thread(name = "MirageTurnStats", isDaemon = true) { turnStatsPumpLoop(eng, finalCfg, vkCfg.copy(turnYadiskToken = effectiveYadiskToken, turnYadiskPath = effectiveYadiskPath, turnAutoSyncYadisk = true)) }
+            statsThread = thread(name = "MirageTurnStats", isDaemon = true) { turnStatsPumpLoop(eng, finalCfg, vkCfg.copy(turnYadiskToken = effectiveYadiskToken, turnYadiskPath = effectiveYadiskPath, turnAutoSyncYadisk = true)) }
 
             val directDesc = if (bypassRu) "SmartDirect=ВКЛ" else "SmartDirect=ВЫКЛ"
             AppSettings.logI(
@@ -682,11 +704,14 @@ class MirageClient(
         var reconnectBackoffMs = 6_000L
         while (running.get() && vkTurnActive && turnEngine === eng) {
             try { Thread.sleep(1000L) } catch (_: InterruptedException) { break }
+            // КРИТИЧНО: повторно проверяем флаги сразу после sleep, чтобы не запускать "зомби"-реконнект после ACTION_STOP / перехода на Wi-Fi!
+            if (!running.get() || !vkTurnActive || turnEngine !== eng) break
             try {
                 val now = System.currentTimeMillis()
 
                 // Watchdog: если NAT уронил UDP-порт или Refresh дал сбой (>26с без ответа от ПК) — бесшовно переподнимаем каналы!
                 if (eng.isLinkDead(26_000L) && (now - lastReconnectAttemptMs) >= reconnectBackoffMs) {
+                    if (!running.get() || !vkTurnActive || turnEngine !== eng) break
                     lastReconnectAttemptMs = now
                     AppSettings.logW("MIRAGE", "⟳ VK-TURN: потеря связи / NAT таймаут — автопереподключение…")
                     MirageStateBus.update(
@@ -702,13 +727,17 @@ class MirageClient(
                                 vkCfg.turnYadiskToken,
                                 vkCfg.turnYadiskPath
                             )
+                            if (!running.get() || !vkTurnActive || turnEngine !== eng) break
                             nextCfg = syncedCfg.withTransportOverride(vkCfg.turnTransportOverride)
                             MirageVkPrefs.save(context, vkCfg.copy(turnInvite = syncedTok))
+                            MirageVkPrefs.markInviteSyncedNow(context)
                             AppSettings.logI("MIRAGE", "☁ VK-TURN инвайт обновлён при переподключении: ${nextCfg.host}:${nextCfg.port}")
                         } catch (e: Exception) {
+                            if (!running.get() || !vkTurnActive || turnEngine !== eng) break
                             AppSettings.logW("MIRAGE", "Я.Диск при переподключении: ${e.message}")
                         }
                     }
+                    if (!running.get() || !vkTurnActive || turnEngine !== eng) break
                     val oldEng = eng
                     try { oldEng.stop() } catch (_: Exception) {}
                     // Даём VK TURN 400мс на освобождение старой аллокации (Refresh lifetime=0), чтобы не словить 486!
@@ -728,6 +757,10 @@ class MirageClient(
                         startErr = e.message ?: e.javaClass.simpleName
                         false
                     }
+                    if (!running.get() || !vkTurnActive) {
+                        try { newEng.stop() } catch (_: Exception) {}
+                        break
+                    }
                     if (startedOk) {
                         turnEngine = newEng
                         eng = newEng
@@ -746,13 +779,15 @@ class MirageClient(
                         val errInfo = if (startErr.isNotBlank()) " ($startErr)" else ""
                         lastError = startErr
                         AppSettings.logW("MIRAGE", "✖ VK-TURN автопереподключение не удалось$errInfo — повтор через ${reconnectBackoffMs / 1000L}с")
-                        MirageStateBus.update(
-                            MirageRuntimeSnapshot(
-                                running = true,
-                                statusText = if (isQuota) "⚠ VK-TURN квота 486 — повтор через 10с…" else "⟳ VK-TURN · ожидание сети…",
-                                lastError = startErr
+                        if (running.get() && vkTurnActive) {
+                            MirageStateBus.update(
+                                MirageRuntimeSnapshot(
+                                    running = true,
+                                    statusText = if (isQuota) "⚠ VK-TURN квота 486 — повтор через 10с…" else "⟳ VK-TURN · ожидание сети…",
+                                    lastError = startErr
+                                )
                             )
-                        )
+                        }
                         continue
                     }
                 }
@@ -768,6 +803,7 @@ class MirageClient(
                 val pingTxt = if (eng.pingMs > 0L) "${eng.pingMs}мс" else "OK"
                 val stTxt = "🚀 VK-TURN (${eng.activeChannelCount()}/${eng.totalChannelCount()} ${cfg.transport.uppercase()} · $pingTxt) ↓%.2f/↑%.2f Мбит/с"
                     .format(rxMbps, txMbps)
+                if (!running.get() || !vkTurnActive || turnEngine !== eng) break
                 MirageStateBus.update(
                     MirageRuntimeSnapshot(
                         running = true,
@@ -879,6 +915,9 @@ class MirageClient(
         }
         running.set(false)
         vkTurnActive = false
+        val stTh = statsThread
+        statsThread = null
+        try { stTh?.interrupt() } catch (_: Exception) {}
         val te = turnEngine
         turnEngine = null
         try { te?.stop() } catch (_: Exception) {}

@@ -93,6 +93,7 @@ class PorivNetVkTurnTileService : TileService() {
                 try {
                     val (syncedCfg, syncedTok) = MirageTurnInviteParser.downloadFromYandexDisk(tok, path)
                     updatedVk = updatedVk.copy(turnInvite = syncedTok)
+                    MirageVkPrefs.markInviteSyncedNow(this)
                     DiagLogger.i("TILE_TURN", "☁ Инвайт обновлён перед запуском: ${syncedCfg.host}:${syncedCfg.port}")
                 } catch (e: Exception) {
                     DiagLogger.w("TILE_TURN", "Не удалось скачать инвайт с Я.Диска (${e.message}) — пробую сохранённый")
