@@ -658,6 +658,18 @@ class MainActivity : AppCompatActivity() {
             ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markOptimalDefaultsV1114cApplied(this)
             AppSettings.logI("APP", "✓ Применены оптимальные настройки по умолчанию (v11.14c: сразу в туннель, AdBlock=ВКЛ, БС-детектор=ВЫКЛ, IPv6/QUIC-отбой=ВКЛ)")
         }
+        if (!ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.hasAppliedOptimalDefaultsV1114f(this)) {
+            if (settings.vlessAutoNetworkSwitch || settings.vlessAutoDetectWhitelist) {
+                val fixed = settings.copy(
+                    vlessAutoNetworkSwitch = false,
+                    vlessAutoDetectWhitelist = false
+                )
+                settings = fixed
+                AppSettings.save(this, fixed)
+            }
+            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markOptimalDefaultsV1114fApplied(this)
+            AppSettings.logI("APP", "✓ Миграция v11.14f: отключён автоперехват БС/VLESS на LTE (приоритет VK-TURN)")
+        }
         profiles = AppSettings.loadProfiles(this)
         // Тяжёлое чтение кэшей, списков сканов и CIDR-базы вынесено в Dispatchers.IO ниже,
         // чтобы первичный кадр UI отрисовался без задержек на главном потоке.

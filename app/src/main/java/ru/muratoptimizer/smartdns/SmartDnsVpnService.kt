@@ -499,7 +499,12 @@ class SmartDnsVpnService : VpnService() {
             var cfg = currentSettings ?: AppSettings.load(this)
             val netId = WifiProfileMonitor.queryCurrentNetwork(this)
             lastHandledBgNetIdentity = netId
-            val effectiveVless = AppSettings.resolveEffectiveVlessForNetwork(this, cfg, netId.kind)
+            val vkTurnAutoMobStart = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isAutoMobileEnabled(this)
+            val effectiveVless = if (cfg.mirageEnabled || (vkTurnAutoMobStart && netId.kind == ActiveNetKind.MOBILE)) {
+                false
+            } else {
+                AppSettings.resolveEffectiveVlessForNetwork(this, cfg, netId.kind)
+            }
             if (effectiveVless != cfg.vlessEnabled) {
                 AppSettings.logI("VLESS_AUTO", "Авторежим БС при старте (${netId.displayLabel()}): vless=$effectiveVless")
                 cfg = cfg.copy(vlessEnabled = effectiveVless)
@@ -735,12 +740,12 @@ class SmartDnsVpnService : VpnService() {
             // 2. Автопереключение БС/VLESS: если активен авто-VK-TURN на мобильной сети, пропускаем проверку блокировок БС!
             val freshCfg = AppSettings.load(this)
             val vkTurnAutoMob = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isAutoMobileEnabled(this)
-            var desiredVless = if (vkTurnAutoMob && id.kind == ActiveNetKind.MOBILE) {
+            var desiredVless = if (freshCfg.mirageEnabled || (vkTurnAutoMob && id.kind == ActiveNetKind.MOBILE)) {
                 false
             } else {
                 AppSettings.resolveEffectiveVlessForNetwork(this, freshCfg, id.kind)
             }
-            if (!vkTurnAutoMob && id.kind == ActiveNetKind.MOBILE && freshCfg.vlessAutoDetectWhitelist && AppSettings.getVlessManualOverrideTransport(this).isEmpty()) {
+            if (!freshCfg.mirageEnabled && !vkTurnAutoMob && id.kind == ActiveNetKind.MOBILE && freshCfg.vlessAutoDetectWhitelist && AppSettings.getVlessManualOverrideTransport(this).isEmpty()) {
                 val wlRes = ru.muratoptimizer.smartdns.vless.WhitelistDetector.detectBlocking(this)
                 if (netChangeGeneration.get() != nGen) return
                 if (wlRes == ru.muratoptimizer.smartdns.vless.WhitelistDetector.Result.WHITELIST_DETECTED) {
@@ -810,6 +815,16 @@ class SmartDnsVpnService : VpnService() {
             // 3. На Wi-Fi проверяем часовое фоновое обновление списков БС
             if (id.kind == ActiveNetKind.WIFI || id.kind == ActiveNetKind.ETHERNET) {
                 maybeRunHourlyWifiVlessSync()
+            }
+
+            // Если Mirage VK-TURN был включён, но ранее не поднялся из-за ENETUNREACH (не было сети при старте),
+            // автоматически поднимаем его сразу после появления сети!
+            if (!needReload && id.kind != ActiveNetKind.NONE) {
+                val curMirageCheck = AppSettings.load(this)
+                if (curMirageCheck.mirageEnabled && !curMirageCheck.vlessEnabled && mirageClient == null) {
+                    AppSettings.logI("MIRAGE_AUTO", "Сеть появилась (${id.displayLabel()}) — повторно поднимаю Mirage VK-TURN")
+                    needReload = true
+                }
             }
 
             if (needReload) {

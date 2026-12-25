@@ -82,6 +82,7 @@ object MirageVkPrefs {
     private const val KEY_TURN_AUTO_MOBILE = "vk_turn_auto_mobile"
     private const val KEY_TURN_MANUAL_OVERRIDE = "vk_turn_manual_override"
     private const val KEY_OPTIMAL_DEFAULTS_V1114C = "vk_turn_optimal_defaults_v1114c"
+    private const val KEY_OPTIMAL_DEFAULTS_V1114F = "vk_turn_optimal_defaults_v1114f"
 
     fun normalizeTransport(raw: String?): String = when (raw?.trim()) {
         TRANSPORT_VK_TURN -> TRANSPORT_VK_TURN
@@ -240,5 +241,15 @@ object MirageVkPrefs {
     fun markOptimalDefaultsV1114cApplied(context: Context) {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         sp.edit().putBoolean(KEY_OPTIMAL_DEFAULTS_V1114C, true).apply()
+    }
+
+    fun hasAppliedOptimalDefaultsV1114f(context: Context): Boolean {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sp.getBoolean(KEY_OPTIMAL_DEFAULTS_V1114F, false)
+    }
+
+    fun markOptimalDefaultsV1114fApplied(context: Context) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sp.edit().putBoolean(KEY_OPTIMAL_DEFAULTS_V1114F, true).apply()
     }
 }
