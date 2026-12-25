@@ -887,14 +887,18 @@ class MainActivity : AppCompatActivity() {
                 )
                 var errMsg = ""
                 try {
-                    val (syncedCfg, syncedTok) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser
-                        .downloadFromYandexDisk(tok, path)
-                    updated = updated.copy(turnInvite = syncedTok)
+                    val devKey = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getOrCreateDeviceKey(this@MainActivity)
+                    val prefSlot = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getPreferredSlotId(this@MainActivity)
+                    val cands = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser
+                        .fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey)
+                    val top = cands.first()
+                    updated = updated.copy(turnInvite = top.token)
+                    ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.savePreferredSlotId(this@MainActivity, top.slotId)
                     ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markInviteSyncedNow(this@MainActivity)
-                    AppSettings.logI("MIRAGE", "☁ Кнопка VK-TURN: инвайт обновлён (${syncedCfg.host}:${syncedCfg.port})")
+                    AppSettings.logI("MIRAGE", "☁ Кнопка VK-TURN: пул (${top.source}) -> S${top.slotId} (${top.cfg.host}:${top.cfg.port})")
                 } catch (e: Exception) {
                     errMsg = e.message ?: e.javaClass.simpleName
-                    AppSettings.logW("MIRAGE", "Кнопка VK-TURN: Я.Диск ошибка ($errMsg) — пробую сохранённый инвайт")
+                    AppSettings.logW("MIRAGE", "Кнопка VK-TURN: Я.Диск/VK боты ошибка ($errMsg) — пробую сохранённый инвайт")
                 }
                 ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.save(this@MainActivity, updated)
                 errMsg
@@ -991,36 +995,47 @@ class MainActivity : AppCompatActivity() {
                     val path = vkCfg.turnYadiskPath.trim()
                         .ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_PATH }
 
-                    // Запоминаем текущий timestamp инвайта до отправки команды (для ping это не нужно)
+                    val devKey = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getOrCreateDeviceKey(this@MainActivity)
+                    val prefSlot = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getPreferredSlotId(this@MainActivity)
                     val prevTs = if (cmd == "ping") 0L else try {
                         ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser
-                            .downloadFromYandexDisk(tok, path).first.timestamp
+                            .fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey)
+                            .first().poolTs
                     } catch (_: Exception) { 0L }
 
-                    val cmdId = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.sendPcCommand(tok, path, cmd)
+                    val (cmdId, cmdVia) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser
+                        .sendPcCommandWithSource(tok, path, cmd, slotId = 0)
+                    AppSettings.logI("MIRAGE", "📡 Команда «$cmd» (id=$cmdId) отправлена через $cmdVia")
                     val dl = System.currentTimeMillis() + (timeoutSec * 1000L)
 
                     if (cmd == "ping") {
                         while (System.currentTimeMillis() < dl) {
                             try { Thread.sleep(2500L) } catch (_: InterruptedException) { break }
                             try {
-                                val pong = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.downloadPcPong(tok, path)
+                                val pong = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser
+                                    .downloadPcPong(tok, path, minCmdId = cmdId)
                                 if (pong != null && pong.optLong("id", 0L) >= cmdId) {
                                     val run = pong.optBoolean("bridge_running", false)
+                                    val slAlive = pong.optInt("slots_alive", if (run) 1 else 0)
+                                    val slTot = pong.optInt("slots_total", if (slAlive > 0) slAlive else 1)
                                     val ch = pong.optInt("channels", 0)
                                     val cl = pong.optInt("clients", 0)
                                     val ver = pong.optString("version", "").trim()
                                     val lastErr = pong.optString("last_error", "").trim()
+                                    val pongVia = pong.optString("_via", cmdVia).trim()
                                     val verTxt = if (ver.isNotEmpty()) "v$ver" else "не указана"
-                                    val st = if (run) "мост активен ($ch кан., клиентов: $cl)" else "мост остановлен"
+                                    val st = if (run) "слотов $slAlive/$slTot, $ch кан., клиентов: $cl" else "мост остановлен"
                                     val elapsedSec = ((System.currentTimeMillis() - startedAtMs) / 1000L).coerceAtLeast(1L)
-                                    val noticeLine = "ПК онлайн ($verTxt · $st)"
+                                    val noticeLine = "ПК онлайн ($verTxt · $st · $pongVia)"
                                     val popupBody = buildString {
                                         append("Версия ПК-моста: ").append(verTxt).append('\n')
-                                        append("Статус: ").append(if (run) "Мост активен ✓" else "Мост остановлен ✖").append('\n')
+                                        append("Статус: ").append(if (run) "Пул активен ✓" else "Мост остановлен ✖").append('\n')
                                         if (run) {
-                                            append("Каналы TURN: ").append(ch).append(" · Клиентов: ").append(cl).append('\n')
+                                            append("Слоты: ").append(slAlive).append('/').append(slTot)
+                                                .append(" · Каналов: ").append(ch)
+                                                .append(" · Клиентов: ").append(cl).append('\n')
                                         }
+                                        append("Канал связи: ").append(cmdVia).append(" → ").append(pongVia).append('\n')
                                         if (lastErr.isNotEmpty()) {
                                             append("Последняя ошибка: ").append(lastErr).append('\n')
                                         }
@@ -1034,26 +1049,32 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     if (!waitAndConnect) {
-                        return@withContext "OK:Команда «$cmd» отправлена на ПК"
+                        return@withContext "OK:Команда «$cmd» отправлена через $cmdVia"
                     }
 
                     while (System.currentTimeMillis() < dl) {
                         try { Thread.sleep(3500L) } catch (_: InterruptedException) { break }
                         try {
-                            val (cfg, freshTok) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.downloadFromYandexDisk(tok, path)
-                            val isNewer = (prevTs > 0L && cfg.timestamp > prevTs) || (prevTs == 0L && cfg.timestamp >= cmdId - 20L)
+                            val cands = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser
+                                .fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey)
+                            val top = cands.firstOrNull() ?: continue
+                            val isNewer = (prevTs > 0L && top.poolTs > prevTs) ||
+                                (prevTs == 0L && top.poolTs >= cmdId - 20L) ||
+                                (top.cfg.timestamp >= cmdId - 15L)
                             if (isNewer) {
+                                ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.savePreferredSlotId(this@MainActivity, top.slotId)
+                                ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markInviteSyncedNow(this@MainActivity)
                                 ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.save(
                                     this@MainActivity,
                                     vkCfg.copy(
                                         transport = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.TRANSPORT_VK_TURN,
-                                        turnInvite = freshTok,
+                                        turnInvite = top.token,
                                         turnYadiskToken = tok,
                                         turnYadiskPath = path,
                                         turnAutoSyncYadisk = true
                                     )
                                 )
-                                return@withContext "FRESH:${cfg.host}:${cfg.port}"
+                                return@withContext "FRESH:S${top.slotId} ${top.cfg.host}:${top.cfg.port} (${top.source})"
                             }
                         } catch (_: Exception) {}
                     }
@@ -5203,8 +5224,10 @@ class MainActivity : AppCompatActivity() {
                     java.text.SimpleDateFormat("dd.MM HH:mm:ss", Locale.US).format(java.util.Date(tsMs))
                 } catch (_: Exception) { "" }
             } else ""
+            val via = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getLastUploadedLogVia(this)
+            val viaTag = if (via.isNotEmpty()) " · $via" else ""
             val suffix = if (timeStr.isNotEmpty()) " ($timeStr)" else ""
-            tv.text = "☁ Последний лог на Я.Диске: $name$suffix"
+            tv.text = "☁ Последний лог: $name$suffix$viaTag"
             tv.setTextColor(Color.parseColor("#34D399"))
         }
     }
@@ -5252,19 +5275,24 @@ class MainActivity : AppCompatActivity() {
                         val socksPortForLog = if (ru.muratoptimizer.smartdns.mirage.MirageClient.isVkTurnRunning()) {
                             ru.muratoptimizer.smartdns.mirage.MirageClient.LOCAL_MIRAGE_SOCKS_PORT
                         } else 0
-                        cloudName = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.uploadClientLog(
+                        val (upName, upVia) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.uploadClientLogWithVia(
                             oauthToken = tok,
                             basePath = path,
                             fileName = remoteName,
                             content = finalTxt,
                             preferSocks5Port = socksPortForLog
                         )
+                        cloudName = upName
                         ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.saveLastUploadedLog(
                             this@MainActivity,
                             cloudName,
                             System.currentTimeMillis()
                         )
-                        AppSettings.logI("MIRAGE", "☁ Полный лог отправлен на Я.Диск: /PorivNet/client_logs/$cloudName")
+                        ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.saveLastUploadedLogVia(
+                            this@MainActivity,
+                            upVia
+                        )
+                        AppSettings.logI("MIRAGE", "☁ Полный лог отправлен ($upVia): $cloudName")
                     } catch (e: Exception) {
                         cloudErr = e.message ?: e.javaClass.simpleName
                         AppSettings.logW("MIRAGE", "Не удалось отправить лог на Я.Диск: $cloudErr")

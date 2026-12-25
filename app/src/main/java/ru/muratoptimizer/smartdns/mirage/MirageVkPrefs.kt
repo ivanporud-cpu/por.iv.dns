@@ -86,6 +86,9 @@ object MirageVkPrefs {
     private const val KEY_LAST_YADISK_LOG_NAME = "vk_turn_last_yadisk_log_name"
     private const val KEY_LAST_YADISK_LOG_TS = "vk_turn_last_yadisk_log_ts"
     private const val KEY_LAST_INVITE_SYNC_MS = "vk_turn_last_invite_sync_ms"
+    private const val KEY_DEVICE_KEY = "vk_turn_device_key"
+    private const val KEY_PREFERRED_SLOT_ID = "vk_turn_preferred_slot_id"
+    private const val KEY_LAST_YADISK_LOG_VIA = "vk_turn_last_yadisk_log_via"
 
     fun normalizeTransport(raw: String?): String = when (raw?.trim()) {
         TRANSPORT_VK_TURN -> TRANSPORT_VK_TURN
@@ -279,5 +282,36 @@ object MirageVkPrefs {
     fun getLastInviteSyncMs(context: Context): Long {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return sp.getLong(KEY_LAST_INVITE_SYNC_MS, 0L)
+    }
+
+    fun getOrCreateDeviceKey(context: Context): String {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val cur = sp.getString(KEY_DEVICE_KEY, "").orEmpty().trim()
+        if (cur.isNotEmpty()) return cur
+        val model = (android.os.Build.MODEL ?: "android").trim().replace(Regex("[^A-Za-z0-9_-]+"), "_")
+        val rnd = java.util.UUID.randomUUID().toString().replace("-", "").take(8)
+        val created = "${model}_$rnd"
+        sp.edit().putString(KEY_DEVICE_KEY, created).apply()
+        return created
+    }
+
+    fun getPreferredSlotId(context: Context): Int {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sp.getInt(KEY_PREFERRED_SLOT_ID, 0).coerceIn(0, 4)
+    }
+
+    fun savePreferredSlotId(context: Context, slotId: Int) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sp.edit().putInt(KEY_PREFERRED_SLOT_ID, slotId.coerceIn(0, 4)).apply()
+    }
+
+    fun saveLastUploadedLogVia(context: Context, via: String) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sp.edit().putString(KEY_LAST_YADISK_LOG_VIA, via.trim()).apply()
+    }
+
+    fun getLastUploadedLogVia(context: Context): String {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sp.getString(KEY_LAST_YADISK_LOG_VIA, "").orEmpty().trim()
     }
 }

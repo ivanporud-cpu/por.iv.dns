@@ -803,8 +803,11 @@ class SmartDnsVpnService : VpnService() {
                             turnAutoSyncYadisk = true
                         )
                         try {
-                            val (_, syncedTok) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.downloadFromYandexDisk(tok, path)
-                            updatedVk = updatedVk.copy(turnInvite = syncedTok)
+                            val devKey = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getOrCreateDeviceKey(this)
+                            val prefSlot = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getPreferredSlotId(this)
+                            val top = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey).first()
+                            updatedVk = updatedVk.copy(turnInvite = top.token)
+                            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.savePreferredSlotId(this, top.slotId)
                             ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markInviteSyncedNow(this)
                         } catch (e: Exception) {
                             AppSettings.logW("MIRAGE_AUTO", "Не удалось скачать инвайт с Я.Диска (${e.message}) — использую сохранённый")
