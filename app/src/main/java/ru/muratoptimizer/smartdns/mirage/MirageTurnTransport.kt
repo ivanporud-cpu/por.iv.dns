@@ -78,7 +78,8 @@ data class MiragePoolSlot(
     val ts: Long,
     val clients: Int,
     val host: String,
-    val token: String
+    val token: String,
+    val devs: List<String> = emptyList()
 )
 
 data class MiragePoolSnapshot(
@@ -124,9 +125,9 @@ object MirageTurnInviteParser {
 
     private val controlHttp: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(7, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .writeTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(7, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -332,7 +333,13 @@ object MirageTurnInviteParser {
         return emptyList()
     }
 
-    private fun vkBotUploadClientLog(bot: MirageVkBotCreds, userId: Long, safeName: String, payload: ByteArray) {
+    private fun vkBotUploadClientLog(
+        bot: MirageVkBotCreds,
+        userId: Long,
+        safeName: String,
+        payload: ByteArray,
+        isAutoLog: Boolean = false
+    ) {
         var lastErr: Exception? = null
         for (tok in bot.tokens) {
             if (tok.isBlank()) continue
@@ -372,7 +379,7 @@ object MirageTurnInviteParser {
                 val docId = docObj?.optLong("id", 0L) ?: 0L
                 require(ownerId != 0L && docId != 0L) { "VK docs.save не вернул owner_id/id" }
 
-                val metaLine = "[MRG_LOG] " + JSONObject()
+                val metaLine = (if (isAutoLog) "[MRG_AUTOLOG] " else "[MRG_LOG] ") + JSONObject()
                     .put("name", safeName)
                     .put("ts", System.currentTimeMillis() / 1000L)
                     .toString()
@@ -400,7 +407,7 @@ object MirageTurnInviteParser {
     private fun parsePoolFromYadiskProps(props: JSONObject): MiragePoolSnapshot? {
         val metaRaw = props.optString("mirage_pool_meta", "").trim()
         val slots = mutableListOf<MiragePoolSlot>()
-        for (sid in 1..4) {
+        for (sid in 1..8) {
             val sRaw = props.optString("mirage_slot_$sid", "").trim()
             if (sRaw.isEmpty()) continue
             try {
@@ -480,7 +487,7 @@ object MirageTurnInviteParser {
         for (bot in DEFAULT_VK_BOTS) {
             Thread({
                 try {
-                    val items = vkBotGetHistory(bot, DEFAULT_VK_USER_ID, count = 20)
+                    val items = vkBotGetHistory(bot, DEFAULT_VK_USER_ID, count = 40)
                     var foundAnyForBot = false
                     for (msg in items) {
                         val txt = msg.optString("text", "").trim()
@@ -492,9 +499,17 @@ object MirageTurnInviteParser {
                                 val ts = maxOf(o.optLong("ts", 0L), msgDate)
                                 val alive = o.optInt("alive", 1) != 0
                                 val tok = o.optString("tok", "").trim()
-                                if (sid in 1..4) {
+                                if (sid in 1..8) {
                                     val prev = mergedSlots[sid]
                                     if (prev == null || ts > prev.first) {
+                                        val devsList = mutableListOf<String>()
+                                        val dArr = o.optJSONArray("devs")
+                                        if (dArr != null) {
+                                            for (di in 0 until dArr.length()) {
+                                                val dn = dArr.optString(di, "").trim()
+                                                if (dn.isNotEmpty()) devsList.add(dn)
+                                            }
+                                        }
                                         val sl = if (alive && tok.startsWith("mirage-turn://")) {
                                             MiragePoolSlot(
                                                 slotId = sid,
@@ -502,7 +517,8 @@ object MirageTurnInviteParser {
                                                 ts = ts,
                                                 clients = o.optInt("cli", 0),
                                                 host = o.optString("host", ""),
-                                                token = tok
+                                                token = tok,
+                                                devs = devsList
                                             )
                                         } else null
                                         mergedSlots[sid] = ts to sl
@@ -533,7 +549,7 @@ object MirageTurnInviteParser {
                 }
             }, "MirageVkPoolFetch").apply { isDaemon = true; start() }
         }
-        try { latch.await(4500L, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+        try { latch.await(3000L, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
 
         val vkAlive = mergedSlots.values.mapNotNull { it.second }.sortedBy { it.slotId }
         if (vkAlive.isNotEmpty()) {
@@ -554,7 +570,7 @@ object MirageTurnInviteParser {
         if (oauthToken.isNotBlank()) {
             val ydSlots = mutableListOf<MiragePoolSlot>()
             var maxTs = 0L
-            for (sid in 1..4) {
+            for (sid in 1..8) {
                 try {
                     val sp = yadiskGetProperties(oauthToken, "$dirPath/s$sid") ?: continue
                     val raw = sp.optString("mirage_slot", "").trim()
@@ -565,6 +581,14 @@ object MirageTurnInviteParser {
                     if (alive && tok.startsWith("mirage-turn://")) {
                         val ts = o.optLong("ts", 0L)
                         if (ts > maxTs) maxTs = ts
+                        val devsList = mutableListOf<String>()
+                        val dArr = o.optJSONArray("devs")
+                        if (dArr != null) {
+                            for (di in 0 until dArr.length()) {
+                                val dn = dArr.optString(di, "").trim()
+                                if (dn.isNotEmpty()) devsList.add(dn)
+                            }
+                        }
                         ydSlots.add(
                             MiragePoolSlot(
                                 slotId = o.optInt("id", sid),
@@ -572,7 +596,8 @@ object MirageTurnInviteParser {
                                 ts = ts,
                                 clients = o.optInt("cli", 0),
                                 host = o.optString("host", ""),
-                                token = tok
+                                token = tok,
+                                devs = devsList
                             )
                         )
                     }
@@ -607,6 +632,13 @@ object MirageTurnInviteParser {
      * - Если свободных несколько: сначала липкий preferredSlotId, иначе стабильное распределение по deviceKey.
      * - excludeSlotId (только что упавший слот) отправляется в самый конец для мгновенного failover на соседа.
      */
+    fun deviceCrcIndex(deviceKey: String, modulo: Int): Int {
+        if (modulo <= 1) return 0
+        val crc = CRC32()
+        crc.update(deviceKey.toByteArray(Charsets.UTF_8))
+        return ((crc.value and 0x7FFFFFFFL) % modulo.toLong()).toInt()
+    }
+
     fun orderSlotsForDevice(
         pool: MiragePoolSnapshot,
         preferredSlotId: Int,
@@ -615,14 +647,20 @@ object MirageTurnInviteParser {
     ): List<MiragePoolSlot> {
         val alive = pool.slots.filter { it.alive && it.token.startsWith("mirage-turn://") }
         if (alive.size <= 1) return alive
-        val h = (deviceKey.hashCode() and 0x7FFFFFFF)
+        val myModel = (android.os.Build.MODEL ?: "").trim()
+        val spreadIdx = deviceCrcIndex(deviceKey, alive.size)
         val primary = alive.filter { it.slotId != excludeSlotId }
         val excluded = alive.filter { it.slotId == excludeSlotId }
         val sortedPrimary = primary.sortedWith(
-            compareBy<MiragePoolSlot> { it.clients > 0 }
+            compareBy<MiragePoolSlot> { s ->
+                // Если на слоте уже сидит ДРУГОЙ телефон — отодвигаем такой слот после свободных!
+                val hasOther = s.devs.any { d -> d.isNotBlank() && !d.equals(myModel, ignoreCase = true) }
+                if (hasOther) 1 else 0
+            }
+                .thenBy { it.clients > 0 }
                 .thenBy { it.clients }
                 .thenBy { if (preferredSlotId > 0 && it.slotId == preferredSlotId) 0 else 1 }
-                .thenBy { (it.slotId + h) % alive.size }
+                .thenBy { ((it.slotId - 1) + spreadIdx) % alive.size }
                 .thenBy { it.slotId }
         )
         return sortedPrimary + excluded
@@ -637,7 +675,9 @@ object MirageTurnInviteParser {
         val token: String,
         val slotId: Int,
         val source: String,
-        val poolTs: Long
+        val poolTs: Long,
+        val clients: Int = 0,
+        val devs: List<String> = emptyList()
     )
 
     fun fetchSlotCandidates(
@@ -654,7 +694,7 @@ object MirageTurnInviteParser {
             for (s in ordered) {
                 try {
                     val cfg = decodeInviteToken(s.token)
-                    out.add(SlotCandidate(cfg, s.token, s.slotId, pool.source, pool.ts))
+                    out.add(SlotCandidate(cfg, s.token, s.slotId, pool.source, pool.ts, s.clients, s.devs))
                 } catch (_: Exception) {}
             }
             if (out.isNotEmpty()) return out
@@ -670,14 +710,18 @@ object MirageTurnInviteParser {
         oauthToken: String,
         basePath: String,
         cmd: String,
-        slotId: Int = 0
+        slotId: Int = 0,
+        deviceName: String = "",
+        deviceKey: String = ""
     ): Pair<Long, String> {
         val dirPath = extractDirPath(basePath)
-        val cmdId = System.currentTimeMillis() / 1000L
+        val cmdId = System.currentTimeMillis()
         val cmdObj = JSONObject()
             .put("id", cmdId)
             .put("cmd", cmd.trim().lowercase())
             .put("slot", slotId)
+        if (deviceName.isNotBlank()) cmdObj.put("dev", deviceName.take(24))
+        if (deviceKey.isNotBlank()) cmdObj.put("dev_key", deviceKey.take(36))
         val cmdJson = cmdObj.toString()
 
         val errors = mutableListOf<String>()
@@ -714,6 +758,24 @@ object MirageTurnInviteParser {
 
     fun sendPcCommand(oauthToken: String, basePath: String, cmd: String): Long {
         return sendPcCommandWithSource(oauthToken, basePath, cmd, 0).first
+    }
+
+    /** Быстрый запрос свободного слота у ПК-моста (для автоподнятия S2..S5 или пробуждения после 3-мин простоя). */
+    fun requestNewSlotFromPc(
+        oauthToken: String,
+        basePath: String,
+        failedSlotId: Int,
+        deviceName: String,
+        deviceKey: String
+    ): Pair<Long, String> {
+        return sendPcCommandWithSource(
+            oauthToken = oauthToken,
+            basePath = basePath,
+            cmd = "need_slot",
+            slotId = failedSlotId,
+            deviceName = deviceName,
+            deviceKey = deviceKey
+        )
     }
 
     fun downloadPcPong(oauthToken: String, basePath: String, minCmdId: Long = 0L): JSONObject? {
@@ -792,34 +854,77 @@ object MirageTurnInviteParser {
 
     // ==================== ВЫГРУЗКА ЛОГОВ (Я.ДИСК SOCKS5 / ПРЯМО -> VK БОТ #1 -> VK БОТ #2) ====================
 
+    private fun rotateYadiskLogsPerDevice(http: OkHttpClient, authHdr: String, logsDir: String, devicePrefix: String, maxKeep: Int = 5) {
+        try {
+            val encDir = URLEncoder.encode(logsDir, "UTF-8").replace("+", "%20")
+            val fields = URLEncoder.encode("_embedded.items.name,_embedded.items.path,_embedded.items.modified,_embedded.items.type", "UTF-8")
+            val req = Request.Builder()
+                .url("https://cloud-api.yandex.net/v1/disk/resources?path=$encDir&limit=100&sort=-modified&fields=$fields")
+                .get()
+                .header("Authorization", authHdr)
+                .header("Accept", "application/json")
+                .build()
+            val body = http.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) return
+                r.body?.string().orEmpty()
+            }
+            val items = JSONObject(body).optJSONObject("_embedded")?.optJSONArray("items") ?: return
+            val mine = mutableListOf<Pair<String, String>>()
+            for (i in 0 until items.length()) {
+                val it = items.optJSONObject(i) ?: continue
+                if (it.optString("type") != "file") continue
+                val n = it.optString("name", "")
+                val p = it.optString("path", "").removePrefix("disk:")
+                if (n.startsWith(devicePrefix) && p.isNotBlank()) {
+                    mine.add(n to p)
+                }
+            }
+            if (mine.size <= maxKeep) return
+            for ((_, delPath) in mine.drop(maxKeep)) {
+                try {
+                    val encDel = URLEncoder.encode(delPath, "UTF-8").replace("+", "%20")
+                    val dReq = Request.Builder()
+                        .url("https://cloud-api.yandex.net/v1/disk/resources?path=$encDel&permanently=true")
+                        .delete()
+                        .header("Authorization", authHdr)
+                        .build()
+                    http.newCall(dReq).execute().use { it.code }
+                } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+    }
+
     fun uploadClientLogWithVia(
         oauthToken: String,
         basePath: String,
         fileName: String,
         content: String,
-        preferSocks5Port: Int = 0
+        preferSocks5Port: Int = 0,
+        isAutoLog: Boolean = false
     ): Pair<String, String> {
         val dirPath = extractDirPath(basePath)
-        val logsDir = "$dirPath/client_logs"
+        val logsDir = if (isAutoLog) "$dirPath/client_autologs" else "$dirPath/client_logs"
         val safeName = fileName.trim()
             .replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .ifBlank { "porivnet_log_${System.currentTimeMillis() / 1000L}.txt" }
+            .ifBlank { "${if (isAutoLog) "auto" else "porivnet"}_log_${System.currentTimeMillis() / 1000L}.txt" }
         val remotePath = "$logsDir/$safeName"
         val payload = content.toByteArray(Charsets.UTF_8)
+        val devPrefix = Regex("^((?:porivnet|auto)_[A-Za-z0-9_-]+?)_\d{8}_\d{6}").find(safeName)?.groupValues?.getOrNull(1)
+            ?: safeName.substringBefore("_20")
         val errors = mutableListOf<String>()
 
         // 1. Через активный туннель VK-TURN (SOCKS5 :1097) на Я.Диск
         if (oauthToken.isNotBlank() && preferSocks5Port > 0 && MirageClient.isVkTurnRunning()) {
             try {
                 val authHdr = normalizeAuthHeader(oauthToken)
-                uploadClientLogViaSocks5(preferSocks5Port, authHdr, dirPath, logsDir, remotePath, payload)
+                uploadClientLogViaSocks5(preferSocks5Port, authHdr, dirPath, logsDir, remotePath, payload, devPrefix)
                 return safeName to "Я.Диск (туннель)"
             } catch (e: Exception) {
                 errors.add("Я.Диск SOCKS5: ${e.message ?: e.javaClass.simpleName}")
             }
         }
 
-        // 2. Прямая загрузка на Я.Диск (быстрые таймауты 8с/12с, чтобы на LTE быстро уйти на VK-бота)
+        // 2. Прямая загрузка на Я.Диск
         if (oauthToken.isNotBlank()) {
             try {
                 val authHdr = normalizeAuthHeader(oauthToken)
@@ -844,6 +949,7 @@ object MirageTurnInviteParser {
                 controlHttp.newCall(req2).execute().use { r2 ->
                     if (!r2.isSuccessful) throw IllegalStateException("Я.Диск PUT HTTP ${r2.code}")
                 }
+                rotateYadiskLogsPerDevice(controlHttp, authHdr, logsDir, devPrefix, maxKeep = 5)
                 return safeName to "Я.Диск"
             } catch (e: Exception) {
                 errors.add("Я.Диск: ${e.message ?: e.javaClass.simpleName}")
@@ -853,7 +959,7 @@ object MirageTurnInviteParser {
         // 3. Автоматический фолбэк: выгрузка документа через VK Бот #1 -> VK Бот #2
         for (bot in DEFAULT_VK_BOTS) {
             try {
-                vkBotUploadClientLog(bot, DEFAULT_VK_USER_ID, safeName, payload)
+                vkBotUploadClientLog(bot, DEFAULT_VK_USER_ID, safeName, payload, isAutoLog = isAutoLog)
                 return safeName to bot.name
             } catch (e: Exception) {
                 errors.add("${bot.name}: ${e.message ?: e.javaClass.simpleName}")
@@ -879,7 +985,8 @@ object MirageTurnInviteParser {
         dirPath: String,
         logsDir: String,
         remotePath: String,
-        payload: ByteArray
+        payload: ByteArray,
+        devPrefix: String = ""
     ) {
         val fakeDns = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> {
@@ -927,6 +1034,9 @@ object MirageTurnInviteParser {
                 .build()
             http.newCall(reqPut).execute().use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("Я.Диск PUT(SOCKS5) HTTP ${resp.code}")
+            }
+            if (devPrefix.isNotBlank()) {
+                rotateYadiskLogsPerDevice(http, authHdr, logsDir, devPrefix, maxKeep = 5)
             }
         } finally {
             try { http.dispatcher.executorService.shutdown() } catch (_: Exception) {}
@@ -1893,7 +2003,9 @@ class MirageArqStream(
         return true
     }
 
-    fun closeLocal(notify: Boolean) {
+    fun closeLocal(notify: Boolean,
+    private val deviceKey: String = ""
+) {
         val wasClosed = lock.withLock {
             val prev = closed
             closed = true
@@ -2115,9 +2227,11 @@ class MirageTurnEngine(
 
     private fun sendHelloOnChannel(chIdx: Int) {
         val rawModel = (android.os.Build.MODEL ?: "Android").trim()
-            .replace(Regex("[\r\n\t]+"), " ")
-            .take(24)
-        val nameBytes = rawModel.toByteArray(Charsets.UTF_8)
+            .replace(Regex("[\r\n\t|]+"), " ")
+            .take(22)
+        val cleanKey = deviceKey.trim().replace("|", "_").take(32)
+        val idPayload = if (cleanKey.isNotEmpty()) "$rawModel|$cleanKey" else rawModel
+        val nameBytes = idPayload.toByteArray(Charsets.UTF_8)
         val pl = ByteArray(10 + nameBytes.size)
         System.arraycopy(sessionId, 0, pl, 0, 8)
         pl[8] = chIdx.toByte()

@@ -85,6 +85,7 @@ class SmartDnsVpnService : VpnService() {
     private var heartbeatRunnable: Runnable? = null
 
     private val running = AtomicBoolean(false)
+    @Volatile private var vkTurnWifiStandbyMode: Boolean = false
     private val vpnGeneration = AtomicInteger(0)
     private val netChangeGeneration = AtomicInteger(0)
     private val writeLock = Any()
@@ -142,8 +143,24 @@ class SmartDnsVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_SYNC_INDEPENDENT -> {
+                startForegroundSafe()
+                val reqGen = vpnGeneration.incrementAndGet()
+                vpnWorkExecutor.execute {
+                    try {
+                        if (vpnGeneration.get() != reqGen) return@execute
+                        evaluateAndApplyIndependentState(reqGen, reason = "toggle")
+                    } catch (t: Throwable) {
+                        AppSettings.logE("VPN", "Ошибка ACTION_SYNC_INDEPENDENT: ${t.message}")
+                    }
+                }
+                return START_STICKY
+            }
             ACTION_STOP -> {
                 AppSettings.logI("VPN", "Команда ACTION_STOP")
+                ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setMainPorivNetWanted(this, false)
+                ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setVkTurnArmed(this, false)
+                vkTurnWifiStandbyMode = false
                 abortInFlightStart()
                 vpnWorkExecutor.execute {
                     try {
@@ -277,7 +294,7 @@ class SmartDnsVpnService : VpnService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Удерживаем VPN-сервис в фоне даже при смахивании PorivNet из списка недавних (Android / HiOS)
-        if (running.get() || VpnStateBus.isRunning()) {
+        if (running.get() || VpnStateBus.isRunning() || vkTurnWifiStandbyMode) {
             AppSettings.logI("VPN", "onTaskRemoved: удерживаю активный туннель в фоне")
             try { updateNotification() } catch (_: Exception) {}
         }
@@ -482,6 +499,159 @@ class SmartDnsVpnService : VpnService() {
     /**
      * Всегда выполняется строго на vpnWorkExecutor (сериализовано с stopVpnInternal).
      */
+    /** Прямая проверка транспорта через ConnectivityManager (без геолокации, SSID и привязки к профилям!). */
+    private fun querySimpleTransportNoLocation(): ActiveNetKind {
+        return try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return ActiveNetKind.NONE
+            val activeNet = cm.activeNetwork
+            val activeCaps = if (activeNet != null) cm.getNetworkCapabilities(activeNet) else null
+            if (activeCaps != null && !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return ActiveNetKind.WIFI
+                if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return ActiveNetKind.ETHERNET
+                if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return ActiveNetKind.MOBILE
+            }
+            var hasWifi = false
+            var hasEth = false
+            var hasCell = false
+            for (net in cm.allNetworks) {
+                val c = cm.getNetworkCapabilities(net) ?: continue
+                if (c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                if (!c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                if (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) hasWifi = true
+                if (c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) hasEth = true
+                if (c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) hasCell = true
+            }
+            when {
+                hasWifi -> ActiveNetKind.WIFI
+                hasEth -> ActiveNetKind.ETHERNET
+                hasCell -> ActiveNetKind.MOBILE
+                else -> ActiveNetKind.NONE
+            }
+        } catch (_: Exception) {
+            ActiveNetKind.NONE
+        }
+    }
+
+    /**
+     * Независимый автомат двух рубильников:
+     * - vkTurnArmed (кнопка/плитка VK-TURN): на мобильной сети (или при forceWifi) включает VK-TURN; дома на Wi-Fi уходит в нативный Wi-Fi!
+     * - mainPorivNetWanted (основная кнопка PorivNet): включает/выключает обычный PorivNet (SmartDNS+DPIOff/VLESS) независимо от VK-TURN!
+     */
+    private fun evaluateAndApplyIndependentState(gen: Int, reason: String) {
+        if (vpnGeneration.get() != gen) return
+        val vkArmed = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnArmed(this)
+        val mainWanted = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isMainPorivNetWanted(this)
+        val forceWifi = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnForceWifi(this)
+        val kind = querySimpleTransportNoLocation()
+        val onWifi = (kind == ActiveNetKind.WIFI || kind == ActiveNetKind.ETHERNET)
+        val onMobile = (kind == ActiveNetKind.MOBILE)
+
+        AppSettings.logI("VPN", "Автомат режимов ($reason): vkArmed=$vkArmed, mainWanted=$mainWanted, forceWifi=$forceWifi, net=$kind")
+
+        if (vkArmed && (onMobile || forceWifi || (kind == ActiveNetKind.NONE && !mainWanted))) {
+            // Запускаем Mirage VK-TURN (независимо от того, включён ли основной PorivNet!)
+            vkTurnWifiStandbyMode = false
+            val cur = AppSettings.load(this)
+            val vkCfg = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.load(this)
+            val tok = vkCfg.turnYadiskToken.trim().ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_TOKEN }
+            val path = vkCfg.turnYadiskPath.trim().ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_PATH }
+            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.save(
+                this,
+                vkCfg.copy(
+                    transport = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.TRANSPORT_VK_TURN,
+                    turnYadiskToken = tok,
+                    turnYadiskPath = path,
+                    turnAutoSyncYadisk = true
+                )
+            )
+            val next = cur.copy(mirageEnabled = true, vlessEnabled = false)
+            currentSettings = next
+            AppSettings.save(this, next)
+            if (running.get() && mirageClient != null && activeTunnelFingerprint == next.tunnelFingerprint()) {
+                updateNotification()
+                PorivNetVkTurnTileService.requestTileRefresh(this)
+                SmartDnsTileService.requestTileRefresh(this)
+                return
+            }
+            startVpnInternal(gen)
+            return
+        }
+
+        if (vkArmed && onWifi && !forceWifi) {
+            if (mainWanted) {
+                // Дома на Wi-Fi + включён основной PorivNet -> работает обычный SmartDNS + DPIOff, VK-TURN наготове!
+                vkTurnWifiStandbyMode = false
+                val cur = AppSettings.load(this)
+                val next = cur.copy(mirageEnabled = false)
+                currentSettings = next
+                AppSettings.save(this, next)
+                ru.muratoptimizer.smartdns.mirage.MirageStateBus.update(
+                    ru.muratoptimizer.smartdns.mirage.MirageRuntimeSnapshot(
+                        running = false,
+                        statusText = "🏠 Дома Wi-Fi (включится сам на LTE)",
+                        wifiStandby = true
+                    )
+                )
+                if (running.get() && mirageClient == null && activeTunnelFingerprint == next.tunnelFingerprint()) {
+                    updateNotification()
+                    PorivNetVkTurnTileService.requestTileRefresh(this)
+                    SmartDnsTileService.requestTileRefresh(this)
+                    return
+                }
+                startVpnInternal(gen)
+            } else {
+                // Дома на Wi-Fi + основной PorivNet выключен -> полностью закрываем TUN, домашний Wi-Fi работает нативно, сервис ждёт LTE!
+                enterVkTurnWifiStandby()
+            }
+            return
+        }
+
+        // vkArmed == false
+        vkTurnWifiStandbyMode = false
+        if (mainWanted) {
+            val cur = AppSettings.load(this)
+            val next = cur.copy(mirageEnabled = false)
+            currentSettings = next
+            AppSettings.save(this, next)
+            if (running.get() && mirageClient == null && activeTunnelFingerprint == next.tunnelFingerprint()) {
+                updateNotification()
+                PorivNetVkTurnTileService.requestTileRefresh(this)
+                SmartDnsTileService.requestTileRefresh(this)
+                return
+            }
+            startVpnInternal(gen)
+        } else {
+            ru.muratoptimizer.smartdns.mirage.MirageStateBus.update(
+                ru.muratoptimizer.smartdns.mirage.MirageRuntimeSnapshot(running = false, statusText = "Выключен", wifiStandby = false)
+            )
+            stopVpnInternal(stopServiceSelf = true)
+        }
+    }
+
+    private fun enterVkTurnWifiStandby() {
+        AppSettings.logI("MIRAGE_AUTO", "🏠 Дома Wi-Fi: закрываю TUN (Wi-Fi работает нативно), VK-TURN в дежурном ожидании LTE")
+        stopVpnInternal(stopServiceSelf = false, preserveTelegramRelay = false, bumpGen = false)
+        vkTurnWifiStandbyMode = true
+        val cur = AppSettings.load(this).copy(mirageEnabled = false)
+        currentSettings = cur
+        AppSettings.save(this, cur)
+        VpnStateBus.setRunning(false)
+        ru.muratoptimizer.smartdns.mirage.MirageStateBus.update(
+            ru.muratoptimizer.smartdns.mirage.MirageRuntimeSnapshot(
+                running = false,
+                statusText = "🏠 Дома Wi-Fi (автостарт при выходе на LTE)",
+                activeSlotId = 0,
+                waitingForPc = false,
+                wifiStandby = true
+            )
+        )
+        startForegroundSafe()
+        registerWakeAndNetworkWatchers()
+        SmartDnsTileService.requestTileRefresh(this)
+        PorivNetVkTurnTileService.requestTileRefresh(this)
+        PorivNetWidgetProvider.requestUpdateAll(this)
+    }
+
     private fun startVpnInternal(gen: Int) {
         try {
             if (vpnGeneration.get() != gen) return
@@ -662,9 +832,11 @@ class SmartDnsVpnService : VpnService() {
     }
 
     private fun scheduleDebouncedBackgroundNetworkChange(reason: String, overrideDelayMs: Long = -1L) {
-        if (!running.get() && !VpnStateBus.isRunning()) return
+        val vkArmedNow = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnArmed(this)
+        if (!running.get() && !VpnStateBus.isRunning() && !vkTurnWifiStandbyMode && !vkArmedNow) return
         val delayMs = when {
             overrideDelayMs > 0L -> overrideDelayMs
+            vkArmedNow -> 1_200L
             reason == "NETWORK_LOST" -> 4_500L
             else -> 3_200L
         }
@@ -683,8 +855,27 @@ class SmartDnsVpnService : VpnService() {
     }
 
     private fun applySettledBackgroundNetworkChange(reason: String, nGen: Int) {
-        if ((!running.get() && !VpnStateBus.isRunning()) || netChangeGeneration.get() != nGen) return
+        val vkArmedNow = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnArmed(this)
+        if ((!running.get() && !VpnStateBus.isRunning() && !vkTurnWifiStandbyMode && !vkArmedNow) || netChangeGeneration.get() != nGen) return
         try {
+            if (vkArmedNow) {
+                val simpleKind = querySimpleTransportNoLocation()
+                val forceWifi = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnForceWifi(this)
+                val wantMirageNow = (simpleKind == ActiveNetKind.MOBILE) || forceWifi
+                val isMirageActiveNow = running.get() && mirageClient != null
+                if ((wantMirageNow && !isMirageActiveNow) || (!wantMirageNow && (isMirageActiveNow || (!vkTurnWifiStandbyMode && !ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isMainPorivNetWanted(this))))) {
+                    val reqGen = vpnGeneration.incrementAndGet()
+                    vpnWorkExecutor.execute {
+                        if (vpnGeneration.get() == reqGen) {
+                            evaluateAndApplyIndependentState(reqGen, reason = "net:$simpleKind")
+                        }
+                    }
+                    return
+                }
+                if (vkTurnWifiStandbyMode && simpleKind != ActiveNetKind.MOBILE) {
+                    return
+                }
+            }
             val id = WifiProfileMonitor.queryCurrentNetwork(this, latestBgWifiCaps)
             if (id.kind != ActiveNetKind.WIFI) {
                 latestBgWifiCaps = null
@@ -1763,7 +1954,11 @@ class SmartDnsVpnService : VpnService() {
 
         val cfg = currentSettings ?: AppSettings.load(this)
         val vlessFallbackActive = cfg.vlessEnabled && vlessEngine == null
-        val engineTitle = if (vlessFallbackActive) "DPIOff (VLESS: нет живых)" else cfg.activeEngineSummary()
+        val engineTitle = when {
+            vkTurnWifiStandbyMode -> "VK-TURN · Авто (дома Wi-Fi)"
+            vlessFallbackActive -> "DPIOff (VLESS: нет живых)"
+            else -> cfg.activeEngineSummary()
+        }
         val wlTag = if (cfg.useAppWhitelist) " · Белый список (${cfg.whitelistedApps.size})" else ""
         val sub = if (cfg.vlessEnabled && !vlessFallbackActive) {
             val vs = VlessStateBus.snapshot
@@ -1804,6 +1999,7 @@ class SmartDnsVpnService : VpnService() {
         }
 
         const val ACTION_START = "ru.muratoptimizer.smartdns.START"
+        const val ACTION_SYNC_INDEPENDENT = "ru.muratoptimizer.smartdns.SYNC_INDEPENDENT"
         const val ACTION_STOP = "ru.muratoptimizer.smartdns.STOP"
         const val ACTION_RELOAD = "ru.muratoptimizer.smartdns.RELOAD"
         const val ACTION_CLEAR_CACHE = "ru.muratoptimizer.smartdns.CLEAR_CACHE"
@@ -1828,6 +2024,15 @@ class SmartDnsVpnService : VpnService() {
 
         fun startService(context: Context) {
             val i = Intent(context, SmartDnsVpnService::class.java).setAction(ACTION_START)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(i)
+            } else {
+                context.startService(i)
+            }
+        }
+
+        fun syncIndependentState(context: Context) {
+            val i = Intent(context, SmartDnsVpnService::class.java).setAction(ACTION_SYNC_INDEPENDENT)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(i)
             } else {

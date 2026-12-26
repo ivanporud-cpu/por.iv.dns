@@ -90,6 +90,9 @@ object MirageVkPrefs {
     private const val KEY_PREFERRED_SLOT_ID = "vk_turn_preferred_slot_id"
     private const val KEY_LAST_YADISK_LOG_VIA = "vk_turn_last_yadisk_log_via"
     private const val KEY_CACHED_POOL_SLOTS = "vk_turn_cached_pool_slots_json"
+    private const val KEY_VK_TURN_ARMED = "vk_turn_armed_independent_v1117"
+    private const val KEY_MAIN_PORIVNET_WANTED = "main_porivnet_wanted_v1117"
+    private const val KEY_VK_TURN_FORCE_WIFI = "vk_turn_force_wifi_v1117"
 
     fun normalizeTransport(raw: String?): String = when (raw?.trim()) {
         TRANSPORT_VK_TURN -> TRANSPORT_VK_TURN
@@ -298,12 +301,12 @@ object MirageVkPrefs {
 
     fun getPreferredSlotId(context: Context): Int {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return sp.getInt(KEY_PREFERRED_SLOT_ID, 0).coerceIn(0, 4)
+        return sp.getInt(KEY_PREFERRED_SLOT_ID, 0).coerceIn(0, 8)
     }
 
     fun savePreferredSlotId(context: Context, slotId: Int) {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        sp.edit().putInt(KEY_PREFERRED_SLOT_ID, slotId.coerceIn(0, 4)).apply()
+        sp.edit().putInt(KEY_PREFERRED_SLOT_ID, slotId.coerceIn(0, 8)).apply()
     }
 
     fun saveLastUploadedLogVia(context: Context, via: String) {
@@ -353,5 +356,35 @@ object MirageVkPrefs {
             }
         } catch (_: Exception) {}
         return out
+    }
+
+    fun isVkTurnArmed(context: Context): Boolean {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sp.getBoolean(KEY_VK_TURN_ARMED, false)
+    }
+
+    fun setVkTurnArmed(context: Context, armed: Boolean) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sp.edit().putBoolean(KEY_VK_TURN_ARMED, armed).apply()
+    }
+
+    fun isMainPorivNetWanted(context: Context): Boolean {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sp.getBoolean(KEY_MAIN_PORIVNET_WANTED, false)
+    }
+
+    fun setMainPorivNetWanted(context: Context, wanted: Boolean) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sp.edit().putBoolean(KEY_MAIN_PORIVNET_WANTED, wanted).apply()
+    }
+
+    fun isVkTurnForceWifi(context: Context): Boolean {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sp.getBoolean(KEY_VK_TURN_FORCE_WIFI, false)
+    }
+
+    fun setVkTurnForceWifi(context: Context, force: Boolean) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sp.edit().putBoolean(KEY_VK_TURN_FORCE_WIFI, force).apply()
     }
 }
