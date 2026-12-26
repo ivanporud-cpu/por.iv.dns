@@ -1620,7 +1620,7 @@ class SmartDnsVpnService : VpnService() {
             host = targetProxyHost,
             port = targetProxyPort,
             dnsRedirectPort = actualDnsPort,
-            blockQuic = if (useMirageDisk) false else cfg.blockIpv6OnSmartDns,
+            blockQuic = if (useMirageDisk) true else cfg.blockIpv6OnSmartDns,
             tgRelayPort = if (useVlessXray) 0 else activeTgRelayPort,
             tunFd = dupFd,
             skipByeDpi = useVlessXray || useMirageDisk,

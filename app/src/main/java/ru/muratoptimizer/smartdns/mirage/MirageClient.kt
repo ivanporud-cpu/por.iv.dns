@@ -172,13 +172,8 @@ class MirageClient(
             "appsflyersdk.com",
             "datadoghq.com",
             "hightouch-events.com",
-            "adtrafficquality.google",
-            "doubleclick.net",
-            "googlesyndication.com",
-            "googleadservices.com",
             "onetrust.com",
             "cookielaw.org",
-            "app-measurement.com",
             "mixpanel.com",
             "appcenter.ms"
         )
@@ -1156,6 +1151,7 @@ class MirageClient(
                 if (openLogCount.get() <= 15) {
                     AppSettings.logW("MIRAGE", "✖ VK-TURN OPEN таймаут/отказ: $host:$port (sid=${st.streamId})")
                 }
+                try { sock.setSoLinger(true, 0) } catch (_: Exception) {}
                 return
             }
             if (openLogCount.get() <= 10) {
@@ -1392,7 +1388,7 @@ class MirageClient(
         out.write(0xC0); out.write(0x0C)
         out.write(0x00); out.write(0x01)
         out.write(0x00); out.write(0x01)
-        out.write(0x00); out.write(0x00); out.write(0x00); out.write(0x1E)
+        out.write(0x00); out.write(0x00); out.write(0x01); out.write(0x2C)
         out.write(0x00); out.write(0x04)
         out.write(ipBytes)
         return out.toByteArray()
@@ -1559,15 +1555,9 @@ class MirageClient(
 
                         if (dstPort == 443 || dstPort == 853) {
                             if (vkTurnActive) {
-                                val socksHdr = data.copyOfRange(0, hdrEnd)
-                                val quicPayload = data.copyOfRange(hdrEnd, len)
-                                val vn = buildQuicVersionNegotiation(quicPayload)
-                                if (vn != null) {
-                                    sendSocksUdpReply(udp, udpSendLock, clientAddr, clientPort, socksHdr, vn)
-                                    val qc = quicRejectedCount.incrementAndGet()
-                                    if (qc <= 5L || qc == 25L) {
-                                        AppSettings.logI("MIRAGE", "⚡ QUIC (UDP:$dstPort) отбит Version Negotiation (#$qc) -> мгновенный TCP")
-                                    }
+                                val qc = quicRejectedCount.incrementAndGet()
+                                if (qc == 1L || qc == 25L) {
+                                    AppSettings.logI("MIRAGE", "⚡ QUIC (UDP:$dstPort) заблокирован (#$qc) -> переход на TCP")
                                 }
                             }
                             continue
@@ -1864,6 +1854,7 @@ class MirageClient(
 
             if (blockTrackers && isJunkTrackerHost(effectiveHost)) {
                 blockedTrackersCount.incrementAndGet()
+                try { sock.setSoLinger(true, 0) } catch (_: Exception) {}
                 sock.close()
                 return
             }
