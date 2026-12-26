@@ -52,6 +52,7 @@ class PorivNetVkTurnTileService : TileService() {
             MirageVkPrefs.setVkTurnArmed(this, false)
             syncTile(activeOverride = false, subtitleOverride = "Выключен")
             SmartDnsVpnService.syncIndependentState(this)
+            SmartDnsTileService.requestTileRefresh(this)
             PorivNetWidgetProvider.requestUpdateAll(this)
             return
         }
@@ -77,6 +78,7 @@ class PorivNetVkTurnTileService : TileService() {
         syncTile(activeOverride = true, subtitleOverride = "Активация…")
         mainHandler.post {
             SmartDnsVpnService.syncIndependentState(this)
+            SmartDnsTileService.requestTileRefresh(this)
             PorivNetWidgetProvider.requestUpdateAll(this)
         }
     }

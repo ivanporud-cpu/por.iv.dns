@@ -10,11 +10,17 @@ import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import ru.muratoptimizer.smartdns.mirage.MirageRuntimeSnapshot
+import ru.muratoptimizer.smartdns.mirage.MirageStateBus
+import ru.muratoptimizer.smartdns.mirage.MirageVkPrefs
 
 class SmartDnsTileService : TileService() {
 
-    private val stateListener: (VpnRuntimeSnapshot) -> Unit = { snap ->
-        syncTile(activeOverride = snap.running)
+    private val stateListener: (VpnRuntimeSnapshot) -> Unit = {
+        syncTile()
+    }
+    private val mirageListener: (MirageRuntimeSnapshot) -> Unit = {
+        syncTile()
     }
 
     override fun onTileAdded() {
@@ -31,26 +37,35 @@ class SmartDnsTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         VpnStateBus.addListener(stateListener)
+        MirageStateBus.addListener(mirageListener)
         syncTile()
     }
 
     override fun onStopListening() {
         VpnStateBus.removeListener(stateListener)
+        MirageStateBus.removeListener(mirageListener)
         super.onStopListening()
     }
 
     override fun onClick() {
         super.onClick()
-        if (VpnStateBus.isRunning()) {
-            DiagLogger.i("TILE", "Выключение PorivNet из шторки")
-            syncTile(activeOverride = false, subtitleOverride = "Выключаю…")
-            SmartDnsVpnService.stopService(this)
+        val currentlyWanted = MirageVkPrefs.isMainPorivNetWanted(this)
+        if (currentlyWanted) {
+            DiagLogger.i("TILE", "Выключение основного PorivNet из шторки (независимо от VK-TURN)")
+            MirageVkPrefs.setMainPorivNetWanted(this, false)
+            syncTile(activeOverride = false, subtitleOverride = "Выключен")
+            SmartDnsVpnService.syncIndependentState(this)
+            PorivNetVkTurnTileService.requestTileRefresh(this)
+            PorivNetWidgetProvider.requestUpdateAll(this)
         } else {
             val prep = try { VpnService.prepare(this) } catch (_: Exception) { null }
             if (prep == null) {
-                DiagLogger.i("TILE", "Включение PorivNet из шторки")
+                DiagLogger.i("TILE", "Включение основного PorivNet из шторки (независимо от VK-TURN)")
+                MirageVkPrefs.setMainPorivNetWanted(this, true)
                 syncTile(activeOverride = true, subtitleOverride = "Включаю…")
-                SmartDnsVpnService.startService(this)
+                SmartDnsVpnService.syncIndependentState(this)
+                PorivNetVkTurnTileService.requestTileRefresh(this)
+                PorivNetWidgetProvider.requestUpdateAll(this)
             } else {
                 val open = Intent(this, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -69,15 +84,19 @@ class SmartDnsTileService : TileService() {
 
     private fun syncTile(activeOverride: Boolean? = null, subtitleOverride: String? = null) {
         val tile = qsTile ?: return
-        val active = activeOverride ?: VpnStateBus.isRunning()
-        tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        val mainWanted = activeOverride ?: MirageVkPrefs.isMainPorivNetWanted(this)
+        val vpnRunning = VpnStateBus.isRunning()
+        val cfg = AppSettings.load(this)
+        val vkRunningNow = vpnRunning && cfg.mirageEnabled && !cfg.vlessEnabled
+        tile.state = if (mainWanted) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = "PorivNet"
         tile.icon = Icon.createWithResource(this, R.drawable.ic_tile_smartdns)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = subtitleOverride ?: if (active) {
-                AppSettings.load(this).activeEngineSummary()
-            } else {
-                "Выключен"
+            tile.subtitle = subtitleOverride ?: when {
+                !mainWanted -> "Выключен"
+                vkRunningNow -> "Вкл · на LTE активен VK-TURN"
+                vpnRunning -> cfg.activeEngineSummary()
+                else -> "Включён"
             }
         }
         try { tile.updateTile() } catch (_: Exception) {}

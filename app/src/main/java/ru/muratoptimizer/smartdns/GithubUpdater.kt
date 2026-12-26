@@ -4,11 +4,17 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import androidx.core.content.FileProvider
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
+import ru.muratoptimizer.smartdns.mirage.MirageClient
 import java.io.File
 import java.io.FileOutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
 data class ReleaseInfo(
@@ -45,6 +51,34 @@ object GithubUpdater {
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
+
+    private val vkTurnClient: OkHttpClient = OkHttpClient.Builder()
+        .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", MirageClient.LOCAL_MIRAGE_SOCKS_PORT)))
+        .dns(object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                val fake = MirageClient.allocateFakeIpForHost(hostname)
+                if (fake != null) return listOf(fake)
+                return Dns.SYSTEM.lookup(hostname)
+            }
+        })
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    private fun executeRequest(req: Request, label: String): Response {
+        if (MirageClient.isVkTurnRunning()) {
+            DiagLogger.i("UPD", "$label через VK-TURN (SOCKS5 127.0.0.1:${MirageClient.LOCAL_MIRAGE_SOCKS_PORT})")
+            try {
+                return vkTurnClient.newCall(req).execute()
+            } catch (exc: Exception) {
+                DiagLogger.w("UPD", "VK-TURN для $label не ответил (${exc.message}) — пробую напрямую")
+            }
+        }
+        return client.newCall(req).execute()
+    }
 
     fun normalizeRepo(raw: String?): String {
         var s = (raw ?: "").trim()
@@ -104,7 +138,7 @@ object GithubUpdater {
             .build()
 
         return try {
-            client.newCall(req).execute().use { resp ->
+            executeRequest(req, "проверка GitHub").use { resp ->
                 if (resp.code == 404) {
                     DiagLogger.w("UPD", "Релизы не найдены (HTTP 404) в $repo")
                     return UpdateCheckResult(
@@ -227,7 +261,7 @@ object GithubUpdater {
             .build()
 
         return try {
-            client.newCall(req).execute().use { resp ->
+            executeRequest(req, "загрузка APK").use { resp ->
                 if (!resp.isSuccessful) {
                     return null to "Ошибка загрузки APK (HTTP ${resp.code})"
                 }

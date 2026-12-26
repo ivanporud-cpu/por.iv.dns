@@ -154,6 +154,12 @@ class MainActivity : AppCompatActivity() {
     private var btnPowerVkTurn: FrameLayout? = null
     private var tvPowerVkTurnTitle: TextView? = null
     private var tvPowerVkTurnSub: TextView? = null
+    private var btnHomePcReharvest: TextView? = null
+    private var btnHomePcHardReset: TextView? = null
+    private var btnHomePcRestart: TextView? = null
+    private var btnHomePcPing: TextView? = null
+    private var btnHomePcUploadLog: TextView? = null
+    private var btnHomeVkForceWifi: TextView? = null
     private var vkTurnStarting = false
     private lateinit var viewPowerShimmer: CatafoteWaveView
     private lateinit var tvPowerTitle: TextView
@@ -290,10 +296,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun renderVkTurnForceWifiButton() {
+        val forceWifi = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnForceWifi(this)
+        btnHomeVkForceWifi?.apply {
+            text = if (forceWifi) "📶 Wi-Fi: Туннель" else "📶 Wi-Fi: Авто"
+            setBackgroundResource(if (forceWifi) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
+            setTextColor(Color.parseColor(if (forceWifi) "#38BDF8" else "#34D399"))
+        }
+    }
+
     private fun renderVkTurnPowerButton(
         vpnRunning: Boolean,
         mSnap: ru.muratoptimizer.smartdns.mirage.MirageRuntimeSnapshot = ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot
     ) {
+        renderVkTurnForceWifiButton()
         val vkArmed = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnArmed(this)
         val vkRunning = vpnRunning && settings.mirageEnabled && !settings.vlessEnabled
         val isOn = vkArmed || vkRunning
@@ -1313,6 +1329,14 @@ class MainActivity : AppCompatActivity() {
         btnPowerVkTurn = findViewById(R.id.btnPowerVkTurn)
         tvPowerVkTurnTitle = findViewById(R.id.tvPowerVkTurnTitle)
         tvPowerVkTurnSub = findViewById(R.id.tvPowerVkTurnSub)
+        btnHomePcReharvest = findViewById(R.id.btnHomePcReharvest)
+        btnHomePcHardReset = findViewById(R.id.btnHomePcHardReset)
+        btnHomePcRestart = findViewById(R.id.btnHomePcRestart)
+        btnHomePcPing = findViewById(R.id.btnHomePcPing)
+        btnHomePcUploadLog = findViewById(R.id.btnHomePcUploadLog)
+        btnHomeVkForceWifi = findViewById(R.id.btnHomeVkForceWifi)
+        tabBtnVless.visibility = View.GONE
+        findViewById<View>(R.id.cardHomeVlessQuick)?.visibility = View.GONE
         viewPowerShimmer = findViewById(R.id.viewPowerShimmer)
         viewPowerShimmer.isPowerButton = true
         viewPowerShimmer.cornerRadiusDp = 20f
@@ -1869,7 +1893,7 @@ class MainActivity : AppCompatActivity() {
             if (activeTabIndex == 6) {
                 selectTab(lastNonSettingsTab, animated = true)
             } else {
-                lastNonSettingsTab = activeTabIndex.coerceIn(0, 5)
+                lastNonSettingsTab = if (activeTabIndex == 5) 0 else activeTabIndex.coerceIn(0, 4)
                 selectTab(6, animated = true)
             }
         }
@@ -1984,10 +2008,41 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnPowerVkTurn?.setOnClickListener { toggleVkTurnQuickStart() }
-        btnPowerVkTurn?.setOnLongClickListener {
-            showVkTurnRemoteDialog()
-            true
+        btnHomePcReharvest?.setOnClickListener {
+            sendPcRemoteCommand("reharvest", waitAndConnect = true, timeoutSec = 55)
         }
+        btnHomePcHardReset?.setOnClickListener {
+            sendPcRemoteCommand("hard_reset", waitAndConnect = true, timeoutSec = 75)
+        }
+        btnHomePcRestart?.setOnClickListener {
+            sendPcRemoteCommand("restart", waitAndConnect = true, timeoutSec = 45)
+        }
+        btnHomePcPing?.setOnClickListener {
+            sendPcRemoteCommand("ping", waitAndConnect = false, timeoutSec = 22)
+        }
+        btnHomePcUploadLog?.setOnClickListener {
+            val btn = btnHomePcUploadLog ?: btnUploadLogYadisk ?: btnDownloadLog
+            exportReport(
+                isFullDiagLog = true,
+                triggerBtn = btn,
+                origLabel = "☁ Лог Я.Диск",
+                cloudOnlyPrompt = true
+            )
+        }
+        btnHomeVkForceWifi?.setOnClickListener {
+            val next = !ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnForceWifi(this)
+            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setVkTurnForceWifi(this, next)
+            renderVkTurnForceWifiButton()
+            Toast.makeText(
+                this,
+                if (next) "VK-TURN разрешён также и на Wi-Fi" else "Дома Wi-Fi работает нативно, VK-TURN только на LTE",
+                Toast.LENGTH_SHORT
+            ).show()
+            if (ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnArmed(this)) {
+                SmartDnsVpnService.syncIndependentState(this)
+            }
+        }
+        renderVkTurnForceWifiButton()
         btnHomeVlessToggle.setOnClickListener { toggleVlessMode() }
         btnHomeVlessNext.setOnClickListener {
             if (!VpnStateBus.isRunning() || !settings.vlessEnabled) {
@@ -2467,8 +2522,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun selectTab(idx: Int, animated: Boolean = true) {
-        val target = idx.coerceIn(0, 6)
-        if (target in 0..5) {
+        var target = idx.coerceIn(0, 6)
+        if (target == 5) {
+            target = if (activeTabIndex >= 6) 4 else 6
+        }
+        if (target in 0..4) {
             lastNonSettingsTab = target
         }
         activeTabIndex = target
@@ -2478,12 +2536,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onPagerPageChanged(idx: Int) {
-        val target = idx.coerceIn(0, 6)
-        if (target in 0..5) {
-            lastNonSettingsTab = target
+        val raw = idx.coerceIn(0, 6)
+        if (raw == 5) {
+            val skip = if (activeTabIndex >= 6) 4 else 6
+            selectTab(skip, animated = false)
+            return
         }
-        activeTabIndex = target
-        updateTabIndicators(target)
+        if (raw in 0..4) {
+            lastNonSettingsTab = raw
+        }
+        activeTabIndex = raw
+        updateTabIndicators(raw)
         syncHomeTabActiveState()
     }
 

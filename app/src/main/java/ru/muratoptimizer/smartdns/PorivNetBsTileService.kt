@@ -75,7 +75,7 @@ class PorivNetBsTileService : TileService() {
         val tile = qsTile ?: return
         val cfg = AppSettings.load(this)
         val vlessOn = vlessOverride ?: cfg.vlessEnabled
-        val running = VpnStateBus.isRunning()
+        val running = VpnStateBus.isRunning() && cfg.vlessEnabled
         val snap = VlessStateBus.snapshot
 
         tile.label = "PorivNet · БС"
