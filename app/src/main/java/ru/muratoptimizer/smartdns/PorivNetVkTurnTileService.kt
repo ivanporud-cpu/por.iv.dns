@@ -91,10 +91,13 @@ class PorivNetVkTurnTileService : TileService() {
                     turnAutoSyncYadisk = true
                 )
                 try {
-                    val (syncedCfg, syncedTok) = MirageTurnInviteParser.downloadFromYandexDisk(tok, path)
-                    updatedVk = updatedVk.copy(turnInvite = syncedTok)
+                    val devKey = MirageVkPrefs.getOrCreateDeviceKey(this)
+                    val prefSlot = MirageVkPrefs.getPreferredSlotId(this)
+                    val top = MirageTurnInviteParser.fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey).first()
+                    updatedVk = updatedVk.copy(turnInvite = top.token)
+                    MirageVkPrefs.savePreferredSlotId(this, top.slotId)
                     MirageVkPrefs.markInviteSyncedNow(this)
-                    DiagLogger.i("TILE_TURN", "☁ Инвайт обновлён перед запуском: ${syncedCfg.host}:${syncedCfg.port}")
+                    DiagLogger.i("TILE_TURN", "☁ Пул (${top.source}) -> S${top.slotId}: ${top.cfg.host}:${top.cfg.port}")
                 } catch (e: Exception) {
                     DiagLogger.w("TILE_TURN", "Не удалось скачать инвайт с Я.Диска (${e.message}) — пробую сохранённый")
                 }

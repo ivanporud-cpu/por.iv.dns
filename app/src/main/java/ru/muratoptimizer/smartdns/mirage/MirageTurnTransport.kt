@@ -1,6 +1,9 @@
 package ru.muratoptimizer.smartdns.mirage
 
 import android.util.Base64
+import okhttp3.FormBody
+import okhttp3.MultipartBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -69,7 +72,66 @@ data class MirageTurnInviteConfig(
     }
 }
 
+data class MiragePoolSlot(
+    val slotId: Int,
+    val alive: Boolean,
+    val ts: Long,
+    val clients: Int,
+    val host: String,
+    val token: String
+)
+
+data class MiragePoolSnapshot(
+    val ts: Long,
+    val version: String,
+    val slotsTotal: Int,
+    val slotsAlive: Int,
+    val slots: List<MiragePoolSlot>,
+    val source: String
+)
+
+data class MirageVkBotCreds(
+    val name: String,
+    val groupId: Long,
+    val tokens: List<String>
+)
+
 object MirageTurnInviteParser {
+
+    const val DEFAULT_VK_USER_ID = 196344871L
+    private const val VK_API_VERSION = "5.199"
+    private val VK_API_HOSTS = listOf("https://api.vk.ru/method", "https://api.vk.com/method")
+
+    // Зашитые VK-боты для мгновенного автофолбэка команд, пула слотов, Ping и выгрузки логов при сбое Я.Диска.
+    // Для группы #1 на телефоне основным стоит второй токен (чтобы ПК и телефон не делили один токен), первым — резерв.
+    val DEFAULT_VK_BOTS: List<MirageVkBotCreds> = listOf(
+        MirageVkBotCreds(
+            name = "VK Бот #1",
+            groupId = 244405883L,
+            tokens = listOf(
+                "vk1.a.eMY8ij1AfeJpn5raNVHMf4JSY8AHE4MWSBoRhpZFqADqa1kp8O5l1bFCxuhQWhtKiEVExlB8HsaSSPKCwWmiUiUXCiHmsEwKI-a2Tcl5DTKy3ISNrSzK7YxVXZ3Cl7qULW-_GgVaWF3m1l5ySqctgHtMYhDn97OKhZVNIzyDxZSE1dSs-vMG8lTphM4CG0UEZQWbREAuRGhm7Aj1mkHJcQ",
+                "vk1.a.H-6B7h8q4NUkaRp4VRXsQc5aRt4C9IYuzujksc642YkPUlwASqwKJeUvPXxXdvY9eG1k8T-yMNCb4Ie2V6H413oCUyDzPfIuqzX5BZRVwDdbBIzjThoEcqJEhP5ue6bh-ZVfipNZKx4daqkGPcpT5tlkzOwOIj9gVG--1A-UlVZIujRW9uOopWXMEJC_3SJWYZEUm4cdlbvdtNfFFVv9wA"
+            )
+        ),
+        MirageVkBotCreds(
+            name = "VK Бот #2",
+            groupId = 0L,
+            tokens = listOf(
+                "vk1.a.t1eOQTUpltDEQ_vePhiRzmQTv7EFnWXZHWwHjOMuoohG8wf55x8IBumDcYxKK0BPlGOS845FjWFR0OmujcxTE-shxabxIBOGe1fWi2g7VIB4aMisPXznsv2w4bNTxXeQ78096RSOZPZ7PJKXMP2qAvEzvj9lNt4mqaFQmRcO-YjqMb6P6KB0_-iZ2rvAyaYRr_2O6WBt9PjuZ0Jdoezl8A"
+            )
+        )
+    )
+
+    private val controlHttp: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(7, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    private val vkRng = SecureRandom()
 
     fun decodeInviteToken(token: String): MirageTurnInviteConfig {
         var s = token.trim()
@@ -112,80 +174,593 @@ object MirageTurnInviteParser {
                 relays.add(item.substring(0, idx) to item.substring(idx + 1).toInt())
             }
         }
-        val pace = obj.optDouble("pace", 2.25)
+        val pace = obj.optDouble("pace", 3.8)
         val ts = obj.optLong("ts", 0L)
         require(relays.isNotEmpty()) { "В инвайте нет адресов Relay ПК" }
         return MirageTurnInviteConfig(host, port, tr, user, pass, pskBytes, relays, pace, ts)
     }
 
-    fun sendPcCommand(oauthToken: String, basePath: String, cmd: String): Long {
-        val tok = oauthToken.trim()
-        require(tok.isNotEmpty()) { "Не указан OAuth-токен Яндекс Диска" }
-        val authHdr = if (tok.lowercase().startsWith("oauth ")) tok else "OAuth $tok"
+    // ==================== ЯНДЕКС ДИСК CLOUD-API (custom_properties — работает на LTE без uploader*!) ====================
+
+    private fun extractDirPath(basePath: String): String {
         val cleanBase = basePath.trim().ifEmpty { "/PorivNet/mirage_turn.json" }
         val normBase = if (cleanBase.startsWith("/")) cleanBase else "/$cleanBase"
-        val dirPath = if (normBase.trim('/').contains("/")) normBase.substringBeforeLast("/") else "/PorivNet"
-        val cmdPath = "$dirPath/mirage_cmd.json"
+        return if (normBase.trim('/').contains("/")) normBase.substringBeforeLast("/") else "/PorivNet"
+    }
 
-        // На всякий случай создаём папку /PorivNet (409 = уже существует — игнорируем)
+    private fun normalizeAuthHeader(oauthToken: String): String {
+        val tok = oauthToken.trim()
+        return if (tok.lowercase().startsWith("oauth ")) tok else "OAuth $tok"
+    }
+
+    private fun yadiskEnsureFolder(authHdr: String, folderPath: String) {
         try {
-            val encDir = URLEncoder.encode(dirPath, "UTF-8").replace("+", "%20")
-            val cDir = (URL("https://cloud-api.yandex.net/v1/disk/resources?path=$encDir").openConnection() as HttpURLConnection).apply {
-                requestMethod = "PUT"
-                connectTimeout = 5000
-                readTimeout = 5000
-                setRequestProperty("Authorization", authHdr)
-            }
-            cDir.responseCode
-            cDir.disconnect()
+            val enc = URLEncoder.encode(folderPath, "UTF-8").replace("+", "%20")
+            val req = Request.Builder()
+                .url("https://cloud-api.yandex.net/v1/disk/resources?path=$enc")
+                .put(ByteArray(0).toRequestBody(null))
+                .header("Authorization", authHdr)
+                .build()
+            controlHttp.newCall(req).execute().use { it.code }
         } catch (_: Exception) {}
+    }
 
-        val encPath = URLEncoder.encode(cmdPath, "UTF-8").replace("+", "%20")
-        val metaUrl = "https://cloud-api.yandex.net/v1/disk/resources/upload?path=$encPath&overwrite=true"
-        val c1 = (URL(metaUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 8000
-            readTimeout = 8000
-            setRequestProperty("Authorization", authHdr)
+    private fun yadiskGetProperties(oauthToken: String, dirPath: String): JSONObject? {
+        val tok = oauthToken.trim()
+        if (tok.isEmpty()) return null
+        val authHdr = normalizeAuthHeader(tok)
+        val enc = URLEncoder.encode(dirPath, "UTF-8").replace("+", "%20")
+        val req = Request.Builder()
+            .url("https://cloud-api.yandex.net/v1/disk/resources?path=$enc&fields=custom_properties")
+            .get()
+            .header("Authorization", authHdr)
+            .header("Accept", "application/json")
+            .header("Cache-Control", "no-cache, no-store, max-age=0")
+            .header("Pragma", "no-cache")
+            .build()
+        controlHttp.newCall(req).execute().use { resp ->
+            if (resp.code == 404) return null
+            if (!resp.isSuccessful) throw IllegalStateException("Я.Диск GET props HTTP ${resp.code}")
+            val body = resp.body?.string().orEmpty()
+            if (body.isBlank()) return null
+            return JSONObject(body).optJSONObject("custom_properties")
         }
-        val code1 = c1.responseCode
-        val body1 = (if (code1 in 200..299) c1.inputStream else c1.errorStream)
-            ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-        c1.disconnect()
-        if (code1 !in 200..299) {
-            throw IllegalStateException("Яндекс Диск upload HTTP $code1")
-        }
-        val href = JSONObject(body1).optString("href", "")
-        require(href.isNotBlank()) { "Яндекс Диск не вернул ссылку загрузки" }
+    }
 
-        val cmdId = System.currentTimeMillis() / 1000L
-        val payload = JSONObject()
-            .put("id", cmdId)
-            .put("cmd", cmd.trim().lowercase())
-            .toString()
-            .toByteArray(Charsets.UTF_8)
+    private fun yadiskPatchProperties(oauthToken: String, dirPath: String, props: JSONObject) {
+        val tok = oauthToken.trim()
+        require(tok.isNotEmpty()) { "Не указан OAuth-токен Яндекс Диска" }
+        val authHdr = normalizeAuthHeader(tok)
+        yadiskEnsureFolder(authHdr, dirPath)
+        val enc = URLEncoder.encode(dirPath, "UTF-8").replace("+", "%20")
+        val payload = JSONObject().put("custom_properties", props).toString()
+        val req = Request.Builder()
+            .url("https://cloud-api.yandex.net/v1/disk/resources?path=$enc")
+            .patch(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .header("Authorization", authHdr)
+            .header("Accept", "application/json")
+            .build()
+        controlHttp.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Я.Диск PATCH props HTTP ${resp.code}")
+            }
+        }
+    }
 
-        val c2 = (URL(href).openConnection() as HttpURLConnection).apply {
-            requestMethod = "PUT"
-            doOutput = true
-            connectTimeout = 8000
-            readTimeout = 8000
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setFixedLengthStreamingMode(payload.size)
+    // ==================== VK БОТ API (api.vk.ru -> api.vk.com фолбэк) ====================
+
+    private fun vkApiCall(token: String, method: String, params: Map<String, String>): JSONObject {
+        val tok = token.trim()
+        require(tok.isNotEmpty()) { "Пустой токен VK-бота" }
+        val fb = FormBody.Builder()
+        for ((k, v) in params) fb.add(k, v)
+        fb.add("access_token", tok)
+        fb.add("v", VK_API_VERSION)
+        val body = fb.build()
+        var lastErr: Exception? = null
+        for (base in VK_API_HOSTS) {
+            try {
+                val req = Request.Builder()
+                    .url("$base/$method")
+                    .post(body)
+                    .header("Accept", "application/json")
+                    .build()
+                controlHttp.newCall(req).execute().use { resp ->
+                    val txt = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("VK HTTP ${resp.code}")
+                    }
+                    val root = JSONObject(txt)
+                    val errObj = root.optJSONObject("error")
+                    if (errObj != null) {
+                        val ec = errObj.optInt("error_code", 0)
+                        val em = errObj.optString("error_msg", "vk_err")
+                        throw IllegalStateException("VK API $method [$ec]: $em")
+                    }
+                    return root
+                }
+            } catch (e: Exception) {
+                lastErr = e
+                if (e.message?.startsWith("VK API ") == true) throw e
+            }
         }
-        c2.outputStream.use { it.write(payload) }
-        val code2 = c2.responseCode
-        c2.disconnect()
-        if (code2 !in 200..299) {
-            throw IllegalStateException("Ошибка записи команды на Я.Диск (HTTP $code2)")
+        throw lastErr ?: IllegalStateException("VK API $method failed")
+    }
+
+    private fun vkBotSendMessage(bot: MirageVkBotCreds, userId: Long, text: String, attachment: String = "") {
+        var lastErr: Exception? = null
+        val rid = (vkRng.nextInt(1_999_999_999) + 1).toString()
+        for (tok in bot.tokens) {
+            if (tok.isBlank()) continue
+            try {
+                val params = linkedMapOf(
+                    "peer_id" to userId.toString(),
+                    "random_id" to rid,
+                    "message" to text.take(4090)
+                )
+                if (attachment.isNotBlank()) params["attachment"] = attachment
+                vkApiCall(tok, "messages.send", params)
+                return
+            } catch (e: Exception) {
+                lastErr = e
+            }
         }
-        return cmdId
+        throw lastErr ?: IllegalStateException("${bot.name}: нет рабочего токена")
+    }
+
+    private fun vkBotGetHistory(bot: MirageVkBotCreds, userId: Long, count: Int = 20): List<JSONObject> {
+        var lastErr: Exception? = null
+        for (tok in bot.tokens) {
+            if (tok.isBlank()) continue
+            try {
+                val root = vkApiCall(
+                    tok,
+                    "messages.getHistory",
+                    mapOf("peer_id" to userId.toString(), "count" to count.coerceIn(1, 50).toString())
+                )
+                val items = root.optJSONObject("response")?.optJSONArray("items") ?: return emptyList()
+                val out = ArrayList<JSONObject>(items.length())
+                for (i in 0 until items.length()) {
+                    items.optJSONObject(i)?.let { out.add(it) }
+                }
+                return out
+            } catch (e: Exception) {
+                lastErr = e
+            }
+        }
+        if (lastErr != null) throw lastErr
+        return emptyList()
+    }
+
+    private fun vkBotUploadClientLog(bot: MirageVkBotCreds, userId: Long, safeName: String, payload: ByteArray) {
+        var lastErr: Exception? = null
+        for (tok in bot.tokens) {
+            if (tok.isBlank()) continue
+            try {
+                val upMeta = vkApiCall(
+                    tok,
+                    "docs.getMessagesUploadServer",
+                    mapOf("type" to "doc", "peer_id" to userId.toString())
+                )
+                val uploadUrl = upMeta.optJSONObject("response")?.optString("upload_url", "").orEmpty()
+                require(uploadUrl.isNotBlank()) { "VK docs.getMessagesUploadServer: пустой upload_url" }
+
+                val mpBody = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart(
+                        "file",
+                        safeName,
+                        payload.toRequestBody("text/plain; charset=utf-8".toMediaType())
+                    )
+                    .build()
+                val upReq = Request.Builder().url(uploadUrl).post(mpBody).build()
+                val uploadedFileField = controlHttp.newCall(upReq).execute().use { resp ->
+                    val txt = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) throw IllegalStateException("VK doc upload HTTP ${resp.code}")
+                    JSONObject(txt).optString("file", "")
+                }
+                require(uploadedFileField.isNotBlank()) { "VK doc upload: пустое поле file" }
+
+                val saveRoot = vkApiCall(
+                    tok,
+                    "docs.save",
+                    mapOf("file" to uploadedFileField, "title" to safeName)
+                )
+                val saveResp = saveRoot.optJSONObject("response")
+                val docObj = saveResp?.optJSONObject("doc") ?: saveResp
+                val ownerId = docObj?.optLong("owner_id", 0L) ?: 0L
+                val docId = docObj?.optLong("id", 0L) ?: 0L
+                require(ownerId != 0L && docId != 0L) { "VK docs.save не вернул owner_id/id" }
+
+                val metaLine = "[MRG_LOG] " + JSONObject()
+                    .put("name", safeName)
+                    .put("ts", System.currentTimeMillis() / 1000L)
+                    .toString()
+                val rid = (vkRng.nextInt(1_999_999_999) + 1).toString()
+                vkApiCall(
+                    tok,
+                    "messages.send",
+                    mapOf(
+                        "peer_id" to userId.toString(),
+                        "random_id" to rid,
+                        "message" to metaLine,
+                        "attachment" to "doc${ownerId}_${docId}"
+                    )
+                )
+                return
+            } catch (e: Exception) {
+                lastErr = e
+            }
+        }
+        throw lastErr ?: IllegalStateException("${bot.name}: не удалось выгрузить лог")
+    }
+
+    // ==================== ПУЛ СЛОТОВ (Я.ДИСК API -> VK БОТ #1 -> VK БОТ #2) ====================
+
+    private fun parsePoolFromYadiskProps(props: JSONObject): MiragePoolSnapshot? {
+        val metaRaw = props.optString("mirage_pool_meta", "").trim()
+        val slots = mutableListOf<MiragePoolSlot>()
+        for (sid in 1..4) {
+            val sRaw = props.optString("mirage_slot_$sid", "").trim()
+            if (sRaw.isEmpty()) continue
+            try {
+                val o = JSONObject(sRaw)
+                val tok = o.optString("tok", "").trim()
+                val alive = o.optInt("alive", 1) != 0
+                if (alive && tok.startsWith("mirage-turn://")) {
+                    slots.add(
+                        MiragePoolSlot(
+                            slotId = o.optInt("id", sid),
+                            alive = true,
+                            ts = o.optLong("ts", 0L),
+                            clients = o.optInt("cli", 0),
+                            host = o.optString("host", ""),
+                            token = tok
+                        )
+                    )
+                }
+            } catch (_: Exception) {}
+        }
+        if (slots.isEmpty()) return null
+        val meta = try { if (metaRaw.isNotEmpty()) JSONObject(metaRaw) else null } catch (_: Exception) { null }
+        val maxTs = maxOf(meta?.optLong("ts", 0L) ?: 0L, slots.maxOfOrNull { it.ts } ?: 0L)
+        return MiragePoolSnapshot(
+            ts = maxTs,
+            version = meta?.optString("ver", "6.0").orEmpty().ifBlank { "6.0" },
+            slotsTotal = meta?.optInt("slots_total", slots.size) ?: slots.size,
+            slotsAlive = slots.size,
+            slots = slots.sortedBy { it.slotId },
+            source = "Я.Диск API"
+        )
+    }
+
+    private fun parsePoolFromJson(obj: JSONObject, source: String): MiragePoolSnapshot? {
+        val arr = obj.optJSONArray("slots") ?: return null
+        val slots = mutableListOf<MiragePoolSlot>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val tok = o.optString("tok", "").trim()
+            val alive = o.optInt("alive", 1) != 0
+            if (alive && tok.startsWith("mirage-turn://")) {
+                slots.add(
+                    MiragePoolSlot(
+                        slotId = o.optInt("id", i + 1),
+                        alive = true,
+                        ts = o.optLong("ts", 0L),
+                        clients = o.optInt("cli", 0),
+                        host = o.optString("host", ""),
+                        token = tok
+                    )
+                )
+            }
+        }
+        if (slots.isEmpty()) return null
+        val maxTs = maxOf(obj.optLong("ts", 0L), slots.maxOfOrNull { it.ts } ?: 0L)
+        return MiragePoolSnapshot(
+            ts = maxTs,
+            version = obj.optString("ver", "6.0").ifBlank { "6.0" },
+            slotsTotal = obj.optInt("slots_total", slots.size),
+            slotsAlive = slots.size,
+            slots = slots.sortedBy { it.slotId },
+            source = source
+        )
     }
 
     /**
-     * Загружает текстовый диагностический лог клиента на Яндекс Диск в папку <dir>/client_logs/<fileName>.
-     * Возвращает имя загруженного файла.
+     * Загружает актуальный пул слотов:
+     * 1) Яндекс Диск custom_properties на cloud-api.yandex.net (работает по LTE без uploader/downloader),
+     * 2) При ошибке или пустом ответе — автоматически VK Бот #1 -> VK Бот #2.
      */
+    fun downloadPool(oauthToken: String, basePath: String): MiragePoolSnapshot? {
+        val dirPath = extractDirPath(basePath)
+        if (oauthToken.isNotBlank()) {
+            try {
+                val props = yadiskGetProperties(oauthToken, dirPath)
+                if (props != null) {
+                    val ydPool = parsePoolFromYadiskProps(props)
+                    if (ydPool != null && ydPool.slots.isNotEmpty()) {
+                        return ydPool
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        // Автофолбэк на VK Бот #1 -> VK Бот #2
+        for (bot in DEFAULT_VK_BOTS) {
+            try {
+                val items = vkBotGetHistory(bot, DEFAULT_VK_USER_ID, count = 20)
+                for (msg in items) {
+                    val txt = msg.optString("text", "").trim()
+                    if (!txt.startsWith("[MRG_POOL]")) continue
+                    val jsonPart = txt.removePrefix("[MRG_POOL]").trim()
+                    val parsed = try {
+                        parsePoolFromJson(JSONObject(jsonPart), bot.name)
+                    } catch (_: Exception) { null }
+                    if (parsed != null && parsed.slots.isNotEmpty()) {
+                        return parsed
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return null
+    }
+
+    /**
+     * Умная сортировка живых слотов для конкретного телефона:
+     * - Свободные слоты (clients == 0) всегда в приоритете, чтобы 2 телефона разошлись по разным слотам!
+     * - Если свободных несколько: сначала липкий preferredSlotId, иначе стабильное распределение по deviceKey.
+     * - excludeSlotId (только что упавший слот) отправляется в самый конец для мгновенного failover на соседа.
+     */
+    fun orderSlotsForDevice(
+        pool: MiragePoolSnapshot,
+        preferredSlotId: Int,
+        deviceKey: String,
+        excludeSlotId: Int = 0
+    ): List<MiragePoolSlot> {
+        val alive = pool.slots.filter { it.alive && it.token.startsWith("mirage-turn://") }
+        if (alive.size <= 1) return alive
+        val h = (deviceKey.hashCode() and 0x7FFFFFFF)
+        val primary = alive.filter { it.slotId != excludeSlotId }
+        val excluded = alive.filter { it.slotId == excludeSlotId }
+        val sortedPrimary = primary.sortedWith(
+            compareBy<MiragePoolSlot> { it.clients > 0 }
+                .thenBy { it.clients }
+                .thenBy { if (preferredSlotId > 0 && it.slotId == preferredSlotId) 0 else 1 }
+                .thenBy { (it.slotId + h) % alive.size }
+                .thenBy { it.slotId }
+        )
+        return sortedPrimary + excluded
+    }
+
+    /**
+     * Скачивает пул (Я.Диск API -> VK Бот #1 -> VK Бот #2 -> legacy mirage_turn.json)
+     * и возвращает упорядоченный список кандидатов (cfg, token, slotId, source).
+     */
+    data class SlotCandidate(
+        val cfg: MirageTurnInviteConfig,
+        val token: String,
+        val slotId: Int,
+        val source: String,
+        val poolTs: Long
+    )
+
+    fun fetchSlotCandidates(
+        oauthToken: String,
+        basePath: String,
+        preferredSlotId: Int = 0,
+        deviceKey: String = android.os.Build.MODEL ?: "android",
+        excludeSlotId: Int = 0
+    ): List<SlotCandidate> {
+        val pool = downloadPool(oauthToken, basePath)
+        if (pool != null && pool.slots.isNotEmpty()) {
+            val ordered = orderSlotsForDevice(pool, preferredSlotId, deviceKey, excludeSlotId)
+            val out = mutableListOf<SlotCandidate>()
+            for (s in ordered) {
+                try {
+                    val cfg = decodeInviteToken(s.token)
+                    out.add(SlotCandidate(cfg, s.token, s.slotId, pool.source, pool.ts))
+                } catch (_: Exception) {}
+            }
+            if (out.isNotEmpty()) return out
+        }
+        // Обратная совместимость со старым сервером (mirage_turn.json)
+        val (legacyCfg, legacyTok) = downloadLegacyInviteFromYandexDisk(oauthToken, basePath)
+        return listOf(SlotCandidate(legacyCfg, legacyTok, 1, "Я.Диск файл", legacyCfg.timestamp))
+    }
+
+    // ==================== КОМАНДЫ И PONG (Я.ДИСК API -> VK БОТ #1 -> VK БОТ #2) ====================
+
+    fun sendPcCommandWithSource(
+        oauthToken: String,
+        basePath: String,
+        cmd: String,
+        slotId: Int = 0
+    ): Pair<Long, String> {
+        val dirPath = extractDirPath(basePath)
+        val cmdId = System.currentTimeMillis() / 1000L
+        val cmdObj = JSONObject()
+            .put("id", cmdId)
+            .put("cmd", cmd.trim().lowercase())
+            .put("slot", slotId)
+        val cmdJson = cmdObj.toString()
+
+        val errors = mutableListOf<String>()
+
+        // 1. Яндекс Диск custom_properties на cloud-api.yandex.net (без uploader* — работает по LTE без туннеля!)
+        if (oauthToken.isNotBlank()) {
+            try {
+                yadiskPatchProperties(oauthToken, dirPath, JSONObject().put("mirage_cmd", cmdJson))
+                return cmdId to "Я.Диск API"
+            } catch (e: Exception) {
+                errors.add("Я.Диск: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+
+        // 2. Автоматический фолбэк на VK Бот #1 -> VK Бот #2
+        val vkText = "[MRG_CMD] $cmdJson"
+        for (bot in DEFAULT_VK_BOTS) {
+            try {
+                vkBotSendMessage(bot, DEFAULT_VK_USER_ID, vkText)
+                return cmdId to bot.name
+            } catch (e: Exception) {
+                errors.add("${bot.name}: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+
+        throw IllegalStateException("Не удалось отправить команду (${errors.joinToString("; ")})")
+    }
+
+    fun sendPcCommand(oauthToken: String, basePath: String, cmd: String): Long {
+        return sendPcCommandWithSource(oauthToken, basePath, cmd, 0).first
+    }
+
+    fun downloadPcPong(oauthToken: String, basePath: String, minCmdId: Long = 0L): JSONObject? {
+        val dirPath = extractDirPath(basePath)
+
+        // 1. Яндекс Диск custom_properties (cloud-api.yandex.net)
+        if (oauthToken.isNotBlank()) {
+            try {
+                val props = yadiskGetProperties(oauthToken, dirPath)
+                val rawPong = props?.optString("mirage_pong", "").orEmpty().trim()
+                if (rawPong.isNotEmpty()) {
+                    val obj = JSONObject(rawPong)
+                    if (obj.optLong("id", 0L) >= minCmdId) {
+                        obj.put("_via", "Я.Диск API")
+                        return obj
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        // 2. Автофолбэк: VK Бот #1 -> VK Бот #2
+        for (bot in DEFAULT_VK_BOTS) {
+            try {
+                val items = vkBotGetHistory(bot, DEFAULT_VK_USER_ID, count = 15)
+                for (msg in items) {
+                    val txt = msg.optString("text", "").trim()
+                    if (!txt.startsWith("[MRG_PONG]")) continue
+                    val obj = try {
+                        JSONObject(txt.removePrefix("[MRG_PONG]").trim())
+                    } catch (_: Exception) { null } ?: continue
+                    if (obj.optLong("id", 0L) >= minCmdId) {
+                        obj.put("_via", bot.name)
+                        return obj
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        // 3. Legacy mirage_pong.json (совместимость со старыми серверами v5.x)
+        if (oauthToken.isNotBlank()) {
+            try {
+                val authHdr = normalizeAuthHeader(oauthToken)
+                val pongPath = "$dirPath/mirage_pong.json"
+                val encPath = URLEncoder.encode(pongPath, "UTF-8").replace("+", "%20")
+                val metaUrl = "https://cloud-api.yandex.net/v1/disk/resources/download?path=$encPath"
+                val req1 = Request.Builder()
+                    .url(metaUrl)
+                    .get()
+                    .header("Authorization", authHdr)
+                    .header("Cache-Control", "no-cache")
+                    .build()
+                val href = controlHttp.newCall(req1).execute().use { r1 ->
+                    if (!r1.isSuccessful) "" else JSONObject(r1.body?.string().orEmpty()).optString("href", "")
+                }
+                if (href.isNotBlank()) {
+                    val req2 = Request.Builder()
+                        .url(href)
+                        .get()
+                        .header("Cache-Control", "no-cache, no-store, max-age=0")
+                        .build()
+                    val body2 = controlHttp.newCall(req2).execute().use { r2 ->
+                        if (r2.isSuccessful) r2.body?.string().orEmpty() else ""
+                    }
+                    if (body2.isNotBlank()) {
+                        val obj = JSONObject(body2)
+                        if (obj.optLong("id", 0L) >= minCmdId) {
+                            obj.put("_via", "Я.Диск файл")
+                            return obj
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return null
+    }
+
+    // ==================== ВЫГРУЗКА ЛОГОВ (Я.ДИСК SOCKS5 / ПРЯМО -> VK БОТ #1 -> VK БОТ #2) ====================
+
+    fun uploadClientLogWithVia(
+        oauthToken: String,
+        basePath: String,
+        fileName: String,
+        content: String,
+        preferSocks5Port: Int = 0
+    ): Pair<String, String> {
+        val dirPath = extractDirPath(basePath)
+        val logsDir = "$dirPath/client_logs"
+        val safeName = fileName.trim()
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .ifBlank { "porivnet_log_${System.currentTimeMillis() / 1000L}.txt" }
+        val remotePath = "$logsDir/$safeName"
+        val payload = content.toByteArray(Charsets.UTF_8)
+        val errors = mutableListOf<String>()
+
+        // 1. Через активный туннель VK-TURN (SOCKS5 :1097) на Я.Диск
+        if (oauthToken.isNotBlank() && preferSocks5Port > 0 && MirageClient.isVkTurnRunning()) {
+            try {
+                val authHdr = normalizeAuthHeader(oauthToken)
+                uploadClientLogViaSocks5(preferSocks5Port, authHdr, dirPath, logsDir, remotePath, payload)
+                return safeName to "Я.Диск (туннель)"
+            } catch (e: Exception) {
+                errors.add("Я.Диск SOCKS5: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+
+        // 2. Прямая загрузка на Я.Диск (быстрые таймауты 8с/12с, чтобы на LTE быстро уйти на VK-бота)
+        if (oauthToken.isNotBlank()) {
+            try {
+                val authHdr = normalizeAuthHeader(oauthToken)
+                yadiskEnsureFolder(authHdr, dirPath)
+                yadiskEnsureFolder(authHdr, logsDir)
+                val encPath = URLEncoder.encode(remotePath, "UTF-8").replace("+", "%20")
+                val req1 = Request.Builder()
+                    .url("https://cloud-api.yandex.net/v1/disk/resources/upload?path=$encPath&overwrite=true")
+                    .get()
+                    .header("Authorization", authHdr)
+                    .header("Accept", "application/json")
+                    .build()
+                val href = controlHttp.newCall(req1).execute().use { r1 ->
+                    if (!r1.isSuccessful) throw IllegalStateException("Я.Диск upload HTTP ${r1.code}")
+                    JSONObject(r1.body?.string().orEmpty()).optString("href", "")
+                }
+                require(href.isNotBlank()) { "Я.Диск не вернул href" }
+                val req2 = Request.Builder()
+                    .url(href)
+                    .put(payload.toRequestBody("text/plain; charset=utf-8".toMediaType()))
+                    .build()
+                controlHttp.newCall(req2).execute().use { r2 ->
+                    if (!r2.isSuccessful) throw IllegalStateException("Я.Диск PUT HTTP ${r2.code}")
+                }
+                return safeName to "Я.Диск"
+            } catch (e: Exception) {
+                errors.add("Я.Диск: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+
+        // 3. Автоматический фолбэк: выгрузка документа через VK Бот #1 -> VK Бот #2
+        for (bot in DEFAULT_VK_BOTS) {
+            try {
+                vkBotUploadClientLog(bot, DEFAULT_VK_USER_ID, safeName, payload)
+                return safeName to bot.name
+            } catch (e: Exception) {
+                errors.add("${bot.name}: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+
+        throw IllegalStateException("Не удалось отправить лог (${errors.joinToString("; ")})")
+    }
+
     fun uploadClientLog(
         oauthToken: String,
         basePath: String,
@@ -193,86 +768,9 @@ object MirageTurnInviteParser {
         content: String,
         preferSocks5Port: Int = 0
     ): String {
-        val tok = oauthToken.trim()
-        require(tok.isNotEmpty()) { "Не указан OAuth-токен Яндекс Диска" }
-        val authHdr = if (tok.lowercase().startsWith("oauth ")) tok else "OAuth $tok"
-        val cleanBase = basePath.trim().ifEmpty { "/PorivNet/mirage_turn.json" }
-        val normBase = if (cleanBase.startsWith("/")) cleanBase else "/$cleanBase"
-        val dirPath = if (normBase.trim('/').contains("/")) normBase.substringBeforeLast("/") else "/PorivNet"
-        val logsDir = "$dirPath/client_logs"
-        val safeName = fileName.trim()
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .ifBlank { "porivnet_log_${System.currentTimeMillis() / 1000L}.txt" }
-        val remotePath = "$logsDir/$safeName"
-        val payload = content.toByteArray(Charsets.UTF_8)
-
-        if (preferSocks5Port > 0 && MirageClient.isVkTurnRunning()) {
-            try {
-                uploadClientLogViaSocks5(
-                    socksPort = preferSocks5Port,
-                    authHdr = authHdr,
-                    dirPath = dirPath,
-                    logsDir = logsDir,
-                    remotePath = remotePath,
-                    payload = payload
-                )
-                return safeName
-            } catch (_: Exception) {
-                // Фолбэк на прямой канал, если локальный SOCKS5 временно недоступен
-            }
-        }
-
-        for (folder in listOf(dirPath, logsDir)) {
-            try {
-                val encDir = URLEncoder.encode(folder, "UTF-8").replace("+", "%20")
-                val cDir = (URL("https://cloud-api.yandex.net/v1/disk/resources?path=$encDir").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "PUT"
-                    connectTimeout = 6000
-                    readTimeout = 6000
-                    setRequestProperty("Authorization", authHdr)
-                }
-                cDir.responseCode
-                cDir.disconnect()
-            } catch (_: Exception) {}
-        }
-
-        val encPath = URLEncoder.encode(remotePath, "UTF-8").replace("+", "%20")
-        val metaUrl = "https://cloud-api.yandex.net/v1/disk/resources/upload?path=$encPath&overwrite=true"
-        val c1 = (URL(metaUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 10000
-            readTimeout = 10000
-            setRequestProperty("Authorization", authHdr)
-            setRequestProperty("Accept", "application/json")
-        }
-        val code1 = c1.responseCode
-        val body1 = (if (code1 in 200..299) c1.inputStream else c1.errorStream)
-            ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-        c1.disconnect()
-        if (code1 !in 200..299) {
-            throw IllegalStateException("Яндекс Диск upload HTTP $code1")
-        }
-        val href = JSONObject(body1).optString("href", "")
-        require(href.isNotBlank()) { "Яндекс Диск не вернул ссылку загрузки лога" }
-
-        val c2 = (URL(href).openConnection() as HttpURLConnection).apply {
-            requestMethod = "PUT"
-            doOutput = true
-            connectTimeout = 15000
-            readTimeout = 25000
-            setRequestProperty("Content-Type", "text/plain; charset=utf-8")
-            setFixedLengthStreamingMode(payload.size)
-        }
-        c2.outputStream.use { it.write(payload) }
-        val code2 = c2.responseCode
-        c2.disconnect()
-        if (code2 !in 200..299) {
-            throw IllegalStateException("Ошибка загрузки лога на Я.Диск (HTTP $code2)")
-        }
-        return safeName
+        return uploadClientLogWithVia(oauthToken, basePath, fileName, content, preferSocks5Port).first
     }
 
-    /** Выгрузка лога через локальный SOCKS5 Mirage (:1097) + FakeIP DNS — работает даже под жёсткими белыми списками Yota/T2! */
     private fun uploadClientLogViaSocks5(
         socksPort: Int,
         authHdr: String,
@@ -291,9 +789,9 @@ object MirageTurnInviteParser {
         val http = OkHttpClient.Builder()
             .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort)))
             .dns(fakeDns)
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
         try {
@@ -309,7 +807,6 @@ object MirageTurnInviteParser {
                     http.newCall(reqDir).execute().use { it.code }
                 } catch (_: Exception) {}
             }
-
             val encPath = URLEncoder.encode(remotePath, "UTF-8").replace("+", "%20")
             val reqMeta = Request.Builder()
                 .url("https://cloud-api.yandex.net/v1/disk/resources/upload?path=$encPath&overwrite=true")
@@ -318,22 +815,16 @@ object MirageTurnInviteParser {
                 .header("Accept", "application/json")
                 .build()
             val href = http.newCall(reqMeta).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Я.Диск upload(SOCKS5) HTTP ${resp.code}")
-                }
-                val b = resp.body?.string().orEmpty()
-                JSONObject(b).optString("href", "")
+                if (!resp.isSuccessful) throw IllegalStateException("Я.Диск upload(SOCKS5) HTTP ${resp.code}")
+                JSONObject(resp.body?.string().orEmpty()).optString("href", "")
             }
             require(href.isNotBlank()) { "Я.Диск не вернул href (SOCKS5)" }
-
             val reqPut = Request.Builder()
                 .url(href)
                 .put(payload.toRequestBody("text/plain; charset=utf-8".toMediaType()))
                 .build()
             http.newCall(reqPut).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Я.Диск PUT(SOCKS5) HTTP ${resp.code}")
-                }
+                if (!resp.isSuccessful) throw IllegalStateException("Я.Диск PUT(SOCKS5) HTTP ${resp.code}")
             }
         } finally {
             try { http.dispatcher.executorService.shutdown() } catch (_: Exception) {}
@@ -341,79 +832,38 @@ object MirageTurnInviteParser {
         }
     }
 
-    fun downloadPcPong(oauthToken: String, basePath: String): JSONObject? {
-        val tok = oauthToken.trim()
-        if (tok.isEmpty()) return null
-        val authHdr = if (tok.lowercase().startsWith("oauth ")) tok else "OAuth $tok"
-        val cleanBase = basePath.trim().ifEmpty { "/PorivNet/mirage_turn.json" }
-        val normBase = if (cleanBase.startsWith("/")) cleanBase else "/$cleanBase"
-        val dirPath = if (normBase.trim('/').contains("/")) normBase.substringBeforeLast("/") else "/PorivNet"
-        val pongPath = "$dirPath/mirage_pong.json"
-        val encPath = URLEncoder.encode(pongPath, "UTF-8").replace("+", "%20")
-        val metaUrl = "https://cloud-api.yandex.net/v1/disk/resources/download?path=$encPath"
-        val c1 = (URL(metaUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 6000
-            readTimeout = 6000
-            setRequestProperty("Authorization", authHdr)
-            setRequestProperty("Cache-Control", "no-cache")
-        }
-        val code1 = c1.responseCode
-        val body1 = (if (code1 in 200..299) c1.inputStream else c1.errorStream)
-            ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-        c1.disconnect()
-        if (code1 !in 200..299) return null
-        val href = JSONObject(body1).optString("href", "")
-        if (href.isBlank()) return null
-        val c2 = (URL(href).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 6000
-            readTimeout = 6000
-            setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
-        }
-        val code2 = c2.responseCode
-        val body2 = if (code2 in 200..299) c2.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() } else ""
-        c2.disconnect()
-        return if (body2.isNotBlank()) JSONObject(body2) else null
-    }
-
-    fun downloadFromYandexDisk(oauthToken: String, remotePath: String): Pair<MirageTurnInviteConfig, String> {
+    private fun downloadLegacyInviteFromYandexDisk(oauthToken: String, remotePath: String): Pair<MirageTurnInviteConfig, String> {
         val tok = oauthToken.trim()
         require(tok.isNotEmpty()) { "Укажите OAuth-токен Яндекс Диска" }
-        val authHdr = if (tok.lowercase().startsWith("oauth ")) tok else "OAuth $tok"
+        val authHdr = normalizeAuthHeader(tok)
         var rpath = remotePath.trim().ifEmpty { MirageVkPrefs.DEFAULT_TURN_YADISK_PATH }
         if (!rpath.startsWith("/") && !rpath.startsWith("app:/")) rpath = "/$rpath"
 
         val metaUrl = "https://cloud-api.yandex.net/v1/disk/resources/download?path=" +
             URLEncoder.encode(rpath, "UTF-8")
-        val conn1 = (URL(metaUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8000
-            readTimeout = 8000
-            useCaches = false
-            setRequestProperty("Authorization", authHdr)
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
-            setRequestProperty("Pragma", "no-cache")
+        val req1 = Request.Builder()
+            .url(metaUrl)
+            .get()
+            .header("Authorization", authHdr)
+            .header("Accept", "application/json")
+            .header("Cache-Control", "no-cache, no-store, max-age=0")
+            .header("Pragma", "no-cache")
+            .build()
+        val href = controlHttp.newCall(req1).execute().use { r1 ->
+            val b1 = r1.body?.string().orEmpty()
+            if (!r1.isSuccessful) throw IllegalStateException("Яндекс Диск HTTP ${r1.code}: $b1")
+            JSONObject(b1).getString("href")
         }
-        val code1 = conn1.responseCode
-        val body1 = (if (code1 in 200..299) conn1.inputStream else conn1.errorStream)
-            ?.bufferedReader()?.use { it.readText() }.orEmpty()
-        conn1.disconnect()
-        if (code1 !in 200..299) {
-            throw IllegalStateException("Яндекс Диск HTTP $code1: $body1")
+        val req2 = Request.Builder()
+            .url(href)
+            .get()
+            .header("Cache-Control", "no-cache, no-store, max-age=0")
+            .header("Pragma", "no-cache")
+            .build()
+        val body2 = controlHttp.newCall(req2).execute().use { r2 ->
+            if (!r2.isSuccessful) throw IllegalStateException("Яндекс Диск download HTTP ${r2.code}")
+            r2.body?.string().orEmpty()
         }
-        val href = JSONObject(body1).getString("href")
-
-        val conn2 = (URL(href).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8000
-            readTimeout = 8000
-            useCaches = false
-            setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
-            setRequestProperty("Pragma", "no-cache")
-        }
-        val body2 = conn2.inputStream.bufferedReader().use { it.readText() }
-        conn2.disconnect()
-
         val cfg = parseJsonObject(JSONObject(body2))
         val rawBytes = body2.toByteArray(Charsets.UTF_8)
         val compressed = try {
@@ -437,6 +887,17 @@ object MirageTurnInviteParser {
             Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
         )
         return cfg to ("mirage-turn://$b64")
+    }
+
+    fun downloadFromYandexDisk(
+        oauthToken: String,
+        remotePath: String,
+        preferredSlotId: Int = 0,
+        deviceKey: String = android.os.Build.MODEL ?: "android"
+    ): Pair<MirageTurnInviteConfig, String> {
+        val cands = fetchSlotCandidates(oauthToken, remotePath, preferredSlotId, deviceKey)
+        val best = cands.first()
+        return best.cfg to best.token
     }
 }
 
