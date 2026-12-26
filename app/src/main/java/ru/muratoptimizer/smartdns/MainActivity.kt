@@ -1967,7 +1967,7 @@ class MainActivity : AppCompatActivity() {
                 tvHeaderStatus.text = "Отключение PorivNet…"
                 tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
                 SmartDnsVpnService.syncIndependentState(this)
-                renderRuntime(VpnStateBus.snapshot)
+                renderRuntime(VpnStateBus.snapshot())
             } else {
                 lastShownVpnError = ""
                 ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setMainPorivNetWanted(this, true)
@@ -1979,7 +1979,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     SmartDnsVpnService.syncIndependentState(this)
                 }
-                renderRuntime(VpnStateBus.snapshot)
+                renderRuntime(VpnStateBus.snapshot())
             }
         }
 

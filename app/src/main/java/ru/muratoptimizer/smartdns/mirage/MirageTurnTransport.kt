@@ -909,7 +909,7 @@ object MirageTurnInviteParser {
             .ifBlank { "${if (isAutoLog) "auto" else "porivnet"}_log_${System.currentTimeMillis() / 1000L}.txt" }
         val remotePath = "$logsDir/$safeName"
         val payload = content.toByteArray(Charsets.UTF_8)
-        val devPrefix = Regex("^((?:porivnet|auto)_[A-Za-z0-9_-]+?)_\d{8}_\d{6}").find(safeName)?.groupValues?.getOrNull(1)
+        val devPrefix = Regex("^((?:porivnet|auto)_[A-Za-z0-9_-]+?)_\\d{8}_\\d{6}").find(safeName)?.groupValues?.getOrNull(1)
             ?: safeName.substringBefore("_20")
         val errors = mutableListOf<String>()
 
@@ -2003,10 +2003,7 @@ class MirageArqStream(
         return true
     }
 
-    fun closeLocal(notify: Boolean,
-    private val deviceKey: String = "",
-    private val deviceDisplayName: String = ""
-) {
+    fun closeLocal(notify: Boolean) {
         val wasClosed = lock.withLock {
             val prev = closed
             closed = true
@@ -2038,7 +2035,9 @@ class MirageTurnEngine(
     val cfg: MirageTurnInviteConfig,
     private val protectUdp: (DatagramSocket) -> Boolean,
     private val protectTcp: (Socket) -> Boolean,
-    private val logCb: (String) -> Unit
+    private val logCb: (String) -> Unit,
+    private val deviceKey: String = "",
+    private val deviceDisplayName: String = ""
 ) {
     private val crypto = MirageTurnCrypto(cfg.pskBytes, MirageTurnCrypto.DIR_ANDROID_TO_PC)
     private val sessionId = ByteArray(8).also { SecureRandom().nextBytes(it) }
