@@ -2004,7 +2004,8 @@ class MirageArqStream(
     }
 
     fun closeLocal(notify: Boolean,
-    private val deviceKey: String = ""
+    private val deviceKey: String = "",
+    private val deviceDisplayName: String = ""
 ) {
         val wasClosed = lock.withLock {
             val prev = closed
@@ -2226,7 +2227,7 @@ class MirageTurnEngine(
     }
 
     private fun sendHelloOnChannel(chIdx: Int) {
-        val rawModel = (android.os.Build.MODEL ?: "Android").trim()
+        val rawModel = deviceDisplayName.trim().ifBlank { (android.os.Build.MODEL ?: "Android").trim() }
             .replace(Regex("[\r\n\t|]+"), " ")
             .take(22)
         val cleanKey = deviceKey.trim().replace("|", "_").take(32)

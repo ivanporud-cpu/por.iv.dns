@@ -387,4 +387,18 @@ object MirageVkPrefs {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         sp.edit().putBoolean(KEY_VK_TURN_FORCE_WIFI, force).apply()
     }
+
+    /** Читает человеческое/маркетинговое имя телефона из Android Settings (DEVICE_NAME), иначе Build.MODEL. */
+    fun getFriendlyDeviceName(context: Context): String {
+        val sysName = try {
+            android.provider.Settings.Global.getString(context.contentResolver, android.provider.Settings.Global.DEVICE_NAME)
+                .orEmpty().trim()
+        } catch (_: Exception) { "" }
+        val chosen = if (sysName.isNotBlank() && !sysName.equals("unknown", ignoreCase = true)) {
+            sysName
+        } else {
+            (android.os.Build.MODEL ?: "Android").trim()
+        }
+        return chosen.replace(Regex("[\r\n\t|]+"), " ").trim().take(24).ifBlank { "Android" }
+    }
 }

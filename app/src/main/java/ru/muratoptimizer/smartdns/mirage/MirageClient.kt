@@ -604,6 +604,7 @@ class MirageClient(
         val effectiveYadiskPath = vkCfg.turnYadiskPath.trim().ifBlank { "/PorivNet/mirage_turn.json" }
 
         val deviceKey = MirageVkPrefs.getOrCreateDeviceKey(context)
+        val friendlyName = MirageVkPrefs.getFriendlyDeviceName(context)
         val prefSlotId = MirageVkPrefs.getPreferredSlotId(context)
         var inviteStr = vkCfg.turnInvite.trim()
         val candidates = mutableListOf<MirageTurnInviteParser.SlotCandidate>()
@@ -648,7 +649,7 @@ class MirageClient(
             }
         }
 
-        val myModelStart = (android.os.Build.MODEL ?: "Android").trim()
+        val myModelStart = friendlyName
         val hasFreeOrMineStart = candidates.any { c ->
             c.clients == 0 || c.devs.any { it.equals(myModelStart, ignoreCase = true) }
         }
@@ -709,7 +710,8 @@ class MirageClient(
                 protectUdp = { ds -> protectDatagram(ds) },
                 protectTcp = { s -> protectSocket(s) },
                 logCb = { m -> AppSettings.logI("MIRAGE", m) },
-                deviceKey = deviceKey
+                deviceKey = deviceKey,
+                deviceDisplayName = friendlyName
             )
             val ok = try {
                 eng.start(handshakeTimeoutMs = if (candidates.size > 1) 2800L else 3500L)
@@ -817,6 +819,7 @@ class MirageClient(
         var cfg: MirageTurnInviteConfig? = initialCfg
         var curSlotId = initialSlotId
         val deviceKey = MirageVkPrefs.getOrCreateDeviceKey(context)
+        val friendlyName = MirageVkPrefs.getFriendlyDeviceName(context)
         val jitterMs = (MirageTurnInviteParser.deviceCrcIndex(deviceKey, 5) * 120L)
         var lastRx = 0L
         var lastTx = 0L
@@ -866,7 +869,7 @@ class MirageClient(
                             MirageVkPrefs.saveCachedPoolCandidates(context, fetched)
                             MirageVkPrefs.markInviteSyncedNow(context)
                         }
-                        val myModelRec = (android.os.Build.MODEL ?: "Android").trim()
+                        val myModelRec = friendlyName
                         val hasFreeOther = fetched.any { c ->
                             c.clients == 0 && (wasStandby || c.slotId != curSlotId)
                         }
@@ -917,7 +920,8 @@ class MirageClient(
                             protectUdp = { ds -> protectDatagram(ds) },
                             protectTcp = { s -> protectSocket(s) },
                             logCb = { m -> AppSettings.logI("MIRAGE", m) },
-                            deviceKey = deviceKey
+                            deviceKey = deviceKey,
+                            deviceDisplayName = friendlyName
                         )
                         val ok = try {
                             candidateEng.start(handshakeTimeoutMs = if (reconnCands.size > 1) 2800L else 3500L)
