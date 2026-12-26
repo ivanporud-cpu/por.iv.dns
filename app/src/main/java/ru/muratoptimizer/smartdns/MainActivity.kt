@@ -282,6 +282,38 @@ class MainActivity : AppCompatActivity() {
     private var suppressVlessSpinner: Boolean = false
     private var suppressVlessOperatorSpinner: Boolean = false
 
+    private val mirageStateListener: (ru.muratoptimizer.smartdns.mirage.MirageRuntimeSnapshot) -> Unit = { mSnap ->
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                renderVkTurnPowerButton(VpnStateBus.isRunning(), mSnap)
+            }
+        }
+    }
+
+    private fun renderVkTurnPowerButton(
+        vpnRunning: Boolean,
+        mSnap: ru.muratoptimizer.smartdns.mirage.MirageRuntimeSnapshot = ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot
+    ) {
+        val vkTurnActiveNow = vpnRunning && settings.mirageEnabled && !settings.vlessEnabled
+        if (vkTurnStarting) return
+        btnPowerVkTurn?.setBackgroundResource(if (vkTurnActiveNow) R.drawable.bg_power_on else R.drawable.bg_power_off)
+        if (!vkTurnActiveNow) {
+            tvPowerVkTurnTitle?.text = "🚀 VK-TURN"
+            tvPowerVkTurnSub?.text = "VK боты #1/#2 → туннель ПК (Я.Диск резерв)"
+            return
+        }
+        val slotId = mSnap.activeSlotId
+        tvPowerVkTurnTitle?.text = when {
+            slotId > 0 && !mSnap.waitingForPc -> "🚀 VK-TURN · СЛОТ #$slotId"
+            mSnap.waitingForPc -> "⏳ VK-TURN · ЖДУ ПК…"
+            else -> "🚀 VK-TURN · АКТИВЕН"
+        }
+        val mSt = mSnap.statusText
+        tvPowerVkTurnSub?.text = mSt.ifBlank {
+            if (slotId > 0) "Подключён к Слоту #$slotId · нажмите для выключения" else "Автоподхват при старте ПК…"
+        }
+    }
+
     private val vlessStateListener: (VlessRuntimeSnapshot) -> Unit = { snap ->
         runOnUiThread {
             if (!isFinishing && !isDestroyed) {
@@ -870,7 +902,7 @@ class MainActivity : AppCompatActivity() {
         tvHeaderStatus.text = "☁ Скачиваю инвайт Я.Диск…"
         tvHeaderStatus.setTextColor(Color.parseColor("#38BDF8"))
         tvPowerVkTurnTitle?.text = "⟳ VK-TURN"
-        tvPowerVkTurnSub?.text = "Скачиваю свежий инвайт с Я.Диска…"
+        tvPowerVkTurnSub?.text = "Ищу свободный слот (VK боты)…"
 
         uiScope.launch {
             val syncErr = withContext(Dispatchers.IO) {
@@ -893,6 +925,7 @@ class MainActivity : AppCompatActivity() {
                         .fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey)
                     val top = cands.first()
                     updated = updated.copy(turnInvite = top.token)
+                    ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.saveCachedPoolCandidates(this@MainActivity, cands)
                     ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.savePreferredSlotId(this@MainActivity, top.slotId)
                     ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markInviteSyncedNow(this@MainActivity)
                     AppSettings.logI("MIRAGE", "☁ Кнопка VK-TURN: пул (${top.source}) -> S${top.slotId} (${top.cfg.host}:${top.cfg.port})")
@@ -936,7 +969,7 @@ class MainActivity : AppCompatActivity() {
             "📶 Авто ВКЛ на мобильной / ВЫКЛ на Wi-Fi: ${if (autoMob) "ВКЛ" else "ВЫКЛ"}"
         )
         AlertDialog.Builder(this, R.style.TvDarkDialog)
-            .setTitle("Управление ПК-мостом (Яндекс Диск)")
+            .setTitle("Управление ПК-мостом (VK боты / Я.Диск)")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> sendPcRemoteCommand("reharvest", waitAndConnect = true, timeoutSec = 55)
@@ -1062,6 +1095,7 @@ class MainActivity : AppCompatActivity() {
                                 (prevTs == 0L && top.poolTs >= cmdId - 20L) ||
                                 (top.cfg.timestamp >= cmdId - 15L)
                             if (isNewer) {
+                                ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.saveCachedPoolCandidates(this@MainActivity, cands)
                                 ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.savePreferredSlotId(this@MainActivity, top.slotId)
                                 ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markInviteSyncedNow(this@MainActivity)
                                 ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.save(
@@ -1146,7 +1180,9 @@ class MainActivity : AppCompatActivity() {
         }
         TelegramStateBus.addListener(tgStateListener)
         VlessStateBus.addListener(vlessStateListener)
+        ru.muratoptimizer.smartdns.mirage.MirageStateBus.addListener(mirageStateListener)
         TgWsPlusManager.addListener(plusTgWsListener)
+        renderVkTurnPowerButton(VpnStateBus.isRunning())
         renderVlessRuntime(VlessStateBus.snapshot)
         if (wifiMonitor == null) {
             wifiMonitor = WifiProfileMonitor(this)
@@ -1179,6 +1215,7 @@ class MainActivity : AppCompatActivity() {
         DiagLogger.removeListener(diagListener)
         TelegramStateBus.removeListener(tgStateListener)
         VlessStateBus.removeListener(vlessStateListener)
+        ru.muratoptimizer.smartdns.mirage.MirageStateBus.removeListener(mirageStateListener)
         TgWsPlusManager.removeListener(plusTgWsListener)
         scheduleAutoCloseGuiIfNeeded()
     }
@@ -2995,17 +3032,7 @@ class MainActivity : AppCompatActivity() {
         val domSummaryText = "$packsStr · своих: ${settings.customDomains.size}"
         tvDomainsSummary.text = domSummaryText
         tvAiDomainsQuickSub.text = domSummaryText
-        val vkTurnActiveNow = VpnStateBus.isRunning() && settings.mirageEnabled && !settings.vlessEnabled
-        if (!vkTurnStarting) {
-            btnPowerVkTurn?.setBackgroundResource(if (vkTurnActiveNow) R.drawable.bg_power_on else R.drawable.bg_power_off)
-            tvPowerVkTurnTitle?.text = if (vkTurnActiveNow) "🚀 VK-TURN · АКТИВЕН" else "🚀 VK-TURN"
-            tvPowerVkTurnSub?.text = if (vkTurnActiveNow) {
-                val mSt = ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot.statusText
-                mSt.ifBlank { "Туннель к ПК активен · нажмите для выключения" }
-            } else {
-                "Автоинвайт Я.Диск → туннель ПК"
-            }
-        }
+        renderVkTurnPowerButton(VpnStateBus.isRunning())
         renderHomeVlessWidget(VlessStateBus.snapshot)
         renderPlusSubmenu()
         renderWifiStatusLine()
@@ -3884,17 +3911,7 @@ class MainActivity : AppCompatActivity() {
                 tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
             }
         }
-        val vkTurnActiveNow = snap.running && settings.mirageEnabled && !settings.vlessEnabled
-        if (!vkTurnStarting) {
-            btnPowerVkTurn?.setBackgroundResource(if (vkTurnActiveNow) R.drawable.bg_power_on else R.drawable.bg_power_off)
-            tvPowerVkTurnTitle?.text = if (vkTurnActiveNow) "🚀 VK-TURN · АКТИВЕН" else "🚀 VK-TURN"
-            tvPowerVkTurnSub?.text = if (vkTurnActiveNow) {
-                val mSt = ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot.statusText
-                mSt.ifBlank { "Туннель к ПК активен · нажмите для выключения" }
-            } else {
-                "Автоинвайт Я.Диск → туннель ПК"
-            }
-        }
+        renderVkTurnPowerButton(snap.running)
         renderHomeVlessWidget(VlessStateBus.snapshot)
 
         if (snap.lastError.isNotBlank() && !snap.running) {

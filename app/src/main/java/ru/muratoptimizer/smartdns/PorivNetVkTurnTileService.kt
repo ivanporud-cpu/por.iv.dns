@@ -93,8 +93,10 @@ class PorivNetVkTurnTileService : TileService() {
                 try {
                     val devKey = MirageVkPrefs.getOrCreateDeviceKey(this)
                     val prefSlot = MirageVkPrefs.getPreferredSlotId(this)
-                    val top = MirageTurnInviteParser.fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey).first()
+                    val cands = MirageTurnInviteParser.fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey)
+                    val top = cands.first()
                     updatedVk = updatedVk.copy(turnInvite = top.token)
+                    MirageVkPrefs.saveCachedPoolCandidates(this, cands)
                     MirageVkPrefs.savePreferredSlotId(this, top.slotId)
                     MirageVkPrefs.markInviteSyncedNow(this)
                     DiagLogger.i("TILE_TURN", "☁ Пул (${top.source}) -> S${top.slotId}: ${top.cfg.host}:${top.cfg.port}")

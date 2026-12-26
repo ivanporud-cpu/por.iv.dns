@@ -89,6 +89,7 @@ object MirageVkPrefs {
     private const val KEY_DEVICE_KEY = "vk_turn_device_key"
     private const val KEY_PREFERRED_SLOT_ID = "vk_turn_preferred_slot_id"
     private const val KEY_LAST_YADISK_LOG_VIA = "vk_turn_last_yadisk_log_via"
+    private const val KEY_CACHED_POOL_SLOTS = "vk_turn_cached_pool_slots_json"
 
     fun normalizeTransport(raw: String?): String = when (raw?.trim()) {
         TRANSPORT_VK_TURN -> TRANSPORT_VK_TURN
@@ -313,5 +314,44 @@ object MirageVkPrefs {
     fun getLastUploadedLogVia(context: Context): String {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return sp.getString(KEY_LAST_YADISK_LOG_VIA, "").orEmpty().trim()
+    }
+
+    fun saveCachedPoolCandidates(context: Context, cands: List<MirageTurnInviteParser.SlotCandidate>) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val arr = org.json.JSONArray()
+        for (c in cands) {
+            arr.put(
+                org.json.JSONObject()
+                    .put("id", c.slotId)
+                    .put("tok", c.token)
+                    .put("src", c.source)
+                    .put("ts", c.poolTs)
+            )
+        }
+        sp.edit().putString(KEY_CACHED_POOL_SLOTS, arr.toString()).apply()
+    }
+
+    fun loadCachedPoolCandidates(context: Context): List<MirageTurnInviteParser.SlotCandidate> {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = sp.getString(KEY_CACHED_POOL_SLOTS, "").orEmpty().trim()
+        if (raw.isEmpty()) return emptyList()
+        val out = mutableListOf<MirageTurnInviteParser.SlotCandidate>()
+        try {
+            val arr = org.json.JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val sid = o.optInt("id", 0)
+                val tok = o.optString("tok", "").trim()
+                val src = o.optString("src", "кэш")
+                val ts = o.optLong("ts", 0L)
+                if (sid > 0 && tok.startsWith("mirage-turn://")) {
+                    try {
+                        val cfg = MirageTurnInviteParser.decodeInviteToken(tok)
+                        out.add(MirageTurnInviteParser.SlotCandidate(cfg, tok, sid, src, ts))
+                    } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {}
+        return out
     }
 }

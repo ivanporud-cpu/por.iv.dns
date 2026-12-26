@@ -805,8 +805,10 @@ class SmartDnsVpnService : VpnService() {
                         try {
                             val devKey = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getOrCreateDeviceKey(this)
                             val prefSlot = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getPreferredSlotId(this)
-                            val top = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey).first()
+                            val cands = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey)
+                            val top = cands.first()
                             updatedVk = updatedVk.copy(turnInvite = top.token)
+                            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.saveCachedPoolCandidates(this, cands)
                             ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.savePreferredSlotId(this, top.slotId)
                             ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markInviteSyncedNow(this)
                         } catch (e: Exception) {

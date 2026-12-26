@@ -468,36 +468,132 @@ object MirageTurnInviteParser {
 
     /**
      * Загружает актуальный пул слотов:
-     * 1) Яндекс Диск custom_properties на cloud-api.yandex.net (работает по LTE без uploader/downloader),
-     * 2) При ошибке или пустом ответе — автоматически VK Бот #1 -> VK Бот #2.
+     * 1) ОСНОВНОЙ КАНАЛ: параллельный опрос VK Бот #1 (S1) + VK Бот #2 (S2) — читает [MRG_SLOT] и [MRG_POOL],
+     * 2) РЕЗЕРВ: Яндекс Диск подпапки /PorivNet/s1..s4 (без HTTP 400!) и legacy custom_properties /PorivNet.
      */
     fun downloadPool(oauthToken: String, basePath: String): MiragePoolSnapshot? {
+        // 1. Параллельный опрос обоих VK-ботов (S1 -> Бот #1, S2 -> Бот #2)
+        val mergedSlots = ConcurrentHashMap<Int, Pair<Long, MiragePoolSlot?>>() // slotId -> (ts, slotOrNullIfDead)
+        val okSources = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val latch = CountDownLatch(DEFAULT_VK_BOTS.size)
+
+        for (bot in DEFAULT_VK_BOTS) {
+            Thread({
+                try {
+                    val items = vkBotGetHistory(bot, DEFAULT_VK_USER_ID, count = 20)
+                    var foundAnyForBot = false
+                    for (msg in items) {
+                        val txt = msg.optString("text", "").trim()
+                        val msgDate = msg.optLong("date", 0L)
+                        if (txt.startsWith("[MRG_SLOT]")) {
+                            try {
+                                val o = JSONObject(txt.removePrefix("[MRG_SLOT]").trim())
+                                val sid = o.optInt("id", 0)
+                                val ts = maxOf(o.optLong("ts", 0L), msgDate)
+                                val alive = o.optInt("alive", 1) != 0
+                                val tok = o.optString("tok", "").trim()
+                                if (sid in 1..4) {
+                                    val prev = mergedSlots[sid]
+                                    if (prev == null || ts > prev.first) {
+                                        val sl = if (alive && tok.startsWith("mirage-turn://")) {
+                                            MiragePoolSlot(
+                                                slotId = sid,
+                                                alive = true,
+                                                ts = ts,
+                                                clients = o.optInt("cli", 0),
+                                                host = o.optString("host", ""),
+                                                token = tok
+                                            )
+                                        } else null
+                                        mergedSlots[sid] = ts to sl
+                                    }
+                                    foundAnyForBot = true
+                                }
+                            } catch (_: Exception) {}
+                        } else if (txt.startsWith("[MRG_POOL]")) {
+                            try {
+                                val parsed = parsePoolFromJson(JSONObject(txt.removePrefix("[MRG_POOL]").trim()), bot.name)
+                                if (parsed != null) {
+                                    for (s in parsed.slots) {
+                                        val ts = maxOf(s.ts, parsed.ts, msgDate)
+                                        val prev = mergedSlots[s.slotId]
+                                        if (prev == null || ts > prev.first) {
+                                            mergedSlots[s.slotId] = ts to s
+                                        }
+                                    }
+                                    foundAnyForBot = true
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+                    if (foundAnyForBot) okSources.add(bot.name)
+                } catch (_: Exception) {
+                } finally {
+                    latch.countDown()
+                }
+            }, "MirageVkPoolFetch").apply { isDaemon = true; start() }
+        }
+        try { latch.await(4500L, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+
+        val vkAlive = mergedSlots.values.mapNotNull { it.second }.sortedBy { it.slotId }
+        if (vkAlive.isNotEmpty()) {
+            val maxTs = mergedSlots.values.maxOfOrNull { it.first } ?: 0L
+            val srcStr = if (okSources.isNotEmpty()) okSources.distinct().sorted().joinToString("+") else "VK Боты"
+            return MiragePoolSnapshot(
+                ts = maxTs,
+                version = "6.1",
+                slotsTotal = maxOf(vkAlive.size, mergedSlots.size),
+                slotsAlive = vkAlive.size,
+                slots = vkAlive,
+                source = srcStr
+            )
+        }
+
+        // 2. РЕЗЕРВ: Яндекс Диск — сначала раздельные подпапки /PorivNet/s1..s4 (без HTTP 400!), потом старый /PorivNet
         val dirPath = extractDirPath(basePath)
         if (oauthToken.isNotBlank()) {
+            val ydSlots = mutableListOf<MiragePoolSlot>()
+            var maxTs = 0L
+            for (sid in 1..4) {
+                try {
+                    val sp = yadiskGetProperties(oauthToken, "$dirPath/s$sid") ?: continue
+                    val raw = sp.optString("mirage_slot", "").trim()
+                    if (raw.isEmpty()) continue
+                    val o = JSONObject(raw)
+                    val alive = o.optInt("alive", 1) != 0
+                    val tok = o.optString("tok", "").trim()
+                    if (alive && tok.startsWith("mirage-turn://")) {
+                        val ts = o.optLong("ts", 0L)
+                        if (ts > maxTs) maxTs = ts
+                        ydSlots.add(
+                            MiragePoolSlot(
+                                slotId = o.optInt("id", sid),
+                                alive = true,
+                                ts = ts,
+                                clients = o.optInt("cli", 0),
+                                host = o.optString("host", ""),
+                                token = tok
+                            )
+                        )
+                    }
+                } catch (_: Exception) {}
+            }
+            if (ydSlots.isNotEmpty()) {
+                return MiragePoolSnapshot(
+                    ts = maxTs,
+                    version = "6.1",
+                    slotsTotal = ydSlots.size,
+                    slotsAlive = ydSlots.size,
+                    slots = ydSlots.sortedBy { it.slotId },
+                    source = "Я.Диск резерв"
+                )
+            }
             try {
                 val props = yadiskGetProperties(oauthToken, dirPath)
                 if (props != null) {
                     val ydPool = parsePoolFromYadiskProps(props)
                     if (ydPool != null && ydPool.slots.isNotEmpty()) {
-                        return ydPool
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-
-        // Автофолбэк на VK Бот #1 -> VK Бот #2
-        for (bot in DEFAULT_VK_BOTS) {
-            try {
-                val items = vkBotGetHistory(bot, DEFAULT_VK_USER_ID, count = 20)
-                for (msg in items) {
-                    val txt = msg.optString("text", "").trim()
-                    if (!txt.startsWith("[MRG_POOL]")) continue
-                    val jsonPart = txt.removePrefix("[MRG_POOL]").trim()
-                    val parsed = try {
-                        parsePoolFromJson(JSONObject(jsonPart), bot.name)
-                    } catch (_: Exception) { null }
-                    if (parsed != null && parsed.slots.isNotEmpty()) {
-                        return parsed
+                        return ydPool.copy(source = "Я.Диск резерв")
                     }
                 }
             } catch (_: Exception) {}
@@ -586,24 +682,30 @@ object MirageTurnInviteParser {
 
         val errors = mutableListOf<String>()
 
-        // 1. Яндекс Диск custom_properties на cloud-api.yandex.net (без uploader* — работает по LTE без туннеля!)
-        if (oauthToken.isNotBlank()) {
-            try {
-                yadiskPatchProperties(oauthToken, dirPath, JSONObject().put("mirage_cmd", cmdJson))
-                return cmdId to "Я.Диск API"
-            } catch (e: Exception) {
-                errors.add("Я.Диск: ${e.message ?: e.javaClass.simpleName}")
-            }
-        }
-
-        // 2. Автоматический фолбэк на VK Бот #1 -> VK Бот #2
+        // 1. ОСНОВНОЙ КАНАЛ: привязанный VK-бот (если указан slotId) -> запасной VK-бот (работает по LTE без Я.Диска!)
         val vkText = "[MRG_CMD] $cmdJson"
-        for (bot in DEFAULT_VK_BOTS) {
+        val orderedBots = if (slotId > 0 && DEFAULT_VK_BOTS.size >= 2) {
+            val primaryIdx = (slotId - 1) % DEFAULT_VK_BOTS.size
+            listOf(DEFAULT_VK_BOTS[primaryIdx]) + DEFAULT_VK_BOTS.filterIndexed { i, _ -> i != primaryIdx }
+        } else {
+            DEFAULT_VK_BOTS
+        }
+        for (bot in orderedBots) {
             try {
                 vkBotSendMessage(bot, DEFAULT_VK_USER_ID, vkText)
                 return cmdId to bot.name
             } catch (e: Exception) {
                 errors.add("${bot.name}: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+
+        // 2. РЕЗЕРВ: Яндекс Диск custom_properties на cloud-api.yandex.net
+        if (oauthToken.isNotBlank()) {
+            try {
+                yadiskPatchProperties(oauthToken, dirPath, JSONObject().put("mirage_cmd", cmdJson))
+                return cmdId to "Я.Диск резерв"
+            } catch (e: Exception) {
+                errors.add("Я.Диск: ${e.message ?: e.javaClass.simpleName}")
             }
         }
 
@@ -617,22 +719,7 @@ object MirageTurnInviteParser {
     fun downloadPcPong(oauthToken: String, basePath: String, minCmdId: Long = 0L): JSONObject? {
         val dirPath = extractDirPath(basePath)
 
-        // 1. Яндекс Диск custom_properties (cloud-api.yandex.net)
-        if (oauthToken.isNotBlank()) {
-            try {
-                val props = yadiskGetProperties(oauthToken, dirPath)
-                val rawPong = props?.optString("mirage_pong", "").orEmpty().trim()
-                if (rawPong.isNotEmpty()) {
-                    val obj = JSONObject(rawPong)
-                    if (obj.optLong("id", 0L) >= minCmdId) {
-                        obj.put("_via", "Я.Диск API")
-                        return obj
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-
-        // 2. Автофолбэк: VK Бот #1 -> VK Бот #2
+        // 1. ОСНОВНОЙ КАНАЛ: VK Бот #1 -> VK Бот #2
         for (bot in DEFAULT_VK_BOTS) {
             try {
                 val items = vkBotGetHistory(bot, DEFAULT_VK_USER_ID, count = 15)
@@ -644,6 +731,21 @@ object MirageTurnInviteParser {
                     } catch (_: Exception) { null } ?: continue
                     if (obj.optLong("id", 0L) >= minCmdId) {
                         obj.put("_via", bot.name)
+                        return obj
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        // 2. РЕЗЕРВ: Яндекс Диск custom_properties (cloud-api.yandex.net)
+        if (oauthToken.isNotBlank()) {
+            try {
+                val props = yadiskGetProperties(oauthToken, dirPath)
+                val rawPong = props?.optString("mirage_pong", "").orEmpty().trim()
+                if (rawPong.isNotEmpty()) {
+                    val obj = JSONObject(rawPong)
+                    if (obj.optLong("id", 0L) >= minCmdId) {
+                        obj.put("_via", "Я.Диск резерв")
                         return obj
                     }
                 }
@@ -1141,6 +1243,7 @@ class MirageTurnChannel(
     val txBytes = AtomicLong(0L)
     val rxBytes = AtomicLong(0L)
     @Volatile var lastRefreshMs = System.currentTimeMillis()
+    @Volatile var lastRxMs = System.currentTimeMillis()
 
     private fun pad4(n: Int): Int = (n + 3) and 3.inv()
     private fun bytesToHex(b: ByteArray): String = b.joinToString("") { "%02x".format(it) }
@@ -1548,7 +1651,7 @@ class MirageArqStream(
 ) {
     companion object {
         private const val WINDOW_PKTS = 64
-        private const val BASE_RETX_MS = 140L
+        private const val BASE_RETX_MS = 65L
     }
 
     private data class Unacked(
@@ -1735,13 +1838,13 @@ class MirageArqStream(
         var ackNow = 0
         var dead = false
         lock.withLock {
-            val rto = maxOf(BASE_RETX_MS, minOf(1600L, (srttMs * 2.4).toLong()))
+            val rto = maxOf(BASE_RETX_MS, minOf(550L, (srttMs * 2.1).toLong()))
             ackNow = rxExpected
             for ((s, ent) in txUnacked) {
                 if (ent.sacked) continue
                 val wt = ent.wireStamp.get()
                 val refMs = if (wt <= 0L) {
-                    if (ent.queued && (now - ent.enqMs) < 2000L) continue
+                    if (ent.queued && (now - ent.enqMs) < 500L) continue
                     ent.enqMs
                 } else {
                     wt
@@ -1858,11 +1961,18 @@ class MirageTurnEngine(
     @Volatile var lastRxMs = System.currentTimeMillis()
     @Volatile var refreshFailed = false
 
-    fun isLinkDead(maxIdleMs: Long = 26_000L): Boolean {
+    fun isLinkDead(maxIdleMs: Long = 13_000L): Boolean {
         if (stopFlag.get() || !connected) return true
         if (refreshFailed) return true
         if (activeChannelCount() == 0) return true
-        return (System.currentTimeMillis() - lastRxMs) > maxIdleMs
+        val now = System.currentTimeMillis()
+        if ((now - lastRxMs) > maxIdleMs) return true
+        // Если хоть один подтверждённый канал молчит > 22с при наличии других каналов — считаем деградировавшим
+        if (channels.size > 1 && ackedChannels.size > 1) {
+            val aliveFresh = channels.count { !it.closed.get() && (now - it.lastRxMs) <= 22_000L }
+            if (aliveFresh == 0) return true
+        }
+        return false
     }
 
     fun totalTxBytes(): Long = channels.sumOf { it.txBytes.get() }
@@ -1921,14 +2031,14 @@ class MirageTurnEngine(
             if (now >= dl) break
             if (ackedChannels.isNotEmpty()) {
                 if (firstAckAtMs == 0L) firstAckAtMs = now
-                if ((now - firstAckAtMs) >= 1800L) break
+                if ((now - firstAckAtMs) >= 450L) break
             }
             for (ch in channels) {
                 if (!ch.closed.get() && !ackedChannels.contains(ch.chIdx)) {
                     sendHelloOnChannel(ch.chIdx)
                 }
             }
-            val waitStep = if (ackedChannels.isNotEmpty()) 150L else 300L
+            val waitStep = if (ackedChannels.isNotEmpty()) 45L else 90L
             allHelloLatch.await(waitStep, TimeUnit.MILLISECONDS)
         }
         connected = ackedChannels.isNotEmpty()
@@ -2004,10 +2114,17 @@ class MirageTurnEngine(
     }
 
     private fun sendHelloOnChannel(chIdx: Int) {
-        val pl = ByteArray(10)
+        val rawModel = (android.os.Build.MODEL ?: "Android").trim()
+            .replace(Regex("[\r\n\t]+"), " ")
+            .take(24)
+        val nameBytes = rawModel.toByteArray(Charsets.UTF_8)
+        val pl = ByteArray(10 + nameBytes.size)
         System.arraycopy(sessionId, 0, pl, 0, 8)
         pl[8] = chIdx.toByte()
         pl[9] = channels.size.toByte()
+        if (nameBytes.isNotEmpty()) {
+            System.arraycopy(nameBytes, 0, pl, 10, nameBytes.size)
+        }
         sendFrame(MirageTurnCrypto.FT_HELLO, 0, 0, 0, 0, pl, forceCh = chIdx)
     }
 
@@ -2015,20 +2132,26 @@ class MirageTurnEngine(
         val n = channels.size
         if (n == 0) return -1
         // Маршрутизируем потоки ТОЛЬКО в подтверждённые ПК каналы (HELLO_ACK), чтобы не терять первые TCP на непривязанном Ch#1!
+        val nowMs = System.currentTimeMillis()
         val confirmed = ArrayList<Int>(n)
+        val freshConfirmed = ArrayList<Int>(n)
         for (i in 0 until n) {
             if (!channels[i].closed.get() && ackedChannels.contains(i)) {
                 confirmed.add(i)
+                if ((nowMs - channels[i].lastRxMs) <= 10_000L) {
+                    freshConfirmed.add(i)
+                }
             }
         }
-        if (confirmed.isNotEmpty()) {
+        val activePool = if (freshConfirmed.isNotEmpty()) freshConfirmed else confirmed
+        if (activePool.isNotEmpty()) {
             if (streamId > 0) {
-                return confirmed[streamId % confirmed.size]
+                return activePool[streamId % activePool.size]
             }
-            var best = confirmed[0]
+            var best = activePool[0]
             var bestSize = txQueues[best].size
-            for (i in 1 until confirmed.size) {
-                val ci = confirmed[i]
+            for (i in 1 until activePool.size) {
+                val ci = activePool[i]
                 val qs = txQueues[ci].size
                 if (qs < bestSize) {
                     bestSize = qs
@@ -2129,7 +2252,9 @@ class MirageTurnEngine(
     }
 
     private fun handleFrame(ch: MirageTurnChannel, fr: MirageTurnCrypto.Frame) {
-        lastRxMs = System.currentTimeMillis()
+        val nowRx = System.currentTimeMillis()
+        lastRxMs = nowRx
+        ch.lastRxMs = nowRx
         when (fr.ftype) {
             MirageTurnCrypto.FT_HELLO_ACK -> {
                 val ackIdx = if (fr.payload.size >= 9) (fr.payload[8].toInt() and 0xFF) else ch.chIdx
@@ -2207,7 +2332,7 @@ class MirageTurnEngine(
                     }, "MirageTurnRef-${ch.chIdx}").apply { isDaemon = true; start() }
                 }
             }
-            if (connected && ackedChannels.size < channels.size && (now - lastReHello) >= 2_000L) {
+            if (connected && ackedChannels.size < channels.size && (now - lastReHello) >= 500L) {
                 lastReHello = now
                 for (ch in channels) {
                     if (!ch.closed.get() && !ackedChannels.contains(ch.chIdx)) {
@@ -2215,7 +2340,7 @@ class MirageTurnEngine(
                     }
                 }
             }
-            if (connected && (now - lastPing) >= 8_000L) {
+            if (connected && (now - lastPing) >= 4_000L) {
                 lastPing = now
                 val ts = ByteBuffer.allocate(8).putLong(now).array()
                 for (ch in channels) {
