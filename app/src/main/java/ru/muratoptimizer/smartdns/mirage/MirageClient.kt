@@ -639,6 +639,7 @@ class MirageClient(
         val hasFreeOrMineStart = candidates.any { c ->
             c.clients == 0 || c.devs.any { it.equals(myModelStart, ignoreCase = true) }
         }
+        var needSlotSentMs = 0L
         if (candidates.isEmpty() || !hasFreeOrMineStart) {
             try {
                 val (_, viaNeed) = MirageTurnInviteParser.requestNewSlotFromPc(
@@ -648,11 +649,12 @@ class MirageClient(
                     deviceName = myModelStart,
                     deviceKey = deviceKey
                 )
-                AppSettings.logI("MIRAGE", "⚡ Отправлен запрос нового слота (need_slot) через $viaNeed — жду поднятия на ПК…")
+                needSlotSentMs = System.currentTimeMillis()
+                AppSettings.logI("MIRAGE", "⚡ Слоты на ПК спят/заняты — отправил автопробуждение (need_slot) через $viaNeed…")
                 MirageStateBus.update(
                     MirageRuntimeSnapshot(
                         running = true,
-                        statusText = "⚡ Запросил свободный слот на ПК ($viaNeed)…",
+                        statusText = "⚡ Разбудил ПК ($viaNeed) — жду поднятия слота…",
                         activeSlotId = 0,
                         waitingForPc = true
                     )
@@ -660,7 +662,7 @@ class MirageClient(
             } catch (_: Exception) {}
         }
 
-        if (candidates.isEmpty() && inviteStr.isNotBlank()) {
+        if (candidates.isEmpty() && needSlotSentMs == 0L && inviteStr.isNotBlank()) {
             try {
                 val parsedFallback = MirageTurnInviteParser.decodeInviteToken(inviteStr)
                 candidates.add(
@@ -729,6 +731,22 @@ class MirageClient(
             }
         }
 
+        // Если кандидаты были, но ни один не ответил (например протухший слот с clients=0) — сразу будим ПК командой need_slot!
+        if (connectedEng == null && needSlotSentMs == 0L) {
+            try {
+                val failSid = candidates.firstOrNull()?.slotId ?: 0
+                val (_, viaWake) = MirageTurnInviteParser.requestNewSlotFromPc(
+                    oauthToken = effectiveYadiskToken,
+                    basePath = effectiveYadiskPath,
+                    failedSlotId = failSid,
+                    deviceName = myModelStart,
+                    deviceKey = deviceKey
+                )
+                needSlotSentMs = System.currentTimeMillis()
+                AppSettings.logI("MIRAGE", "⚡ Кандидаты не ответили ($lastConnectErr) — отправил автопробуждение (need_slot) через $viaWake…")
+            } catch (_: Exception) {}
+        }
+
         // КРИТИЧНО: даже если ПК сейчас выключен/перезапускается — НЕ закрываем VK-TURN!
         // Поднимаем локальный SOCKS5 :1097 в режиме ожидания и автоматически подхватываем ПК каждые 4с!
         return try {
@@ -752,7 +770,8 @@ class MirageClient(
                         turnYadiskToken = effectiveYadiskToken,
                         turnYadiskPath = effectiveYadiskPath,
                         turnAutoSyncYadisk = true
-                    )
+                    ),
+                    initialNeedSlotSentMs = needSlotSentMs
                 )
             }
 
@@ -799,7 +818,8 @@ class MirageClient(
         initialEng: MirageTurnEngine?,
         initialCfg: MirageTurnInviteConfig?,
         initialSlotId: Int,
-        vkCfg: MirageVkConfig
+        vkCfg: MirageVkConfig,
+        initialNeedSlotSentMs: Long = 0L
     ) {
         var eng: MirageTurnEngine? = initialEng
         var cfg: MirageTurnInviteConfig? = initialCfg
@@ -811,8 +831,8 @@ class MirageClient(
         var lastTx = 0L
         var lastT = System.currentTimeMillis()
         var lastReconnectAttemptMs = 0L
-        var lastNeedSlotReqMs = 0L
-        var reconnectBackoffMs = if (eng == null) (1_800L + jitterMs) else 1_500L
+        var lastNeedSlotReqMs = initialNeedSlotSentMs
+        var reconnectBackoffMs = if (eng == null) (1_400L + jitterMs) else 1_500L
         var lastAutoLogMs = System.currentTimeMillis()
         try { ru.muratoptimizer.smartdns.DiagLogger.addListener(autoLogDiagListener) } catch (_: Exception) {}
 
@@ -878,7 +898,8 @@ class MirageClient(
                             AppSettings.logW("MIRAGE", "Обновление пула: ${e.message}")
                         }
                     }
-                    if (reconnCands.isEmpty() && cfg != null && vkCfg.turnInvite.startsWith("mirage-turn://")) {
+                    // Если пул вернул 0 живых слотов и мы уже разбудили ПК — НЕ долбимся в старый кэш по 3.5с, ждём свежий слот!
+                    if (reconnCands.isEmpty() && (now - lastNeedSlotReqMs) > 20_000L && cfg != null && vkCfg.turnInvite.startsWith("mirage-turn://")) {
                         reconnCands.add(MirageTurnInviteParser.SlotCandidate(cfg, vkCfg.turnInvite, curSlotId.coerceAtLeast(1), "кэш", cfg.timestamp))
                     }
                     if (!running.get() || !vkTurnActive || turnEngine !== eng) break
@@ -960,18 +981,38 @@ class MirageClient(
                         )
                         continue
                     } else {
+                        val nowFail = System.currentTimeMillis()
+                        if ((nowFail - lastNeedSlotReqMs) >= 12_000L) {
+                            lastNeedSlotReqMs = nowFail
+                            try {
+                                val failSid = reconnCands.firstOrNull()?.slotId ?: if (!wasStandby) curSlotId else 0
+                                val (_, viaWake) = MirageTurnInviteParser.requestNewSlotFromPc(
+                                    oauthToken = vkCfg.turnYadiskToken,
+                                    basePath = vkCfg.turnYadiskPath,
+                                    failedSlotId = failSid,
+                                    deviceName = friendlyName,
+                                    deviceKey = deviceKey
+                                )
+                                AppSettings.logI("MIRAGE", "⚡ Все слоты недоступны — отправил автопробуждение (need_slot) через $viaWake (S$failSid)")
+                            } catch (_: Exception) {}
+                        }
                         val isQuota = startErr.contains("486") || startErr.contains("Quota", ignoreCase = true)
-                        reconnectBackoffMs = if (isQuota) 6_000L else 2_000L
+                        reconnectBackoffMs = if (isQuota) 6_000L else 1_500L
                         lastError = startErr
                         if (!wasStandby) {
                             val errInfo = if (startErr.isNotBlank()) " ($startErr)" else ""
                             AppSettings.logW("MIRAGE", "✖ VK-TURN автоподключение не удалось$errInfo — повтор через ${reconnectBackoffMs / 1000L}с")
                         }
                         if (running.get() && vkTurnActive) {
+                            val wakeRecent = (nowFail - lastNeedSlotReqMs) <= 25_000L
                             MirageStateBus.update(
                                 MirageRuntimeSnapshot(
                                     running = true,
-                                    statusText = if (isQuota) "⚠ Квота 486 — повтор через 8с…" else "⏳ Ожидание слота от ПК-моста (проверка каждые 2с)…",
+                                    statusText = when {
+                                        isQuota -> "⚠ Квота 486 — повтор через 6с…"
+                                        wakeRecent -> "⚡ Разбудил ПК — жду поднятия слота…"
+                                        else -> "⏳ Ожидание слота от ПК-моста (проверка каждые 1.5с)…"
+                                    },
                                     lastError = startErr,
                                     activeSlotId = 0,
                                     waitingForPc = true

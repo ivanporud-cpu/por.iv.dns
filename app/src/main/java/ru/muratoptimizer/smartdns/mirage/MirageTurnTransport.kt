@@ -564,17 +564,31 @@ object MirageTurnInviteParser {
                 source = srcStr
             )
         }
+        if (okSources.isNotEmpty() || mergedSlots.isNotEmpty()) {
+            val maxTs = mergedSlots.values.maxOfOrNull { it.first } ?: 0L
+            val srcStr = if (okSources.isNotEmpty()) okSources.distinct().sorted().joinToString("+") else "VK Боты"
+            return MiragePoolSnapshot(
+                ts = maxTs,
+                version = "6.1",
+                slotsTotal = maxOf(1, mergedSlots.size),
+                slotsAlive = 0,
+                slots = emptyList(),
+                source = "$srcStr (слоты спят)"
+            )
+        }
 
         // 2. РЕЗЕРВ: Яндекс Диск — сначала раздельные подпапки /PorivNet/s1..s4 (без HTTP 400!), потом старый /PorivNet
         val dirPath = extractDirPath(basePath)
         if (oauthToken.isNotBlank()) {
             val ydSlots = mutableListOf<MiragePoolSlot>()
             var maxTs = 0L
+            var ydMetaSeen = false
             for (sid in 1..8) {
                 try {
                     val sp = yadiskGetProperties(oauthToken, "$dirPath/s$sid") ?: continue
                     val raw = sp.optString("mirage_slot", "").trim()
                     if (raw.isEmpty()) continue
+                    ydMetaSeen = true
                     val o = JSONObject(raw)
                     val alive = o.optInt("alive", 1) != 0
                     val tok = o.optString("tok", "").trim()
@@ -616,12 +630,23 @@ object MirageTurnInviteParser {
             try {
                 val props = yadiskGetProperties(oauthToken, dirPath)
                 if (props != null) {
+                    if (props.has("mirage_pool_meta")) ydMetaSeen = true
                     val ydPool = parsePoolFromYadiskProps(props)
                     if (ydPool != null && ydPool.slots.isNotEmpty()) {
                         return ydPool.copy(source = "Я.Диск резерв")
                     }
                 }
             } catch (_: Exception) {}
+            if (ydMetaSeen) {
+                return MiragePoolSnapshot(
+                    ts = maxTs,
+                    version = "6.1",
+                    slotsTotal = 1,
+                    slotsAlive = 0,
+                    slots = emptyList(),
+                    source = "Я.Диск (слоты спят)"
+                )
+            }
         }
         return null
     }
@@ -688,7 +713,11 @@ object MirageTurnInviteParser {
         excludeSlotId: Int = 0
     ): List<SlotCandidate> {
         val pool = downloadPool(oauthToken, basePath)
-        if (pool != null && pool.slots.isNotEmpty()) {
+        if (pool != null) {
+            if (pool.slots.isEmpty()) {
+                // Сервер явно сообщил 0 живых слотов (спят по простою) — НЕ подставляем старый мёртвый mirage_turn.json!
+                return emptyList()
+            }
             val ordered = orderSlotsForDevice(pool, preferredSlotId, deviceKey, excludeSlotId)
             val out = mutableListOf<SlotCandidate>()
             for (s in ordered) {
@@ -697,9 +726,9 @@ object MirageTurnInviteParser {
                     out.add(SlotCandidate(cfg, s.token, s.slotId, pool.source, pool.ts, s.clients, s.devs))
                 } catch (_: Exception) {}
             }
-            if (out.isNotEmpty()) return out
+            return out
         }
-        // Обратная совместимость со старым сервером (mirage_turn.json)
+        // Обратная совместимость со старым сервером v4/v5 (только если пул вообще не ответил)
         val (legacyCfg, legacyTok) = downloadLegacyInviteFromYandexDisk(oauthToken, basePath)
         return listOf(SlotCandidate(legacyCfg, legacyTok, 1, "Я.Диск файл", legacyCfg.timestamp))
     }
