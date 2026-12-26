@@ -186,19 +186,10 @@ class MirageClient(
             "mobile.yandexadexchange.net",
             "report.appmetrica.yandex.net",
             "mc.yandex.ru",
-            "firebaselogging.googleapis.com",
-            "firebaselogging-pa.googleapis.com",
             "crashlyticsreports-pa.googleapis.com",
             "firebase-settings.crashlytics.com",
             "www.google-analytics.com",
             "www.googletagmanager.com",
-            "optimizationguide-pa.googleapis.com",
-            "update.googleapis.com",
-            "clientservices.googleapis.com",
-            "chromesyncpreview.pa.googleapis.com",
-            "firebaseinstallations.googleapis.com",
-            "clients2.google.com",
-            "clients4.google.com",
             "public-api.uxfeedback.ru"
         )
     }

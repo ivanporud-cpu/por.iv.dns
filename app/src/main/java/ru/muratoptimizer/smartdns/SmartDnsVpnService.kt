@@ -86,6 +86,7 @@ class SmartDnsVpnService : VpnService() {
 
     private val running = AtomicBoolean(false)
     @Volatile private var vkTurnWifiStandbyMode: Boolean = false
+    @Volatile private var isStartingMirage: Boolean = false
     private val vpnGeneration = AtomicInteger(0)
     private val netChangeGeneration = AtomicInteger(0)
     private val writeLock = Any()
@@ -862,7 +863,7 @@ class SmartDnsVpnService : VpnService() {
                 val simpleKind = querySimpleTransportNoLocation()
                 val forceWifi = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnForceWifi(this)
                 val wantMirageNow = (simpleKind == ActiveNetKind.MOBILE) || forceWifi
-                val isMirageActiveNow = running.get() && mirageClient != null
+                val isMirageActiveNow = isStartingMirage || (mirageClient != null && (running.get() || activeTunnelFingerprint.isNotEmpty()))
                 if ((wantMirageNow && !isMirageActiveNow) || (!wantMirageNow && (isMirageActiveNow || (!vkTurnWifiStandbyMode && !ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isMainPorivNetWanted(this))))) {
                     val reqGen = vpnGeneration.incrementAndGet()
                     vpnWorkExecutor.execute {
@@ -1290,20 +1291,25 @@ class SmartDnsVpnService : VpnService() {
 
         var useMirageDisk = false
         if (cfg.mirageEnabled && !wantVlessXray) {
-            val mCli = ru.muratoptimizer.smartdns.mirage.MirageClient(
-                context = this,
-                protectSocket = { sock -> protect(sock) },
-                protectDatagram = { ds -> protect(ds) }
-            )
-            val (mOk, mErr) = mCli.start(cfg)
-            if (mOk) {
-                mirageClient = mCli
-                targetProxyHost = "127.0.0.1"
-                targetProxyPort = ru.muratoptimizer.smartdns.mirage.MirageClient.LOCAL_MIRAGE_SOCKS_PORT
-                useMirageDisk = true
-                AppSettings.logI("MIRAGE", "Mirage Pure-Disk готов на 127.0.0.1:$targetProxyPort")
-            } else {
-                AppSettings.logW("MIRAGE", "Не удалось запустить Mirage Pure-Disk: $mErr")
+            isStartingMirage = true
+            try {
+                val mCli = ru.muratoptimizer.smartdns.mirage.MirageClient(
+                    context = this,
+                    protectSocket = { sock -> protect(sock) },
+                    protectDatagram = { ds -> protect(ds) }
+                )
+                val (mOk, mErr) = mCli.start(cfg)
+                if (mOk) {
+                    mirageClient = mCli
+                    targetProxyHost = "127.0.0.1"
+                    targetProxyPort = ru.muratoptimizer.smartdns.mirage.MirageClient.LOCAL_MIRAGE_SOCKS_PORT
+                    useMirageDisk = true
+                    AppSettings.logI("MIRAGE", "Mirage Pure-Disk готов на 127.0.0.1:$targetProxyPort")
+                } else {
+                    AppSettings.logW("MIRAGE", "Не удалось запустить Mirage Pure-Disk: $mErr")
+                }
+            } finally {
+                isStartingMirage = false
             }
         }
 
