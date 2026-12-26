@@ -1130,6 +1130,9 @@ class MirageClient(
                 },
                 onClose = {
                     openLatch.countDown()
+                    if (arq?.wasReset == true) {
+                        try { sock.setSoLinger(true, 0) } catch (_: Exception) {}
+                    }
                     try { sock.close() } catch (_: Exception) {}
                 }
             )

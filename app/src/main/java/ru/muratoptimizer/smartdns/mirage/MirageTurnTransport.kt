@@ -1789,6 +1789,8 @@ class MirageArqStream(
     private var ackDirtyMs = 0L
 
     @Volatile var closed = false
+    @Volatile var diedByTimeout = false
+    @Volatile var wasReset = false
     @Volatile var lastActivityMs = System.currentTimeMillis()
 
     fun hasUnackedTx(): Boolean = lock.withLock { txUnacked.isNotEmpty() }
@@ -1948,13 +1950,13 @@ class MirageArqStream(
         var ackNow = 0
         var dead = false
         lock.withLock {
-            val rto = maxOf(BASE_RETX_MS, minOf(550L, (srttMs * 2.1).toLong()))
+            val rto = maxOf(BASE_RETX_MS, minOf(900L, (srttMs * 2.2).toLong()))
             ackNow = rxExpected
             for ((s, ent) in txUnacked) {
                 if (ent.sacked) continue
                 val wt = ent.wireStamp.get()
                 val refMs = if (wt <= 0L) {
-                    if (ent.queued && (now - ent.enqMs) < 500L) continue
+                    if (ent.queued && (now - ent.enqMs) < 700L) continue
                     ent.enqMs
                 } else {
                     wt
@@ -1963,7 +1965,7 @@ class MirageArqStream(
                     0 -> 1.0; 1 -> 1.35; 2 -> 1.82; 3 -> 2.45; else -> 3.2
                 }
                 if (now - refMs >= (rto * mult).toLong()) {
-                    if (ent.retx >= 8) {
+                    if (ent.retx >= 14) {
                         dead = true
                         break
                     }
@@ -1985,9 +1987,10 @@ class MirageArqStream(
                 ackDirtyMs = 0L
             }
             if (closed && txUnacked.isEmpty() && (now - lastActivityMs) > 2000L) return false
-            if ((now - lastActivityMs) > 180_000L) dead = true
+            if ((now - lastActivityMs) > 600_000L) dead = true
         }
         if (dead) {
+            diedByTimeout = true
             resetLocal(notify = true)
             return false
         }
@@ -2019,6 +2022,7 @@ class MirageArqStream(
         val wasClosed = lock.withLock {
             val prev = closed
             closed = true
+            wasReset = true
             txUnacked.clear()
             rxOoo.clear()
             ackDirtyMs = 0L
@@ -2431,7 +2435,14 @@ class MirageTurnEngine(
             val it = streams.entries.iterator()
             while (it.hasNext()) {
                 val e = it.next()
-                if (!e.value.tick(now)) it.remove()
+                if (!e.value.tick(now)) {
+                    val deadSid = e.key
+                    val notifyRst = e.value.diedByTimeout
+                    it.remove()
+                    if (notifyRst) {
+                        sendRstThrottled(deadSid, 0)
+                    }
+                }
             }
             for (ch in channels) {
                 if (!ch.closed.get() && (now - ch.lastRefreshMs) >= 180_000L) {
