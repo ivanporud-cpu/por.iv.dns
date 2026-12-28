@@ -220,7 +220,7 @@ object MirageVkPrefs {
 
     fun isAutoMobileEnabled(context: Context): Boolean {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return sp.getBoolean(KEY_TURN_AUTO_MOBILE, true)
+        return sp.getBoolean(KEY_TURN_AUTO_MOBILE, false)
     }
 
     fun setAutoMobileEnabled(context: Context, enabled: Boolean) {
@@ -365,7 +365,7 @@ object MirageVkPrefs {
 
     fun setVkTurnArmed(context: Context, armed: Boolean) {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        sp.edit().putBoolean(KEY_VK_TURN_ARMED, armed).apply()
+        sp.edit().putBoolean(KEY_VK_TURN_ARMED, armed).commit()
     }
 
     fun isMainPorivNetWanted(context: Context): Boolean {
@@ -375,7 +375,7 @@ object MirageVkPrefs {
 
     fun setMainPorivNetWanted(context: Context, wanted: Boolean) {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        sp.edit().putBoolean(KEY_MAIN_PORIVNET_WANTED, wanted).apply()
+        sp.edit().putBoolean(KEY_MAIN_PORIVNET_WANTED, wanted).commit()
     }
 
     fun isVkTurnForceWifi(context: Context): Boolean {
@@ -385,7 +385,7 @@ object MirageVkPrefs {
 
     fun setVkTurnForceWifi(context: Context, force: Boolean) {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        sp.edit().putBoolean(KEY_VK_TURN_FORCE_WIFI, force).apply()
+        sp.edit().putBoolean(KEY_VK_TURN_FORCE_WIFI, force).commit()
     }
 
     /** Читает человеческое/маркетинговое имя телефона из Android Settings (DEVICE_NAME), иначе Build.MODEL. */

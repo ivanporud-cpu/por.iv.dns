@@ -67,6 +67,9 @@ class SmartDnsTileService : TileService() {
                 PorivNetVkTurnTileService.requestTileRefresh(this)
                 PorivNetWidgetProvider.requestUpdateAll(this)
             } else {
+                MirageVkPrefs.setMainPorivNetWanted(this, true)
+                syncTile(activeOverride = true, subtitleOverride = "Разрешите VPN…")
+                PorivNetVkTurnTileService.requestTileRefresh(this)
                 val open = Intent(this, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     .putExtra("auto_start_vpn", true)
@@ -85,16 +88,18 @@ class SmartDnsTileService : TileService() {
     private fun syncTile(activeOverride: Boolean? = null, subtitleOverride: String? = null) {
         val tile = qsTile ?: return
         val mainWanted = activeOverride ?: MirageVkPrefs.isMainPorivNetWanted(this)
+        val vkArmed = MirageVkPrefs.isVkTurnArmed(this)
         val vpnRunning = VpnStateBus.isRunning()
         val cfg = AppSettings.load(this)
-        val vkRunningNow = vpnRunning && cfg.mirageEnabled && !cfg.vlessEnabled
+        val vkRunningNow = vpnRunning && vkArmed && cfg.mirageEnabled && !cfg.vlessEnabled
         tile.state = if (mainWanted) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = "PorivNet"
         tile.icon = Icon.createWithResource(this, R.drawable.ic_tile_smartdns)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = subtitleOverride ?: when {
+                !mainWanted && vkRunningNow -> "Выкл (работает VK-TURN)"
                 !mainWanted -> "Выключен"
-                vkRunningNow -> "Вкл · на LTE активен VK-TURN"
+                vkRunningNow -> "Вкл · на LTE VK-TURN"
                 vpnRunning -> cfg.activeEngineSummary()
                 else -> "Включён"
             }

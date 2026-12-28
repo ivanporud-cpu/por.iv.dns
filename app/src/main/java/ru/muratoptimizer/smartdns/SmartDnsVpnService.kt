@@ -266,20 +266,14 @@ class SmartDnsVpnService : VpnService() {
                 vpnWorkExecutor.execute {
                     try {
                         if (vpnGeneration.get() != reqGen) return@execute
-                        val cfg = AppSettings.load(this)
-                        val pins = AppSettings.loadRankedRoutes(this)
-                        currentSettings = cfg
-                        resolver.updatePinnedRoutes(pins)
-                        if (!running.get()) {
-                            startVpnInternal(reqGen)
-                        } else {
-                            if (cfg.tunnelFingerprint() != activeTunnelFingerprint) {
-                                scheduleDebouncedTunnelRestart(400L)
-                            } else {
-                                resolver.clearCache()
-                                updateNotification()
-                            }
+                        val mainWanted = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isMainPorivNetWanted(this)
+                        val vkArmed = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnArmed(this)
+                        if (!mainWanted && !vkArmed) {
+                            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setMainPorivNetWanted(this, true)
                         }
+                        val pins = AppSettings.loadRankedRoutes(this)
+                        resolver.updatePinnedRoutes(pins)
+                        evaluateAndApplyIndependentState(reqGen, reason = "start")
                     } catch (t: Throwable) {
                         val msg = t.message ?: t.javaClass.simpleName
                         AppSettings.logE("VPN", "Ошибка обработки команды старта: $msg")
@@ -304,6 +298,12 @@ class SmartDnsVpnService : VpnService() {
 
     override fun onRevoke() {
         AppSettings.logW("VPN", "Система отозвала разрешение VPN (onRevoke)")
+        ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setMainPorivNetWanted(this, false)
+        ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setVkTurnArmed(this, false)
+        vkTurnWifiStandbyMode = false
+        ru.muratoptimizer.smartdns.mirage.MirageStateBus.update(
+            ru.muratoptimizer.smartdns.mirage.MirageRuntimeSnapshot(running = false, statusText = "Выключен", wifiStandby = false)
+        )
         abortInFlightStart()
         vpnWorkExecutor.execute { stopVpnInternal(stopServiceSelf = true) }
         super.onRevoke()
@@ -609,6 +609,15 @@ class SmartDnsVpnService : VpnService() {
 
         // vkArmed == false
         vkTurnWifiStandbyMode = false
+        ru.muratoptimizer.smartdns.mirage.MirageStateBus.update(
+            ru.muratoptimizer.smartdns.mirage.MirageRuntimeSnapshot(
+                running = false,
+                statusText = "Выключен",
+                activeSlotId = 0,
+                waitingForPc = false,
+                wifiStandby = false
+            )
+        )
         if (mainWanted) {
             val cur = AppSettings.load(this)
             val next = cur.copy(mirageEnabled = false)
@@ -618,6 +627,7 @@ class SmartDnsVpnService : VpnService() {
                 updateNotification()
                 PorivNetVkTurnTileService.requestTileRefresh(this)
                 SmartDnsTileService.requestTileRefresh(this)
+                PorivNetWidgetProvider.requestUpdateAll(this)
                 return
             }
             startVpnInternal(gen)
@@ -670,7 +680,7 @@ class SmartDnsVpnService : VpnService() {
             var cfg = currentSettings ?: AppSettings.load(this)
             val netId = WifiProfileMonitor.queryCurrentNetwork(this)
             lastHandledBgNetIdentity = netId
-            val vkTurnAutoMobStart = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isAutoMobileEnabled(this)
+            val vkTurnAutoMobStart = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnArmed(this)
             val effectiveVless = if (cfg.mirageEnabled || (vkTurnAutoMobStart && netId.kind == ActiveNetKind.MOBILE)) {
                 false
             } else {
@@ -942,7 +952,7 @@ class SmartDnsVpnService : VpnService() {
 
             // 2. Автопереключение БС/VLESS: если активен авто-VK-TURN на мобильной сети, пропускаем проверку блокировок БС!
             val freshCfg = AppSettings.load(this)
-            val vkTurnAutoMob = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isAutoMobileEnabled(this)
+            val vkTurnAutoMob = vkArmedNow
             var desiredVless = if (freshCfg.mirageEnabled || (vkTurnAutoMob && id.kind == ActiveNetKind.MOBILE)) {
                 false
             } else {
@@ -970,54 +980,16 @@ class SmartDnsVpnService : VpnService() {
                 needReload = true
             }
 
-            // 2.5. Автопереключение VK-TURN: Мобильная сеть = ВКЛ (со свежим инвайтом Я.Диск), Wi-Fi = ВЫКЛ (если не включено вручную)
-            if (isTransportFlip) {
-                ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.clearManualOverrideTransport(this)
-            }
-            if (ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isAutoMobileEnabled(this)) {
-                val tKey = when (id.kind) {
-                    ActiveNetKind.WIFI, ActiveNetKind.ETHERNET -> "WIFI"
-                    ActiveNetKind.MOBILE -> "MOBILE"
-                    ActiveNetKind.NONE -> ""
-                }
-                val manualOv = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getManualOverrideTransport(this)
-                if (tKey.isNotEmpty() && manualOv != tKey) {
-                    val curAfterVless = AppSettings.load(this)
-                    if (id.kind == ActiveNetKind.MOBILE && !curAfterVless.mirageEnabled) {
-                        AppSettings.logI("MIRAGE_AUTO", "Переход на мобильную сеть: подтягиваю инвайт Я.Диск и включаю VK-TURN")
-                        val vkCfg = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.load(this)
-                        val tok = vkCfg.turnYadiskToken.trim().ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_TOKEN }
-                        val path = vkCfg.turnYadiskPath.trim().ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_PATH }
-                        var updatedVk = vkCfg.copy(
-                            transport = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.TRANSPORT_VK_TURN,
-                            turnYadiskToken = tok,
-                            turnYadiskPath = path,
-                            turnAutoSyncYadisk = true
-                        )
-                        try {
-                            val devKey = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getOrCreateDeviceKey(this)
-                            val prefSlot = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getPreferredSlotId(this)
-                            val cands = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey)
-                            val top = cands.first()
-                            updatedVk = updatedVk.copy(turnInvite = top.token)
-                            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.saveCachedPoolCandidates(this, cands)
-                            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.savePreferredSlotId(this, top.slotId)
-                            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markInviteSyncedNow(this)
-                        } catch (e: Exception) {
-                            AppSettings.logW("MIRAGE_AUTO", "Не удалось скачать инвайт с Я.Диска (${e.message}) — использую сохранённый")
-                        }
-                        ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.save(this, updatedVk)
-                        val updated = curAfterVless.copy(mirageEnabled = true, vlessEnabled = false)
-                        currentSettings = updated
-                        AppSettings.save(this, updated)
-                        needReload = true
-                    } else if ((id.kind == ActiveNetKind.WIFI || id.kind == ActiveNetKind.ETHERNET) && curAfterVless.mirageEnabled) {
-                        AppSettings.logI("MIRAGE_AUTO", "Переход на Wi-Fi: выключаю VK-TURN (можно включить вручную)")
-                        val updated = curAfterVless.copy(mirageEnabled = false)
-                        currentSettings = updated
-                        AppSettings.save(this, updated)
-                        needReload = true
-                    }
+            // 2.5. Автомат VK-TURN управляется исключительно флагом vkArmedNow (isVkTurnArmed).
+            // Если VK-TURN выключен пользователем, на мобильной сети он НЕ включается сам обратно!
+            if (!vkArmedNow) {
+                val curAfterVless = AppSettings.load(this)
+                if (curAfterVless.mirageEnabled) {
+                    AppSettings.logI("MIRAGE_AUTO", "VK-TURN выключен пользователем — сбрасываю mirageEnabled на ${id.displayLabel()}")
+                    val updated = curAfterVless.copy(mirageEnabled = false)
+                    currentSettings = updated
+                    AppSettings.save(this, updated)
+                    needReload = true
                 }
             }
 
@@ -1026,9 +998,9 @@ class SmartDnsVpnService : VpnService() {
                 maybeRunHourlyWifiVlessSync()
             }
 
-            // Если Mirage VK-TURN был включён, но ранее не поднялся из-за ENETUNREACH (не было сети при старте),
+            // Если Mirage VK-TURN включён (vkArmedNow == true), но ранее не поднялся из-за ENETUNREACH (не было сети при старте),
             // автоматически поднимаем его сразу после появления сети!
-            if (!needReload && id.kind != ActiveNetKind.NONE) {
+            if (!needReload && vkArmedNow && id.kind != ActiveNetKind.NONE) {
                 val curMirageCheck = AppSettings.load(this)
                 if (curMirageCheck.mirageEnabled && !curMirageCheck.vlessEnabled && mirageClient == null) {
                     AppSettings.logI("MIRAGE_AUTO", "Сеть появилась (${id.displayLabel()}) — повторно поднимаю Mirage VK-TURN")

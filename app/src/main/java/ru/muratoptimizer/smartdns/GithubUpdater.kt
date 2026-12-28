@@ -62,7 +62,7 @@ object GithubUpdater {
             }
         })
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
@@ -165,6 +165,9 @@ object GithubUpdater {
                 var bestApkUrl = ""
                 var bestApkName = ""
                 var bestApkSize = 0L
+                var bestScore = Int.MIN_VALUE
+                val supportedAbis = Build.SUPPORTED_ABIS?.toList().orEmpty()
+                val primaryAbi = supportedAbis.firstOrNull().orEmpty().lowercase()
                 val assets = json.optJSONArray("assets")
                 if (assets != null) {
                     for (i in 0 until assets.length()) {
@@ -173,10 +176,29 @@ object GithubUpdater {
                         val aUrl = a.optString("browser_download_url", "").trim()
                         val aSize = a.optLong("size", 0L)
                         if (aName.endsWith(".apk", ignoreCase = true) && aUrl.startsWith("https://")) {
-                            val preferThis = bestApkUrl.isEmpty() ||
-                                (aName.contains("release", ignoreCase = true) && !bestApkName.contains("release", ignoreCase = true)) ||
-                                (!aName.contains("debug", ignoreCase = true) && bestApkName.contains("debug", ignoreCase = true))
-                            if (preferThis) {
+                            val low = aName.lowercase()
+                            val isArm64 = low.contains("arm64") || low.contains("v8a")
+                            val isArm32 = low.contains("armeabi") || low.contains("v7a") || low.contains("arm32")
+                            val isX86_64 = low.contains("x86_64")
+                            val isX86 = !isX86_64 && low.contains("x86")
+                            val hasAbiTag = isArm64 || isArm32 || isX86_64 || isX86
+                            val isUniversal = !hasAbiTag || low.contains("universal")
+
+                            var score = 0
+                            score += when {
+                                primaryAbi == "arm64-v8a" && isArm64 -> 100
+                                primaryAbi == "armeabi-v7a" && isArm32 -> 100
+                                primaryAbi == "x86_64" && isX86_64 -> 100
+                                primaryAbi == "x86" && isX86 -> 100
+                                isUniversal -> 70
+                                (isArm64 && supportedAbis.any { it.equals("arm64-v8a", true) }) -> 50
+                                (isArm32 && supportedAbis.any { it.equals("armeabi-v7a", true) }) -> 50
+                                else -> -100
+                            }
+                            if (low.contains("release")) score += 10
+                            if (low.contains("debug")) score -= 60
+                            if (score > bestScore) {
+                                bestScore = score
                                 bestApkUrl = aUrl
                                 bestApkName = aName
                                 bestApkSize = aSize

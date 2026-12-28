@@ -118,8 +118,9 @@ class MainActivity : AppCompatActivity() {
     private val speedHandler = Handler(Looper.getMainLooper())
     private lateinit var settings: SettingsSnapshot
 
-    private var activeTabIndex: Int = 0 // 0=Home, 1=AI, 2=Web, 3=DPI, 4=Telegram, 5=VLESS, 6=Settings
+    private var activeTabIndex: Int = 0 // 0=Home, 1=AI, 2=Web, 3=DPI, 4=Telegram, 5=VLESS, 6=Settings, 7=Server
     private var lastNonSettingsTab: Int = 0
+    private var serverOtaManager: ServerOtaManager? = null
 
     // --- Header & Tabs ---
     private lateinit var tabSwipePager: TabSwipePager
@@ -139,6 +140,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabBtnWeb: TextView
     private lateinit var tabBtnDpi: TextView
     private lateinit var tabBtnTelegram: TextView
+    private lateinit var tabBtnServer: TextView
     private lateinit var tabBtnVless: TextView
 
     private lateinit var panelHome: LinearLayout
@@ -311,8 +313,8 @@ class MainActivity : AppCompatActivity() {
     ) {
         renderVkTurnForceWifiButton()
         val vkArmed = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnArmed(this)
-        val vkRunning = vpnRunning && settings.mirageEnabled && !settings.vlessEnabled
-        val isOn = vkArmed || vkRunning
+        val vkRunning = vpnRunning && vkArmed && settings.mirageEnabled && !settings.vlessEnabled
+        val isOn = vkArmed
         if (vkTurnStarting) return
         btnPowerVkTurn?.setBackgroundResource(if (isOn) R.drawable.bg_power_on else R.drawable.bg_power_off)
         if (!isOn) {
@@ -661,6 +663,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val pickServerFirmwareLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            serverOtaManager?.onFirmwareUrisSelected(uris)
+        }
+    }
+
     private val unknownSourcesLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { _ ->
@@ -712,7 +722,7 @@ class MainActivity : AppCompatActivity() {
                     turnAutoSyncYadisk = true
                 )
             )
-            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setAutoMobileEnabled(this, true)
+            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setAutoMobileEnabled(this, false)
             ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.markOptimalDefaultsV1114cApplied(this)
             AppSettings.logI("APP", "✓ Применены оптимальные настройки по умолчанию (v11.14c: сразу в туннель, AdBlock=ВКЛ, БС-детектор=ВЫКЛ, IPv6/QUIC-отбой=ВКЛ)")
         }
@@ -878,7 +888,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleAutoStartIntent(launchIntent: Intent?, allowFromSetting: Boolean) {
         if (launchIntent?.getBooleanExtra("auto_start_vk_turn", false) == true) {
-            toggleVkTurnQuickStart()
+            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setVkTurnArmed(this, true)
+            SmartDnsTileService.requestTileRefresh(this)
+            PorivNetVkTurnTileService.requestTileRefresh(this)
+            val prep = try { VpnService.prepare(this) } catch (_: Exception) { null }
+            if (prep != null) {
+                requestStartVpn()
+            } else {
+                SmartDnsVpnService.syncIndependentState(this)
+            }
+            renderVkTurnPowerButton(VpnStateBus.isRunning())
             return
         }
         val explicitAutoStart = launchIntent?.getBooleanExtra("auto_start_vpn", false) == true
@@ -886,7 +905,12 @@ class MainActivity : AppCompatActivity() {
             pendingAutoMinimize = true
         }
         val shouldConnect = explicitAutoStart || (allowFromSetting && settings.autoStartOnBoot)
-        if (shouldConnect && !VpnStateBus.isRunning()) {
+        if (shouldConnect && (!VpnStateBus.isRunning() || explicitAutoStart)) {
+            if (explicitAutoStart) {
+                ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setMainPorivNetWanted(this, true)
+                SmartDnsTileService.requestTileRefresh(this)
+                PorivNetVkTurnTileService.requestTileRefresh(this)
+            }
             AppSettings.logI("APP", "Автоподключение при запуске (explicit=$explicitAutoStart, tv=${isTelevision()}, minimize=$pendingAutoMinimize)")
             requestStartVpn()
         } else if (pendingAutoMinimize && VpnStateBus.isRunning()) {
@@ -909,6 +933,9 @@ class MainActivity : AppCompatActivity() {
             tvPowerVkTurnTitle?.text = "🚀 VK-TURN"
             tvPowerVkTurnSub?.text = "Отключение VK-TURN…"
             SmartDnsVpnService.syncIndependentState(this)
+            SmartDnsTileService.requestTileRefresh(this)
+            PorivNetVkTurnTileService.requestTileRefresh(this)
+            PorivNetWidgetProvider.requestUpdateAll(this)
             renderVkTurnPowerButton(VpnStateBus.isRunning())
             return
         }
@@ -917,6 +944,8 @@ class MainActivity : AppCompatActivity() {
         val prep = try { android.net.VpnService.prepare(this) } catch (_: Exception) { null }
         if (prep != null) {
             ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setVkTurnArmed(this, true)
+            SmartDnsTileService.requestTileRefresh(this)
+            PorivNetVkTurnTileService.requestTileRefresh(this)
             requestStartVpn()
             return
         }
@@ -925,6 +954,9 @@ class MainActivity : AppCompatActivity() {
         tvPowerVkTurnTitle?.text = "⟳ VK-TURN"
         tvPowerVkTurnSub?.text = "Проверка сети (Wi-Fi = нативно, LTE = туннель)…"
         SmartDnsVpnService.syncIndependentState(this)
+        SmartDnsTileService.requestTileRefresh(this)
+        PorivNetVkTurnTileService.requestTileRefresh(this)
+        PorivNetWidgetProvider.requestUpdateAll(this)
         renderVkTurnPowerButton(VpnStateBus.isRunning())
     }
 
@@ -1191,6 +1223,7 @@ class MainActivity : AppCompatActivity() {
         VlessStateBus.removeListener(vlessStateListener)
         ru.muratoptimizer.smartdns.mirage.MirageStateBus.removeListener(mirageStateListener)
         TgWsPlusManager.removeListener(plusTgWsListener)
+        serverOtaManager?.setTabVisible(false)
         scheduleAutoCloseGuiIfNeeded()
     }
 
@@ -1208,6 +1241,8 @@ class MainActivity : AppCompatActivity() {
         tgCancelFlag.set(true)
         vlessCancelFlag.set(true)
         wifiMonitor?.stop()
+        serverOtaManager?.destroy()
+        serverOtaManager = null
         uiScope.cancel()
         super.onDestroy()
     }
@@ -1314,6 +1349,7 @@ class MainActivity : AppCompatActivity() {
         tabBtnWeb = findViewById(R.id.tabBtnWeb)
         tabBtnDpi = findViewById(R.id.tabBtnDpi)
         tabBtnTelegram = findViewById(R.id.tabBtnTelegram)
+        tabBtnServer = findViewById(R.id.tabBtnServer)
         tabBtnVless = findViewById(R.id.tabBtnVless)
 
         panelHome = findViewById(R.id.panelHome)
@@ -1586,12 +1622,23 @@ class MainActivity : AppCompatActivity() {
         tvDnsLogs = findViewById(R.id.tvDnsLogs)
         tvDiagLogsHeader = findViewById(R.id.tvDiagLogsHeader)
         tvDiagLogs = findViewById(R.id.tvDiagLogs)
+        findViewById<View>(R.id.panelServerOta)?.let { srvPanel ->
+            serverOtaManager = ServerOtaManager(this, srvPanel) {
+                awaitingExternalResult = true
+                try {
+                    pickServerFirmwareLauncher.launch(arrayOf("*/*"))
+                } catch (e: Exception) {
+                    awaitingExternalResult = false
+                    Toast.makeText(this, "Не удалось открыть выбор файла: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     private fun setupTvRemoteFocusAnimations() {
         val focusables: List<View> = buildList {
             addAll(listOf(
-                tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnVless, btnSettingsHeader, btnSettingsBack,
+                tabBtnHome, tabBtnAi, tabBtnWeb, tabBtnDpi, tabBtnTelegram, tabBtnServer, tabBtnVless, btnSettingsHeader, btnSettingsBack,
                 btnVlessToggleMode, btnVlessCheckNow, btnVlessNextReserve, btnVlessPreferReality, btnVlessAutoFailover,
                 btnVlessBypassRu, btnVlessExcludeRu, btnVlessAutoNetSwitch, btnVlessWifiHourlySync,
                 btnVlessDownloadLists, btnVlessTestPool, btnVlessClearCache, btnVlessDownloadLog, btnVlessMirageConfig,
@@ -1881,7 +1928,7 @@ class MainActivity : AppCompatActivity() {
             onPagerPageChanged(idx)
         }
         tabSwipePager.onPageChanged = { idx ->
-            activeTabIndex = idx.coerceIn(0, 6)
+            activeTabIndex = idx.coerceIn(0, 7)
             syncHomeTabActiveState()
         }
         tabSwipePager.onScrollStateChanged = { state ->
@@ -1893,7 +1940,7 @@ class MainActivity : AppCompatActivity() {
             if (activeTabIndex == 6) {
                 selectTab(lastNonSettingsTab, animated = true)
             } else {
-                lastNonSettingsTab = if (activeTabIndex == 5) 0 else activeTabIndex.coerceIn(0, 4)
+                lastNonSettingsTab = if (activeTabIndex == 5 || activeTabIndex == 6) 0 else activeTabIndex.coerceIn(0, 7)
                 selectTab(6, animated = true)
             }
         }
@@ -1932,6 +1979,7 @@ class MainActivity : AppCompatActivity() {
         tabBtnWeb.setOnClickListener { selectTab(2, animated = true) }
         tabBtnDpi.setOnClickListener { selectTab(3, animated = true) }
         tabBtnTelegram.setOnClickListener { selectTab(4, animated = true) }
+        tabBtnServer.setOnClickListener { selectTab(7, animated = true) }
         tabBtnVless.setOnClickListener { selectTab(5, animated = true) }
 
         for ((key, tile) in serviceTiles) {
@@ -1991,6 +2039,9 @@ class MainActivity : AppCompatActivity() {
                 tvHeaderStatus.text = "Отключение PorivNet…"
                 tvHeaderStatus.setTextColor(Color.parseColor("#93A7C6"))
                 SmartDnsVpnService.syncIndependentState(this)
+                SmartDnsTileService.requestTileRefresh(this)
+                PorivNetVkTurnTileService.requestTileRefresh(this)
+                PorivNetWidgetProvider.requestUpdateAll(this)
                 renderRuntime(VpnStateBus.snapshot())
             } else {
                 lastShownVpnError = ""
@@ -2003,6 +2054,9 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     SmartDnsVpnService.syncIndependentState(this)
                 }
+                SmartDnsTileService.requestTileRefresh(this)
+                PorivNetVkTurnTileService.requestTileRefresh(this)
+                PorivNetWidgetProvider.requestUpdateAll(this)
                 renderRuntime(VpnStateBus.snapshot())
             }
         }
@@ -2522,11 +2576,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun selectTab(idx: Int, animated: Boolean = true) {
-        var target = idx.coerceIn(0, 6)
+        var target = idx.coerceIn(0, 7)
         if (target == 5) {
             target = if (activeTabIndex >= 6) 4 else 6
         }
-        if (target in 0..4) {
+        if (target != 5 && target != 6) {
             lastNonSettingsTab = target
         }
         activeTabIndex = target
@@ -2536,13 +2590,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onPagerPageChanged(idx: Int) {
-        val raw = idx.coerceIn(0, 6)
+        val raw = idx.coerceIn(0, 7)
         if (raw == 5) {
             val skip = if (activeTabIndex >= 6) 4 else 6
             selectTab(skip, animated = false)
             return
         }
-        if (raw in 0..4) {
+        if (raw != 5 && raw != 6) {
             lastNonSettingsTab = raw
         }
         activeTabIndex = raw
@@ -2570,6 +2624,7 @@ class MainActivity : AppCompatActivity() {
                 for (tv in serviceTiles.values) tv.redShimmer?.setAnimating(false)
             }
         }
+        serverOtaManager?.setTabVisible(isActivityVisible && activeTabIndex == 7)
     }
 
     private fun updateTabIndicators(target: Int) {
@@ -2577,6 +2632,7 @@ class MainActivity : AppCompatActivity() {
         for (i in tabs.indices) {
             tabs[i].setBackgroundResource(if (i == target) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         }
+        tabBtnServer.setBackgroundResource(if (target == 7) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
         btnSettingsHeader.setBackgroundResource(if (target == 6) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
     }
 

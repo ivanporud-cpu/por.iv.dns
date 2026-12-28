@@ -59,6 +59,9 @@ class PorivNetVkTurnTileService : TileService() {
 
         val prep = try { VpnService.prepare(this) } catch (_: Exception) { null }
         if (prep != null) {
+            MirageVkPrefs.setVkTurnArmed(this, true)
+            syncTile(activeOverride = true, subtitleOverride = "Разрешите VPN…")
+            SmartDnsTileService.requestTileRefresh(this)
             val open = Intent(this, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .putExtra("auto_start_vk_turn", true)

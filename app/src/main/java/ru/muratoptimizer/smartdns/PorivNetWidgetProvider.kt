@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.view.View
 import android.widget.RemoteViews
+import ru.muratoptimizer.smartdns.mirage.MirageVkPrefs
 import ru.muratoptimizer.smartdns.vless.VlessStateBus
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
@@ -67,12 +68,15 @@ class PorivNetWidgetProvider : AppWidgetProvider() {
         val appCtx = context.applicationContext
         when (intent.action) {
             ACTION_TOGGLE_VPN -> {
-                if (VpnStateBus.isRunning()) {
-                    SmartDnsVpnService.stopService(appCtx)
+                val mainWantedNow = MirageVkPrefs.isMainPorivNetWanted(appCtx)
+                if (mainWantedNow) {
+                    MirageVkPrefs.setMainPorivNetWanted(appCtx, false)
+                    SmartDnsVpnService.syncIndependentState(appCtx)
                 } else {
+                    MirageVkPrefs.setMainPorivNetWanted(appCtx, true)
                     val prep = try { VpnService.prepare(appCtx) } catch (_: Exception) { null }
                     if (prep == null) {
-                        SmartDnsVpnService.startService(appCtx)
+                        SmartDnsVpnService.syncIndependentState(appCtx)
                     } else {
                         val open = Intent(appCtx, MainActivity::class.java).apply {
                             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -81,6 +85,8 @@ class PorivNetWidgetProvider : AppWidgetProvider() {
                         try { appCtx.startActivity(open) } catch (_: Exception) {}
                     }
                 }
+                SmartDnsTileService.requestTileRefresh(appCtx)
+                PorivNetVkTurnTileService.requestTileRefresh(appCtx)
                 requestUpdateAll(appCtx, immediate = true)
             }
             ACTION_TOGGLE_VLESS -> {
