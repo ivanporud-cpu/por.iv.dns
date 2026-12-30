@@ -322,6 +322,14 @@
     </LinearLayout>
 
     <!-- Горизонтальный пейджер вкладок: при свайпе видны и текущий, и соседний экраны -->
+    <ru.muratoptimizer.smartdns.NeuralStatusBarView
+        android:id="@+id/mainNeuralStatusBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="14dp"
+        android:layout_marginBottom="6dp"
+        android:visibility="gone" />
+
     <ru.muratoptimizer.smartdns.TabSwipePager
         android:id="@+id/tabSwipePager"
         android:layout_width="match_parent"
@@ -2867,21 +2875,50 @@
                         android:textSize="12sp"
                         android:textStyle="bold" />
                     <TextView
+                        android:id="@+id/btnVlessClearCache"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="0.75"
+                        android:background="@drawable/bg_btn_red"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:padding="10dp"
+                        android:text="🧹 Кэш"
+                        android:textColor="#FEF2F2"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+                    <TextView
                         android:id="@+id/btnVlessDownloadLog"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="6dp"
                         android:layout_weight="0.65"
-                        android:background="@drawable/bg_focus_item"
+                        android:background="@drawable/bg_btn_blue"
                         android:clickable="true"
                         android:focusable="true"
                         android:gravity="center"
                         android:padding="10dp"
                         android:text="⬇ Лог"
-                        android:textColor="#38BDF8"
+                        android:textColor="#EFF6FF"
                         android:textSize="11.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>
+                <TextView
+                    android:id="@+id/btnVlessMirageConfig"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_btn_blue"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:padding="9dp"
+                    android:text="☁ Mirage Pure-Disk (Яндекс Диск · 0 ₽)"
+                    android:textColor="#EFF6FF"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
                 <ProgressBar
                     android:id="@+id/pbVlessScan"
                     style="?android:attr/progressBarStyleHorizontal"
@@ -4077,6 +4114,24 @@
                 </LinearLayout>
                 
                 <LinearLayout
+                    android:id="@+id/rowMirageTestMode"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_focus_item"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:padding="11dp">
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="🧪 Чистый тест Mirage (откл. плитки, DNS AI/Web, DPIOff)" android:textColor="@color/text_primary" android:textSize="13sp" android:textStyle="bold" />
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="При активном Mirage гасит плитки, SmartDNS, DPIOff, TG-релей и обход РФ-прил." android:textColor="@color/text_secondary" android:textSize="11sp" />
+                    </LinearLayout>
+                    <TextView android:id="@+id/tvMirageTestModeState" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="ВКЛ" android:textColor="#34D399" android:textSize="12.5sp" android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
                     android:id="@+id/rowAnonymizeLogs"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -4132,10 +4187,15 @@
                         <TextView android:id="@+id/btnDownloadJournal" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center" android:padding="10dp" android:text="⬇ Журнал DNS" android:textColor="#34D399" android:textSize="12sp" android:textStyle="bold" />
                         <TextView android:id="@+id/btnDownloadLog" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="8dp" android:layout_weight="1" android:background="@drawable/bg_focus_item" android:clickable="true" android:focusable="true" android:gravity="center" android:padding="10dp" android:text="⬇ Полный лог" android:textColor="#38BDF8" android:textSize="12sp" android:textStyle="bold" />
                     </LinearLayout>
+                    <TextView android:id="@+id/btnClearLog" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:background="@drawable/bg_btn_red" android:clickable="true" android:focusable="true" android:gravity="center" android:padding="10dp" android:text="🗑 Очистить лог и журнал DNS" android:textColor="#FEF2F2" android:textSize="12sp" android:textStyle="bold" />
                     <TextView android:id="@+id/tvDnsLogsHeader" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="ПОСЛЕДНИЕ DNS-ЗАПРОСЫ" android:textColor="@color/text_secondary" android:textSize="10.5sp" android:textStyle="bold" />
-                    <TextView android:id="@+id/tvDnsLogs" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:fontFamily="monospace" android:text="Ожидание включения…" android:textColor="@color/text_secondary" android:textSize="10.5sp" />
+                    <ScrollView android:id="@+id/svDnsLogs" android:layout_width="match_parent" android:layout_height="170dp" android:layout_marginTop="4dp" android:background="@drawable/bg_panel_sub" android:fadingEdgeLength="18dp" android:fillViewport="true" android:overScrollMode="ifContentScrolls" android:requiresFadingEdge="vertical" android:scrollbars="vertical">
+                        <TextView android:id="@+id/tvDnsLogs" android:layout_width="match_parent" android:layout_height="wrap_content" android:fontFamily="monospace" android:padding="8dp" android:text="Ожидание включения…" android:textColor="@color/text_secondary" android:textSize="10.5sp" android:textIsSelectable="true" />
+                    </ScrollView>
                     <TextView android:id="@+id/tvDiagLogsHeader" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="ДИАГНОСТИЧЕСКИЙ ЛОГ" android:textColor="@color/text_secondary" android:textSize="10.5sp" android:textStyle="bold" />
-                    <TextView android:id="@+id/tvDiagLogs" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:fontFamily="monospace" android:text="События появятся здесь…" android:textColor="@color/text_secondary" android:textSize="10.5sp" />
+                    <ScrollView android:id="@+id/svDiagLogs" android:layout_width="match_parent" android:layout_height="190dp" android:layout_marginTop="4dp" android:background="@drawable/bg_panel_sub" android:fadingEdgeLength="18dp" android:fillViewport="true" android:overScrollMode="ifContentScrolls" android:requiresFadingEdge="vertical" android:scrollbars="vertical">
+                        <TextView android:id="@+id/tvDiagLogs" android:layout_width="match_parent" android:layout_height="wrap_content" android:fontFamily="monospace" android:padding="8dp" android:text="События появятся здесь…" android:textColor="@color/text_secondary" android:textSize="10.5sp" android:textIsSelectable="true" />
+                    </ScrollView>
                 </LinearLayout>
             </LinearLayout>
             </LinearLayout>
@@ -4192,13 +4252,13 @@
                         android:id="@+id/btnServerOtaRefresh"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:background="@drawable/bg_focus_item"
+                        android:background="@drawable/bg_btn_blue"
                         android:clickable="true"
                         android:focusable="true"
                         android:paddingHorizontal="10dp"
                         android:paddingVertical="8dp"
                         android:text="🔄"
-                        android:textColor="@color/text_primary"
+                        android:textColor="#EFF6FF"
                         android:textSize="13sp"
                         android:textStyle="bold" />
 
@@ -4217,6 +4277,13 @@
                         android:textSize="11.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>
+
+                <ru.muratoptimizer.smartdns.NeuralStatusBarView
+                    android:id="@+id/serverOtaStatusBar"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="8dp"
+                    android:visibility="gone" />
 
                 <LinearLayout
                     android:id="@+id/cardServerOtaBanner"
@@ -4325,13 +4392,13 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginStart="6dp"
-                            android:background="@drawable/bg_focus_item"
+                            android:background="@drawable/bg_btn_red"
                             android:clickable="true"
                             android:focusable="true"
                             android:paddingHorizontal="8dp"
                             android:paddingVertical="5dp"
                             android:text="🔄 Рестарт"
-                            android:textColor="#FBBF24"
+                            android:textColor="#FEF2F2"
                             android:textSize="11sp"
                             android:textStyle="bold" />
                     </LinearLayout>
@@ -4387,13 +4454,13 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
-                        android:background="@drawable/bg_focus_item"
+                        android:background="@drawable/bg_btn_blue"
                         android:clickable="true"
                         android:focusable="true"
                         android:gravity="center"
                         android:padding="12dp"
                         android:text="📥 Выбрать .zip архив или файлы прошивки"
-                        android:textColor="#38BDF8"
+                        android:textColor="#EFF6FF"
                         android:textSize="13sp"
                         android:textStyle="bold" />
 
@@ -4420,13 +4487,13 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:background="@drawable/bg_tile_ok"
+                            android:background="@drawable/bg_btn_green"
                             android:clickable="true"
                             android:focusable="true"
                             android:gravity="center"
                             android:padding="11dp"
                             android:text="🚀 Отправить на ПК"
-                            android:textColor="#F3F7FF"
+                            android:textColor="#ECFDF5"
                             android:textSize="12.5sp"
                             android:textStyle="bold" />
 
@@ -4436,13 +4503,13 @@
                             android:layout_height="wrap_content"
                             android:layout_marginStart="8dp"
                             android:layout_weight="1"
-                            android:background="@drawable/bg_seg_selected"
+                            android:background="@drawable/bg_btn_blue"
                             android:clickable="true"
                             android:focusable="true"
                             android:gravity="center"
                             android:padding="11dp"
                             android:text="🚀 На ВСЕ онлайн"
-                            android:textColor="#F3F7FF"
+                            android:textColor="#EFF6FF"
                             android:textSize="12.5sp"
                             android:textStyle="bold" />
                     </LinearLayout>
@@ -4477,13 +4544,13 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
-                        android:background="@drawable/bg_tile_warn"
+                        android:background="@drawable/bg_btn_red"
                         android:clickable="true"
                         android:focusable="true"
                         android:gravity="center"
                         android:padding="11dp"
                         android:text="⏪ Откатить прошивку"
-                        android:textColor="#F3F7FF"
+                        android:textColor="#FEF2F2"
                         android:textSize="12.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>
@@ -4541,17 +4608,28 @@
                             android:textStyle="bold" />
                     </LinearLayout>
 
-                    <TextView
-                        android:id="@+id/tvServerOtaLog"
+                    <ScrollView
+                        android:id="@+id/svServerOtaLog"
                         android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
+                        android:layout_height="185dp"
                         android:layout_marginTop="6dp"
                         android:background="@drawable/bg_panel_sub"
-                        android:fontFamily="monospace"
-                        android:padding="8dp"
-                        android:text="События OTA появятся здесь…"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="10.5sp" />
+                        android:fadingEdgeLength="18dp"
+                        android:fillViewport="true"
+                        android:overScrollMode="ifContentScrolls"
+                        android:requiresFadingEdge="vertical"
+                        android:scrollbars="vertical">
+                        <TextView
+                            android:id="@+id/tvServerOtaLog"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="monospace"
+                            android:padding="9dp"
+                            android:text="События OTA появятся здесь…"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="10.5sp"
+                            android:textIsSelectable="true" />
+                    </ScrollView>
                 </LinearLayout>
             </LinearLayout>
         </ScrollView>

@@ -121,6 +121,10 @@ class MainActivity : AppCompatActivity() {
     private var activeTabIndex: Int = 0 // 0=Home, 1=AI, 2=Web, 3=DPI, 4=Telegram, 5=VLESS, 6=Settings, 7=Server
     private var lastNonSettingsTab: Int = 0
     private var serverOtaManager: ServerOtaManager? = null
+    private var neuralBackdropView: NeuralBackdropView? = null
+    private var mainNeuralStatusBar: NeuralStatusBarView? = null
+    private var svDnsLogs: ScrollView? = null
+    private var svDiagLogs: ScrollView? = null
 
     // --- Header & Tabs ---
     private lateinit var tabSwipePager: TabSwipePager
@@ -323,18 +327,20 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val slotId = mSnap.activeSlotId
+        val srvName = mSnap.activeServerName.trim()
+        val srvBadge = if (srvName.isNotEmpty()) "$srvName · " else ""
         tvPowerVkTurnTitle?.text = when {
             mSnap.wifiStandby && !vkRunning -> "🏠 VK-TURN · АВТО (Wi-Fi)"
-            slotId > 0 && !mSnap.waitingForPc && vkRunning -> "🚀 VK-TURN · СЛОТ #$slotId"
+            slotId > 0 && !mSnap.waitingForPc && vkRunning -> "🚀 VK-TURN · ${srvBadge}S$slotId"
             mSnap.waitingForPc -> "⏳ VK-TURN · ЖДУ ПК…"
-            vkRunning -> "🚀 VK-TURN · АКТИВЕН"
+            vkRunning -> if (srvName.isNotEmpty()) "🚀 VK-TURN · $srvName" else "🚀 VK-TURN · АКТИВЕН"
             else -> "🏠 VK-TURN · АВТО (Wi-Fi)"
         }
         val mSt = mSnap.statusText
         tvPowerVkTurnSub?.text = mSt.ifBlank {
             when {
                 mSnap.wifiStandby -> "Дома нативный Wi-Fi · сам включится на LTE"
-                slotId > 0 -> "Подключён к Слоту #$slotId · нажмите для выключения"
+                slotId > 0 -> "Сервер: ${srvName.ifEmpty { "ПК" }} · Слот #$slotId · нажмите для выключения"
                 else -> "Автоподхват при старте ПК…"
             }
         }
@@ -695,6 +701,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        UiMotionHelper.enforcePortraitOnPhone(this)
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
@@ -750,6 +757,9 @@ class MainActivity : AppCompatActivity() {
 
         bindViews()
         setupTvRemoteFocusAnimations()
+        if (!UiMotionHelper.isTv(this)) {
+            findViewById<View>(R.id.rootContainer)?.let { UiMotionHelper.attachSpringPressToButtons(it) }
+        }
         setupSpinners()
         setupClicks()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -865,6 +875,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        neuralBackdropView?.setPaused(false)
         val prevStratId = settings.activeStrategyId
         settings = AppSettings.load(this)
         renderSettings()
@@ -1202,6 +1213,11 @@ class MainActivity : AppCompatActivity() {
         syncHomeTabActiveState()
         updatePrivateDnsWarning()
         updateScanWakeLockState()
+    }
+
+    override fun onPause() {
+        neuralBackdropView?.setPaused(true)
+        super.onPause()
     }
 
     override fun onStop() {
@@ -1619,6 +1635,12 @@ class MainActivity : AppCompatActivity() {
         btnDownloadLog = findViewById(R.id.btnDownloadLog)
         btnClearLog = findViewById(R.id.btnClearLog)
         tvDnsLogsHeader = findViewById(R.id.tvDnsLogsHeader)
+        neuralBackdropView = findViewById(R.id.neuralBackdropView)
+        mainNeuralStatusBar = findViewById(R.id.mainNeuralStatusBar)
+        svDnsLogs = findViewById(R.id.svDnsLogs)
+        svDiagLogs = findViewById(R.id.svDiagLogs)
+        svDnsLogs?.let { UiMotionHelper.enableSmoothNestedScroll(it) }
+        svDiagLogs?.let { UiMotionHelper.enableSmoothNestedScroll(it) }
         tvDnsLogs = findViewById(R.id.tvDnsLogs)
         tvDiagLogsHeader = findViewById(R.id.tvDiagLogsHeader)
         tvDiagLogs = findViewById(R.id.tvDiagLogs)
@@ -2466,6 +2488,7 @@ class MainActivity : AppCompatActivity() {
 
         // Plus sub-menu clicks (Настройки -> Доп. функции Plus)
         rowPlusSubmenuHeader.setOnClickListener {
+            UiMotionHelper.animateLayoutChange(panelSettings)
             plusSubmenuExpanded = !plusSubmenuExpanded
             layoutPlusSubmenuBody.visibility = if (plusSubmenuExpanded) View.VISIBLE else View.GONE
             if (plusSubmenuExpanded && cachedInstalledRuAppsCount < 0) {
@@ -2639,6 +2662,22 @@ class MainActivity : AppCompatActivity() {
     private fun showNotice(text: String, hexColor: String) {
         tvHomeNotice.setTextColor(Color.parseColor(hexColor))
         tvHomeNotice.text = text
+        val low = text.lowercase()
+        val isBusyMsg = text.startsWith("⟳") || text.startsWith("⏳") ||
+            low.contains("запуск") || low.contains("проверя") || low.contains("сканир") ||
+            low.contains("подключ") || low.contains("загруз") || low.contains("считыв") ||
+            low.contains("подбор") || low.contains("ожидани")
+        if (isBusyMsg) {
+            mainNeuralStatusBar?.showBusy(text, NeuralStatusBarView.Mode.LOADING)
+        } else if (text.startsWith("✖")) {
+            mainNeuralStatusBar?.showResult(text, ok = false)
+            mainNeuralStatusBar?.postDelayed({ mainNeuralStatusBar?.hideBar() }, 4500L)
+        } else if (text.startsWith("✓")) {
+            mainNeuralStatusBar?.showResult(text, ok = true)
+            mainNeuralStatusBar?.postDelayed({ mainNeuralStatusBar?.hideBar() }, 2400L)
+        } else {
+            mainNeuralStatusBar?.hideBar()
+        }
     }
 
     private fun requestStartVpn() {

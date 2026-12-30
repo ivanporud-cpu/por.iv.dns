@@ -68,7 +68,8 @@ data class MirageRuntimeSnapshot(
     val lastError: String = "",
     val activeSlotId: Int = 0,
     val waitingForPc: Boolean = false,
-    val wifiStandby: Boolean = false
+    val wifiStandby: Boolean = false,
+    val activeServerName: String = ""
 )
 
 object MirageStateBus {
@@ -680,6 +681,7 @@ class MirageClient(
         var connectedEng: MirageTurnEngine? = null
         var connectedCfg: MirageTurnInviteConfig? = null
         var connectedSlotId = prefSlotId.coerceAtLeast(1)
+        var connectedServerName = ""
         var connectedSource = "кэш"
         var lastConnectErr = "ПК ещё не запущен"
 
@@ -712,6 +714,7 @@ class MirageClient(
                 connectedCfg = finalCfg
                 connectedSlotId = cand.slotId
                 connectedSource = cand.source
+                connectedServerName = cand.serverName.ifBlank { finalCfg.serverName }
                 MirageVkPrefs.savePreferredSlotId(context, cand.slotId)
                 MirageVkPrefs.save(
                     context,
@@ -766,6 +769,7 @@ class MirageClient(
                     initialEng = connectedEng,
                     initialCfg = connectedCfg,
                     initialSlotId = if (connectedEng != null) connectedSlotId else 0,
+                    initialServerName = if (connectedEng != null) connectedServerName else "",
                     vkCfg = vkCfg.copy(
                         turnYadiskToken = effectiveYadiskToken,
                         turnYadiskPath = effectiveYadiskPath,
@@ -782,7 +786,8 @@ class MirageClient(
                         running = true,
                         statusText = "🚀 VK-TURN [S$connectedSlotId] (${connectedEng.activeChannelCount()}/${connectedEng.totalChannelCount()} ${connectedCfg.transport.uppercase()} · OK)",
                         activeSlotId = connectedSlotId,
-                        waitingForPc = false
+                        waitingForPc = false,
+                        activeServerName = connectedServerName
                     )
                 )
                 AppSettings.logI(
@@ -818,12 +823,14 @@ class MirageClient(
         initialEng: MirageTurnEngine?,
         initialCfg: MirageTurnInviteConfig?,
         initialSlotId: Int,
+        initialServerName: String = "",
         vkCfg: MirageVkConfig,
         initialNeedSlotSentMs: Long = 0L
     ) {
         var eng: MirageTurnEngine? = initialEng
         var cfg: MirageTurnInviteConfig? = initialCfg
         var curSlotId = initialSlotId
+        var curServerName = initialServerName
         val deviceKey = MirageVkPrefs.getOrCreateDeviceKey(context)
         val friendlyName = MirageVkPrefs.getFriendlyDeviceName(context)
         val jitterMs = (MirageTurnInviteParser.deviceCrcIndex(deviceKey, 5) * 120L)
@@ -917,6 +924,7 @@ class MirageClient(
                     var switchedCfg: MirageTurnInviteConfig? = null
                     var switchedSlotId = 0
                     var switchedSource = ""
+                    var switchedServerName = ""
                     var startErr = ""
 
                     for (cand in reconnCands) {
@@ -945,6 +953,7 @@ class MirageClient(
                             switchedCfg = tryCfg
                             switchedSlotId = cand.slotId
                             switchedSource = cand.source
+                            switchedServerName = cand.serverName.ifBlank { tryCfg.serverName }
                             MirageVkPrefs.savePreferredSlotId(context, cand.slotId)
                             if (cand.token.startsWith("mirage-turn://")) {
                                 MirageVkPrefs.save(context, vkCfg.copy(turnInvite = cand.token))
@@ -964,6 +973,7 @@ class MirageClient(
                         eng = switchedEng
                         cfg = switchedCfg
                         curSlotId = switchedSlotId
+                        curServerName = switchedServerName
                         bridgeAlive = true
                         lastRx = 0L
                         lastTx = 0L
@@ -976,7 +986,8 @@ class MirageClient(
                                 running = true,
                                 statusText = "🚀 VK-TURN [S$curSlotId] (${switchedEng.activeChannelCount()}/${switchedEng.totalChannelCount()} ${switchedCfg.transport.uppercase()} · OK)",
                                 activeSlotId = curSlotId,
-                                waitingForPc = false
+                                waitingForPc = false,
+                                activeServerName = curServerName
                             )
                         )
                         continue
@@ -1047,7 +1058,8 @@ class MirageClient(
                         lastSeq = liveEng.pingMs,
                         lastError = lastError,
                         activeSlotId = curSlotId,
-                        waitingForPc = false
+                        waitingForPc = false,
+                        activeServerName = curServerName
                     )
                 )
 

@@ -60,7 +60,8 @@ data class MirageTurnInviteConfig(
     val pskBytes: ByteArray,
     val relays: List<Pair<String, Int>>,
     val paceMbps: Double,
-    val timestamp: Long
+    val timestamp: Long,
+    val serverName: String = ""
 ) {
     fun withTransportOverride(overrideMode: String): MirageTurnInviteConfig {
         return when (overrideMode.lowercase()) {
@@ -79,7 +80,8 @@ data class MiragePoolSlot(
     val clients: Int,
     val host: String,
     val token: String,
-    val devs: List<String> = emptyList()
+    val devs: List<String> = emptyList(),
+    val serverName: String = ""
 )
 
 data class MiragePoolSnapshot(
@@ -88,7 +90,8 @@ data class MiragePoolSnapshot(
     val slotsTotal: Int,
     val slotsAlive: Int,
     val slots: List<MiragePoolSlot>,
-    val source: String
+    val source: String,
+    val serverName: String = ""
 )
 
 data class MirageVkBotCreds(
@@ -177,8 +180,9 @@ object MirageTurnInviteParser {
         }
         val pace = obj.optDouble("pace", 3.8)
         val ts = obj.optLong("ts", 0L)
+        val srv = obj.optString("srv", "").trim().ifBlank { obj.optString("pc", "").trim() }
         require(relays.isNotEmpty()) { "В инвайте нет адресов Relay ПК" }
-        return MirageTurnInviteConfig(host, port, tr, user, pass, pskBytes, relays, pace, ts)
+        return MirageTurnInviteConfig(host, port, tr, user, pass, pskBytes, relays, pace, ts, srv)
     }
 
     // ==================== ЯНДЕКС ДИСК CLOUD-API (custom_properties — работает на LTE без uploader*!) ====================
@@ -422,7 +426,8 @@ object MirageTurnInviteParser {
                             ts = o.optLong("ts", 0L),
                             clients = o.optInt("cli", 0),
                             host = o.optString("host", ""),
-                            token = tok
+                            token = tok,
+                            serverName = o.optString("srv", "").trim().ifBlank { o.optString("pc", "").trim() }
                         )
                     )
                 }
@@ -437,7 +442,8 @@ object MirageTurnInviteParser {
             slotsTotal = meta?.optInt("slots_total", slots.size) ?: slots.size,
             slotsAlive = slots.size,
             slots = slots.sortedBy { it.slotId },
-            source = "Я.Диск API"
+            source = "Я.Диск API",
+            serverName = meta?.optString("srv", "")?.trim().orEmpty().ifBlank { meta?.optString("pc", "")?.trim().orEmpty() }
         )
     }
 
@@ -456,7 +462,8 @@ object MirageTurnInviteParser {
                         ts = o.optLong("ts", 0L),
                         clients = o.optInt("cli", 0),
                         host = o.optString("host", ""),
-                        token = tok
+                        token = tok,
+                        serverName = o.optString("srv", "").trim().ifBlank { o.optString("pc", "").trim() }
                     )
                 )
             }
@@ -469,7 +476,8 @@ object MirageTurnInviteParser {
             slotsTotal = obj.optInt("slots_total", slots.size),
             slotsAlive = slots.size,
             slots = slots.sortedBy { it.slotId },
-            source = source
+            source = source,
+            serverName = obj.optString("srv", "").trim().ifBlank { obj.optString("pc", "").trim() }
         )
     }
 
@@ -518,7 +526,8 @@ object MirageTurnInviteParser {
                                                 clients = o.optInt("cli", 0),
                                                 host = o.optString("host", ""),
                                                 token = tok,
-                                                devs = devsList
+                                                devs = devsList,
+                                                serverName = o.optString("srv", "").trim().ifBlank { o.optString("pc", "").trim() }
                                             )
                                         } else null
                                         mergedSlots[sid] = ts to sl
@@ -611,7 +620,8 @@ object MirageTurnInviteParser {
                                 clients = o.optInt("cli", 0),
                                 host = o.optString("host", ""),
                                 token = tok,
-                                devs = devsList
+                                devs = devsList,
+                                serverName = o.optString("srv", "").trim().ifBlank { o.optString("pc", "").trim() }
                             )
                         )
                     }
@@ -702,7 +712,8 @@ object MirageTurnInviteParser {
         val source: String,
         val poolTs: Long,
         val clients: Int = 0,
-        val devs: List<String> = emptyList()
+        val devs: List<String> = emptyList(),
+        val serverName: String = ""
     )
 
     fun fetchSlotCandidates(
@@ -723,14 +734,15 @@ object MirageTurnInviteParser {
             for (s in ordered) {
                 try {
                     val cfg = decodeInviteToken(s.token)
-                    out.add(SlotCandidate(cfg, s.token, s.slotId, pool.source, pool.ts, s.clients, s.devs))
+                    val effSrv = s.serverName.ifBlank { cfg.serverName }.ifBlank { pool.serverName }
+                    out.add(SlotCandidate(cfg, s.token, s.slotId, pool.source, pool.ts, s.clients, s.devs, effSrv))
                 } catch (_: Exception) {}
             }
             return out
         }
         // Обратная совместимость со старым сервером v4/v5 (только если пул вообще не ответил)
         val (legacyCfg, legacyTok) = downloadLegacyInviteFromYandexDisk(oauthToken, basePath)
-        return listOf(SlotCandidate(legacyCfg, legacyTok, 1, "Я.Диск файл", legacyCfg.timestamp))
+        return listOf(SlotCandidate(legacyCfg, legacyTok, 1, "Я.Диск файл", legacyCfg.timestamp, serverName = legacyCfg.serverName))
     }
 
     // ==================== КОМАНДЫ И PONG (Я.ДИСК API -> VK БОТ #1 -> VK БОТ #2) ====================

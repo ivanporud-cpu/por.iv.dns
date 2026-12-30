@@ -48,6 +48,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ServerControlActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|uiMode"
+            android:exported="false"
+            android:theme="@style/Theme.SmartDnsTv" />
+
         <service
             android:name=".SmartDnsVpnService"
             android:exported="false"

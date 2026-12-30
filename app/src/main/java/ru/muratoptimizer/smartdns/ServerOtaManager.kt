@@ -70,7 +70,8 @@ class ServerOtaManager(
         val id: String,
         val version: String,
         val createdAt: String,
-        val sizeKb: Double
+        val sizeKb: Double,
+        val target: String = "mirage"
     )
 
     data class ServerStatusRec(
@@ -89,7 +90,10 @@ class ServerOtaManager(
         val lastCmdId: Long,
         val timeStr: String,
         val backups: List<BackupRec>,
-        val lastReport: JSONObject?
+        val lastReport: JSONObject?,
+        val porivnetVersion: String = "",
+        val guardianRunning: Boolean = false,
+        val mirageRunning: Boolean = true
     )
 
     data class FirmwarePkg(
@@ -98,7 +102,8 @@ class ServerOtaManager(
         val files: List<String>,
         val skipped: List<String>,
         val zipBytes: ByteArray,
-        val sha256: String
+        val sha256: String,
+        val pkgKind: String = "mirage"
     )
 
     data class PendingOp(
@@ -122,7 +127,8 @@ class ServerOtaManager(
         private const val ONLINE_THRESHOLD_SEC = 55.0
         private const val WARN_THRESHOLD_SEC = 95.0
 
-        private val ALLOWED_EXTS = listOf(".py", ".bat", ".ico", ".txt")
+        private val ALLOWED_EXTS = listOf(".py", ".pyw", ".bat", ".ico", ".txt", ".sites", ".list", ".spec")
+        private val FORBIDDEN_DIRS = setOf("bin", "__pycache__", "ota_backups", "ota_staging", "client_logs_cache", ".git", "chrome_cdp_profile")
         private val PROTECTED_FILES = setOf(
             "vk_turn_bridge_config.json",
             "known_devices.json",
@@ -188,6 +194,8 @@ class ServerOtaManager(
     private val btnCopyLog: TextView? = rootView.findViewById(R.id.btnServerOtaCopyLog)
     private val btnClearLog: TextView? = rootView.findViewById(R.id.btnServerOtaClearLog)
     private val tvLog: TextView? = rootView.findViewById(R.id.tvServerOtaLog)
+    private val svLog: android.widget.ScrollView? = rootView.findViewById(R.id.svServerOtaLog)
+    private val statusBar: NeuralStatusBarView? = rootView.findViewById(R.id.serverOtaStatusBar)
 
     private var tabVisible: Boolean = false
     private var pollingNow: Boolean = false
@@ -284,6 +292,7 @@ class ServerOtaManager(
     }
 
     private fun wireClicks() {
+        svLog?.let { UiMotionHelper.enableSmoothNestedScroll(it) }
         btnRefresh?.setOnClickListener {
             appendLog("🔄 Принудительный опрос серверов…")
             schedulePoll(immediate = true)
@@ -314,15 +323,20 @@ class ServerOtaManager(
         }
     }
 
+    /** Приоритет — прямое соединение в обход туннелей (пакет исключён из VPN); VK-TURN только как резерв. */
     private fun executeHttp(req: Request): Response {
-        if (MirageClient.isVkTurnRunning()) {
-            try {
-                return vkTurnHttp.newCall(req).execute()
-            } catch (e: Exception) {
-                DiagLogger.w("OTA", "VK-TURN HTTP fallback: ${e.message}")
+        return try {
+            directHttp.newCall(req).execute()
+        } catch (e: Exception) {
+            if (MirageClient.isVkTurnRunning()) {
+                try {
+                    return vkTurnHttp.newCall(req).execute()
+                } catch (e2: Exception) {
+                    DiagLogger.w("OTA", "VK-TURN HTTP reserve failed: ${e2.message}")
+                }
             }
+            throw e
         }
-        return directHttp.newCall(req).execute()
     }
 
     private fun authHeader(token: String): String {
@@ -467,6 +481,7 @@ class ServerOtaManager(
             return
         }
         pollingNow = true
+        if (servers.isEmpty()) statusBar?.showBusy("Считываю список ПК-серверов с Я.Диска…", NeuralStatusBarView.Mode.READING)
         scope.launch {
             try {
                 val found = withContext(Dispatchers.IO) {
@@ -482,10 +497,12 @@ class ServerOtaManager(
                     map
                 }
                 servers = found
+                if (pendingOps.isEmpty()) statusBar?.hideBar()
                 renderServers()
             } catch (e: Exception) {
                 tvGlobalPill?.text = "Ошибка Я.Диска"
                 tvGlobalPill?.setTextColor(Color.parseColor("#F87171"))
+                statusBar?.showResult("✖ Ошибка опроса Я.Диска: ${e.message ?: e.javaClass.simpleName}", ok = false)
                 appendLog("[ERR] Опрос Я.Диска: ${e.message ?: e.javaClass.simpleName}")
             } finally {
                 pollingNow = false
@@ -504,7 +521,8 @@ class ServerOtaManager(
                     id = b.optString("id", "").trim(),
                     version = b.optString("version", "?").trim(),
                     createdAt = b.optString("created_at", "").trim(),
-                    sizeKb = b.optDouble("size_kb", 0.0)
+                    sizeKb = b.optDouble("size_kb", 0.0),
+                    target = b.optString("target", if (b.optString("id", "").lowercase().startsWith("porivnet")) "porivnet" else "mirage")
                 )
             )
         }
@@ -524,7 +542,10 @@ class ServerOtaManager(
             lastCmdId = obj.optLong("last_cmd_id", 0L),
             timeStr = obj.optString("time_str", "").trim(),
             backups = bkps,
-            lastReport = obj.optJSONObject("last_report")
+            lastReport = obj.optJSONObject("last_report"),
+            porivnetVersion = obj.optString("porivnet_version", "").trim(),
+            guardianRunning = obj.optBoolean("guardian_running", false),
+            mirageRunning = obj.optBoolean("mirage_running", true)
         )
     }
 
@@ -620,19 +641,57 @@ class ServerOtaManager(
                     "warn" -> "🟡 Задержка"
                     else -> "⚪ Офлайн"
                 }
+                val titleRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                }
+                val pnVerTag = if (rec.porivnetVersion.isNotBlank()) " · Порыв v${rec.porivnetVersion}" else ""
                 val tvTitle = TextView(activity).apply {
-                    text = "${displayPcName(pid, rec)}   ·   v${rec.version}"
-                    setTextColor(Color.parseColor("#F3F7FF"))
+                    text = "${displayPcName(pid, rec)}  ·  v${rec.version}$pnVerTag"
+                    setTextColor(Color.parseColor("#F4F6FA"))
                     textSize = 13f
                     setTypeface(null, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
+                val btnOpenServer = TextView(activity).apply {
+                    text = "Открыть →"
+                    setTextColor(Color.parseColor("#EFF6FF"))
+                    textSize = 11.5f
+                    setTypeface(null, Typeface.BOLD)
+                    gravity = android.view.Gravity.CENTER
+                    setBackgroundResource(R.drawable.bg_btn_blue)
+                    setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (6 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = (8 * dp).toInt() }
+                    setOnClickListener {
+                        val tokNow = currentYadiskToken()
+                        if (tokNow.isBlank()) {
+                            Toast.makeText(activity, "Сначала укажите OAuth-токен Яндекс Диска", Toast.LENGTH_LONG).show()
+                        } else {
+                            ServerControlActivity.launch(activity, pid, displayPcName(pid, rec), baseDir, tokNow)
+                        }
+                    }
+                }
+                UiMotionHelper.attachSpringPress(btnOpenServer)
+                titleRow.addView(tvTitle)
+                titleRow.addView(btnOpenServer)
+
                 val upMin = rec.uptimeSec / 60L
                 val routePart = if (rec.routes.isNotBlank()) " · ${rec.routes.replace("→", "->")}" else ""
+                val mirStopTag = if (!rec.mirageRunning) " · ⛔ Mirage закрыт (Агент онлайн)" else ""
                 val tvMeta = TextView(activity).apply {
-                    text = "$stLabel · Слоты ${rec.slotsAlive}/${rec.slotsTotal} (${rec.clients} кл.) · Пульс ${fmtAge(age)} · Аптайм ${upMin}м$routePart"
-                    setTextColor(Color.parseColor("#93A7C6"))
+                    text = "$stLabel$mirStopTag · Слоты ${rec.slotsAlive}/${rec.slotsTotal} (${rec.clients} кл.) · Пульс ${fmtAge(age)} · Аптайм ${upMin}м$routePart"
+                    setTextColor(Color.parseColor("#9CA3AF"))
                     textSize = 11f
-                    setPadding(0, (3 * dp).toInt(), 0, 0)
+                    setPadding(0, (4 * dp).toInt(), 0, 0)
                 }
                 val otaIco = when (rec.otaState.lowercase()) {
                     "ok" -> "✅ "
@@ -649,7 +708,7 @@ class ServerOtaManager(
                     textSize = 11f
                     setPadding(0, (3 * dp).toInt(), 0, 0)
                 }
-                card.addView(tvTitle)
+                card.addView(titleRow)
                 card.addView(tvMeta)
                 card.addView(tvOta)
                 container.addView(card)
@@ -670,7 +729,10 @@ class ServerOtaManager(
         val labels = if (currentBackupItems.isEmpty()) {
             listOf("Бэкапов пока нет (появятся после обновления)")
         } else {
-            currentBackupItems.map { b -> "v${b.version} · ${b.createdAt} (${"%.0f".format(Locale.US, b.sizeKb)} КБ)" }
+            currentBackupItems.map { b ->
+                val tag = if (b.target == "porivnet") "[Порыв] " else "[Mirage] "
+                "${tag}v${b.version} · ${b.createdAt} (${"%.0f".format(Locale.US, b.sizeKb)} КБ)"
+            }
         }
         spinnerBackups?.let { sp ->
             val adapter = ArrayAdapter(activity, R.layout.item_spinner_dark, labels)
@@ -716,6 +778,11 @@ class ServerOtaManager(
     private fun setReportBanner(kind: String, title: String, body: String, repObj: JSONObject?, pcId: String) {
         tvRepTitle?.text = title
         tvRepBody?.text = body
+        when (kind) {
+            "ok" -> statusBar?.showResult(title, ok = true)
+            "error" -> statusBar?.showResult(title, ok = false)
+            "pending" -> statusBar?.showBusy(title, NeuralStatusBarView.Mode.WORKING)
+        }
         activeBannerReport = repObj
         activeBannerPcId = pcId
         val bgRes = when (kind) {
@@ -967,14 +1034,19 @@ class ServerOtaManager(
                 mapped = mapped.map { it.first.drop(1) to it.second }
             }
             for ((parts, data) in mapped) {
-                if (parts.size != 1) { skipped.add(parts.joinToString("/")); continue }
-                val fn = parts[0]
-                val fl = fn.lowercase()
-                if (fl in PROTECTED_FILES || ALLOWED_EXTS.none { fl.endsWith(it) }) {
-                    skipped.add(fn)
+                val lowParts = parts.map { it.lowercase() }
+                if (lowParts.dropLast(1).any { it in FORBIDDEN_DIRS || it.contains("копия") }) {
+                    skipped.add(parts.joinToString("/"))
                     continue
                 }
-                fileMap[fn] = data
+                val relPath = parts.joinToString("/")
+                val fn = parts.last()
+                val fl = fn.lowercase()
+                if (fl in PROTECTED_FILES || fl == "config.json" || ALLOWED_EXTS.none { fl.endsWith(it) }) {
+                    skipped.add(relPath)
+                    continue
+                }
+                fileMap[relPath] = data
             }
         } else {
             sourceLabel = "${uris.size} файл(ов)"
@@ -997,7 +1069,7 @@ class ServerOtaManager(
 
         val validNames = fileMap.keys.sorted()
         require(validNames.isNotEmpty()) { "Нет допустимых файлов сервера (.py / .bat / .txt)" }
-        val pyNames = validNames.filter { it.lowercase().endsWith(".py") }
+        val pyNames = validNames.filter { it.lowercase().endsWith(".py") || it.lowercase().endsWith(".pyw") }
         require(pyNames.isNotEmpty()) { "В выбранной прошивке нет ни одного .py файла сервера" }
 
         val utf8Dec = Charsets.UTF_8.newDecoder()
@@ -1026,6 +1098,14 @@ class ServerOtaManager(
         val zipBytes = baos.toByteArray()
         val sha256 = MessageDigest.getInstance("SHA-256").digest(zipBytes).joinToString("") { "%02x".format(it) }
         val ver = detectVersion(fileMap, sourceLabel)
+        val hasSrcPy = validNames.any { it.lowercase().startsWith("src/") && it.lowercase().endsWith(".py") }
+        val hasMirageCore = validNames.any { it.lowercase() in setOf("vk_turn_bridge_pc.py", "mirage_turn_core.py", "mirage_ai_guardian.py") }
+        val hasCarrier = validNames.any { it.lowercase() == "porivnet_ota_payload.py" }
+        val pkgKind = when {
+            hasSrcPy && hasMirageCore -> "Mirage + Порыв"
+            hasSrcPy || hasCarrier -> "PorivNet PC"
+            else -> "Mirage PC"
+        }
 
         return FirmwarePkg(
             sourceLabel = sourceLabel,
@@ -1033,7 +1113,8 @@ class ServerOtaManager(
             files = validNames,
             skipped = skipped,
             zipBytes = zipBytes,
-            sha256 = sha256
+            sha256 = sha256,
+            pkgKind = pkgKind
         )
     }
 
@@ -1045,8 +1126,8 @@ class ServerOtaManager(
             Regex("""Mirage VK-TURN Core v([0-9]+(?:\.[0-9]+)+)"""),
             Regex("\"version\"\\s*:\\s*\"([0-9]+(?:\\.[0-9]+)+)\"")
         )
-        for (target in listOf("vk_turn_bridge_pc.py", "mirage_turn_core.py")) {
-            val raw = fileMap[target] ?: continue
+        for (target in listOf("vk_turn_bridge_pc.py", "mirage_turn_core.py", "src/__init__.py", "porivnet_ota_payload.py")) {
+            val raw = fileMap[target] ?: fileMap.entries.firstOrNull { it.key.lowercase().endsWith("/$target") }?.value ?: continue
             val txt = String(raw, Charsets.UTF_8)
             for (re in pats) {
                 val m = re.find(txt)
@@ -1095,6 +1176,7 @@ class ServerOtaManager(
         val tok = currentYadiskToken()
         val base = baseDir.trimEnd('/')
         busySend = true
+        statusBar?.showBusy("Загрузка OTA-пакета [${pkg.pkgKind}] v${pkg.version} на Я.Диск…", NeuralStatusBarView.Mode.LOADING)
         updateActionButtons()
 
         scope.launch {
@@ -1310,6 +1392,7 @@ class ServerOtaManager(
         logLines.addLast("[$ts] $msg")
         while (logLines.size > 120) logLines.removeFirst()
         tvLog?.text = logLines.joinToString("\n")
+        UiMotionHelper.smoothScrollToBottom(svLog)
     }
 
     private fun nowDateTimeStr(): String =
