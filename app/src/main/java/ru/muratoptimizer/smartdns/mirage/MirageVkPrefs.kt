@@ -93,6 +93,8 @@ object MirageVkPrefs {
     private const val KEY_VK_TURN_ARMED = "vk_turn_armed_independent_v1117"
     private const val KEY_MAIN_PORIVNET_WANTED = "main_porivnet_wanted_v1117"
     private const val KEY_VK_TURN_FORCE_WIFI = "vk_turn_force_wifi_v1117"
+    private const val KEY_PRIORITY_SERVER = "vk_turn_priority_server_v1"
+    private const val KEY_KNOWN_POOL_SERVERS = "vk_turn_known_pool_servers_v1"
 
     fun normalizeTransport(raw: String?): String = when (raw?.trim()) {
         TRANSPORT_VK_TURN -> TRANSPORT_VK_TURN
@@ -323,13 +325,15 @@ object MirageVkPrefs {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = org.json.JSONArray()
         for (c in cands) {
-            arr.put(
-                org.json.JSONObject()
-                    .put("id", c.slotId)
-                    .put("tok", c.token)
-                    .put("src", c.source)
-                    .put("ts", c.poolTs)
-            )
+            val jo = org.json.JSONObject()
+                .put("id", c.slotId)
+                .put("tok", c.token)
+                .put("src", c.source)
+                .put("ts", c.poolTs)
+                .put("cli", c.clients)
+            if (c.serverName.isNotBlank()) jo.put("srv", c.serverName.trim())
+            if (c.pcId.isNotBlank()) jo.put("pc", c.pcId.trim())
+            arr.put(jo)
         }
         sp.edit().putString(KEY_CACHED_POOL_SLOTS, arr.toString()).apply()
     }
@@ -347,12 +351,77 @@ object MirageVkPrefs {
                 val tok = o.optString("tok", "").trim()
                 val src = o.optString("src", "кэш")
                 val ts = o.optLong("ts", 0L)
+                val cli = o.optInt("cli", 0)
+                val srv = o.optString("srv", "").trim()
+                val pc = o.optString("pc", "").trim()
                 if (sid > 0 && tok.startsWith("mirage-turn://")) {
                     try {
                         val cfg = MirageTurnInviteParser.decodeInviteToken(tok)
-                        out.add(MirageTurnInviteParser.SlotCandidate(cfg, tok, sid, src, ts))
+                        val effSrv = srv.ifBlank { cfg.serverName }.ifBlank { pc }
+                        out.add(MirageTurnInviteParser.SlotCandidate(cfg, tok, sid, src, ts, clients = cli, serverName = effSrv, pcId = pc))
                     } catch (_: Exception) {}
                 }
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
+    /** Имя приоритетного ПК-сервера (пустая строка = АВТО-режим). */
+    fun getPriorityServer(context: Context): String {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sp.getString(KEY_PRIORITY_SERVER, "").orEmpty().trim()
+    }
+
+    fun setPriorityServer(context: Context, serverName: String) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val clean = serverName.trim().take(40)
+        if (clean.isEmpty()) {
+            sp.edit().remove(KEY_PRIORITY_SERVER).apply()
+        } else {
+            sp.edit().putString(KEY_PRIORITY_SERVER, clean).apply()
+        }
+    }
+
+    fun recordKnownPoolServers(context: Context, names: Collection<String>) {
+        val cleanNew = names.map { it.trim().take(40) }.filter { it.isNotEmpty() }
+        if (cleanNew.isEmpty()) return
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val merged = LinkedHashMap<String, String>()
+        for (existing in loadKnownPoolServers(context)) {
+            merged[existing.lowercase()] = existing
+        }
+        for (nm in cleanNew) {
+            merged.putIfAbsent(nm.lowercase(), nm)
+        }
+        val arr = org.json.JSONArray()
+        merged.values.sortedBy { it.lowercase() }.take(16).forEach { arr.put(it) }
+        sp.edit().putString(KEY_KNOWN_POOL_SERVERS, arr.toString()).apply()
+    }
+
+    fun removeKnownPoolServer(context: Context, serverName: String) {
+        val tgt = serverName.trim().lowercase()
+        if (tgt.isEmpty()) return
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val kept = loadKnownPoolServers(context).filterNot { it.lowercase() == tgt }
+        val arr = org.json.JSONArray()
+        kept.forEach { arr.put(it) }
+        val ed = sp.edit().putString(KEY_KNOWN_POOL_SERVERS, arr.toString())
+        if (sp.getString(KEY_PRIORITY_SERVER, "").orEmpty().trim().lowercase() == tgt) {
+            ed.remove(KEY_PRIORITY_SERVER)
+        }
+        ed.apply()
+    }
+
+    fun loadKnownPoolServers(context: Context): List<String> {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = sp.getString(KEY_KNOWN_POOL_SERVERS, "").orEmpty().trim()
+        if (raw.isEmpty()) return emptyList()
+        val out = mutableListOf<String>()
+        try {
+            val arr = org.json.JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val nm = arr.optString(i, "").trim()
+                if (nm.isNotEmpty()) out.add(nm)
             }
         } catch (_: Exception) {}
         return out
@@ -380,7 +449,11 @@ object MirageVkPrefs {
 
     fun isVkTurnForceWifi(context: Context): Boolean {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return sp.getBoolean(KEY_VK_TURN_FORCE_WIFI, false)
+        if (sp.contains(KEY_VK_TURN_FORCE_WIFI)) {
+            return sp.getBoolean(KEY_VK_TURN_FORCE_WIFI, false)
+        }
+        // На Android TV нет мобильной сети LTE — по умолчанию разрешаем туннель VK-TURN по Wi-Fi / Ethernet!
+        return ru.muratoptimizer.smartdns.UiMotionHelper.isTv(context)
     }
 
     fun setVkTurnForceWifi(context: Context, force: Boolean) {

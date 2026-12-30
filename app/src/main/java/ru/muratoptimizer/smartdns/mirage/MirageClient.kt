@@ -127,6 +127,13 @@ class MirageClient(
             return inst.running.get() && inst.vkTurnActive && inst.turnEngine != null
         }
 
+        fun requestPriorityServerSwitch(reason: String = "смена приоритетного сервера") {
+            val inst = activeVkTurnInstance ?: return
+            if (!inst.running.get() || !inst.vkTurnActive) return
+            inst.forceReconnectReason = reason
+            inst.forceReconnectRequested = true
+        }
+
         fun allocateFakeIpForHost(host: String): InetAddress? {
             val inst = activeVkTurnInstance ?: return null
             if (!inst.running.get() || !inst.vkTurnActive) return null
@@ -335,6 +342,8 @@ class MirageClient(
     }
 
     @Volatile private var vkTurnActive: Boolean = false
+    @Volatile private var forceReconnectRequested: Boolean = false
+    @Volatile private var forceReconnectReason: String = ""
     @Volatile private var turnEngine: MirageTurnEngine? = null
     @Volatile private var statsThread: Thread? = null
     @Volatile private var recentDiagLines: List<String> = emptyList()
@@ -593,6 +602,7 @@ class MirageClient(
         val deviceKey = MirageVkPrefs.getOrCreateDeviceKey(context)
         val friendlyName = MirageVkPrefs.getFriendlyDeviceName(context)
         val prefSlotId = MirageVkPrefs.getPreferredSlotId(context)
+        val prioServerStart = MirageVkPrefs.getPriorityServer(context)
         var inviteStr = vkCfg.turnInvite.trim()
         val candidates = mutableListOf<MirageTurnInviteParser.SlotCandidate>()
 
@@ -601,6 +611,9 @@ class MirageClient(
             val cachedAll = MirageVkPrefs.loadCachedPoolCandidates(context)
             if (cachedAll.isNotEmpty()) {
                 candidates.addAll(cachedAll)
+                if (prioServerStart.isNotBlank() && candidates.size > 1) {
+                    candidates.sortWith(compareBy { if (MirageTurnInviteParser.matchesServerName(it.serverName, it.pcId, prioServerStart)) 0 else 1 })
+                }
             }
         }
         if (candidates.isEmpty()) {
@@ -609,12 +622,14 @@ class MirageClient(
                     oauthToken = effectiveYadiskToken,
                     basePath = effectiveYadiskPath,
                     preferredSlotId = prefSlotId,
-                    deviceKey = deviceKey
+                    deviceKey = deviceKey,
+                    priorityServer = prioServerStart
                 )
                 candidates.addAll(fetched)
                 if (fetched.isNotEmpty()) {
                     val top = fetched.first()
                     inviteStr = top.token
+                    MirageVkPrefs.recordKnownPoolServers(context, fetched.mapNotNull { it.serverName.trim().takeIf { n -> n.isNotEmpty() } })
                     MirageVkPrefs.saveCachedPoolCandidates(context, fetched)
                     MirageVkPrefs.save(
                         context,
@@ -637,18 +652,23 @@ class MirageClient(
         }
 
         val myModelStart = friendlyName
-        val hasFreeOrMineStart = candidates.any { c ->
+        val prioCandsStart = if (prioServerStart.isNotBlank()) {
+            candidates.filter { MirageTurnInviteParser.matchesServerName(it.serverName, it.pcId, prioServerStart) }
+        } else candidates
+        val checkPoolStart = if (prioServerStart.isNotBlank()) prioCandsStart else candidates
+        val hasFreeOrMineStart = checkPoolStart.any { c ->
             c.clients == 0 || c.devs.any { it.equals(myModelStart, ignoreCase = true) }
         }
         var needSlotSentMs = 0L
-        if (candidates.isEmpty() || !hasFreeOrMineStart) {
+        if (checkPoolStart.isEmpty() || !hasFreeOrMineStart) {
             try {
                 val (_, viaNeed) = MirageTurnInviteParser.requestNewSlotFromPc(
                     oauthToken = effectiveYadiskToken,
                     basePath = effectiveYadiskPath,
                     failedSlotId = 0,
                     deviceName = myModelStart,
-                    deviceKey = deviceKey
+                    deviceKey = deviceKey,
+                    targetServer = prioServerStart
                 )
                 needSlotSentMs = System.currentTimeMillis()
                 AppSettings.logI("MIRAGE", "⚡ Слоты на ПК спят/заняты — отправил автопробуждение (need_slot) через $viaNeed…")
@@ -682,6 +702,7 @@ class MirageClient(
         var connectedCfg: MirageTurnInviteConfig? = null
         var connectedSlotId = prefSlotId.coerceAtLeast(1)
         var connectedServerName = ""
+        var connectedServerPcId = ""
         var connectedSource = "кэш"
         var lastConnectErr = "ПК ещё не запущен"
 
@@ -715,6 +736,7 @@ class MirageClient(
                 connectedSlotId = cand.slotId
                 connectedSource = cand.source
                 connectedServerName = cand.serverName.ifBlank { finalCfg.serverName }
+                connectedServerPcId = cand.pcId
                 MirageVkPrefs.savePreferredSlotId(context, cand.slotId)
                 MirageVkPrefs.save(
                     context,
@@ -770,6 +792,7 @@ class MirageClient(
                     initialCfg = connectedCfg,
                     initialSlotId = if (connectedEng != null) connectedSlotId else 0,
                     initialServerName = if (connectedEng != null) connectedServerName else "",
+                    initialServerPcId = if (connectedEng != null) connectedServerPcId else "",
                     vkCfg = vkCfg.copy(
                         turnYadiskToken = effectiveYadiskToken,
                         turnYadiskPath = effectiveYadiskPath,
@@ -824,6 +847,7 @@ class MirageClient(
         initialCfg: MirageTurnInviteConfig?,
         initialSlotId: Int,
         initialServerName: String = "",
+        initialServerPcId: String = "",
         vkCfg: MirageVkConfig,
         initialNeedSlotSentMs: Long = 0L
     ) {
@@ -831,6 +855,7 @@ class MirageClient(
         var cfg: MirageTurnInviteConfig? = initialCfg
         var curSlotId = initialSlotId
         var curServerName = initialServerName
+        var curServerPcId = initialServerPcId
         val deviceKey = MirageVkPrefs.getOrCreateDeviceKey(context)
         val friendlyName = MirageVkPrefs.getFriendlyDeviceName(context)
         val jitterMs = (MirageTurnInviteParser.deviceCrcIndex(deviceKey, 5) * 120L)
@@ -849,13 +874,22 @@ class MirageClient(
             try {
                 val now = System.currentTimeMillis()
                 val curEng = eng
-                val needConnect = (curEng == null) || curEng.isLinkDead(13_000L)
+                val switchRequested = forceReconnectRequested
+                if (switchRequested) {
+                    forceReconnectRequested = false
+                    lastReconnectAttemptMs = 0L
+                    reconnectBackoffMs = 0L
+                }
+                val needConnect = switchRequested || (curEng == null) || curEng.isLinkDead(13_000L)
 
                 if (needConnect && (now - lastReconnectAttemptMs) >= reconnectBackoffMs) {
                     if (!running.get() || !vkTurnActive || turnEngine !== eng) break
                     lastReconnectAttemptMs = now
+                    val prioServerNow = MirageVkPrefs.getPriorityServer(context)
                     val wasStandby = (curEng == null)
-                    if (!wasStandby) {
+                    if (switchRequested) {
+                        AppSettings.logI("MIRAGE", "🎯 Смена сервера (${forceReconnectReason.ifBlank { prioServerNow.ifBlank { "АВТО" } }}) — проверяю доступные слоты…")
+                    } else if (!wasStandby) {
                         AppSettings.logW("MIRAGE", "⟳ VK-TURN [S$curSlotId]: потеря связи — ищу живой слот (VK боты / Я.Диск)…")
                     }
                     MirageStateBus.update(
@@ -874,13 +908,43 @@ class MirageClient(
                             basePath = vkCfg.turnYadiskPath,
                             preferredSlotId = if (curSlotId > 0) curSlotId else MirageVkPrefs.getPreferredSlotId(context),
                             deviceKey = deviceKey,
-                            excludeSlotId = if (!wasStandby && curSlotId > 0) curSlotId else 0
+                            excludeSlotId = if (!wasStandby && !switchRequested && curSlotId > 0) curSlotId else 0,
+                            priorityServer = prioServerNow
                         )
                         if (!running.get() || !vkTurnActive || turnEngine !== eng) break
                         reconnCands.addAll(fetched)
                         if (fetched.isNotEmpty()) {
+                            MirageVkPrefs.recordKnownPoolServers(context, fetched.mapNotNull { it.serverName.trim().takeIf { n -> n.isNotEmpty() } })
                             MirageVkPrefs.saveCachedPoolCandidates(context, fetched)
                             MirageVkPrefs.markInviteSyncedNow(context)
+                        }
+                        if (switchRequested && curEng != null && !curEng.isLinkDead(13_000L)) {
+                            if (prioServerNow.isNotBlank()) {
+                                val targetOnline = fetched.any { MirageTurnInviteParser.matchesServerName(it.serverName, it.pcId, prioServerNow) }
+                                val alreadyOnTarget = MirageTurnInviteParser.matchesServerName(curServerName, curServerPcId, prioServerNow)
+                                if (alreadyOnTarget) {
+                                    AppSettings.logI("MIRAGE", "🎯 Уже подключены к приоритетному серверу $curServerName — продолжаю работу.")
+                                    continue
+                                }
+                                if (!targetOnline) {
+                                    AppSettings.logW("MIRAGE", "⚠ Приоритетный сервер «$prioServerNow» сейчас не в сети — бужу его и остаюсь на резервном ${curServerName.ifBlank { "ПК" }}!")
+                                    try {
+                                        MirageTurnInviteParser.requestNewSlotFromPc(
+                                            oauthToken = vkCfg.turnYadiskToken,
+                                            basePath = vkCfg.turnYadiskPath,
+                                            failedSlotId = 0,
+                                            deviceName = friendlyName,
+                                            deviceKey = deviceKey,
+                                            targetServer = prioServerNow
+                                        )
+                                        lastNeedSlotReqMs = now
+                                    } catch (_: Exception) {}
+                                    continue
+                                }
+                            } else {
+                                AppSettings.logI("MIRAGE", "🤖 Режим выбора сервера: АВТО (текущий ${curServerName.ifBlank { "S$curSlotId" }} активен).")
+                                continue
+                            }
                         }
                         val myModelRec = friendlyName
                         val hasFreeOther = fetched.any { c ->
@@ -894,7 +958,8 @@ class MirageClient(
                                     basePath = vkCfg.turnYadiskPath,
                                     failedSlotId = if (!wasStandby) curSlotId else 0,
                                     deviceName = myModelRec,
-                                    deviceKey = deviceKey
+                                    deviceKey = deviceKey,
+                                    targetServer = prioServerNow
                                 )
                                 AppSettings.logI("MIRAGE", "⚡ Свободного слота нет — отправил need_slot через $viaNeed (упавший S$curSlotId)")
                             } catch (_: Exception) {}
@@ -925,6 +990,7 @@ class MirageClient(
                     var switchedSlotId = 0
                     var switchedSource = ""
                     var switchedServerName = ""
+                    var switchedServerPcId = ""
                     var startErr = ""
 
                     for (cand in reconnCands) {
@@ -954,6 +1020,7 @@ class MirageClient(
                             switchedSlotId = cand.slotId
                             switchedSource = cand.source
                             switchedServerName = cand.serverName.ifBlank { tryCfg.serverName }
+                            switchedServerPcId = cand.pcId
                             MirageVkPrefs.savePreferredSlotId(context, cand.slotId)
                             if (cand.token.startsWith("mirage-turn://")) {
                                 MirageVkPrefs.save(context, vkCfg.copy(turnInvite = cand.token))
@@ -974,6 +1041,7 @@ class MirageClient(
                         cfg = switchedCfg
                         curSlotId = switchedSlotId
                         curServerName = switchedServerName
+                        curServerPcId = switchedServerPcId
                         bridgeAlive = true
                         lastRx = 0L
                         lastTx = 0L

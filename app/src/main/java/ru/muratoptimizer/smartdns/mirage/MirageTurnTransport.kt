@@ -81,7 +81,8 @@ data class MiragePoolSlot(
     val host: String,
     val token: String,
     val devs: List<String> = emptyList(),
-    val serverName: String = ""
+    val serverName: String = "",
+    val pcId: String = ""
 )
 
 data class MiragePoolSnapshot(
@@ -427,7 +428,8 @@ object MirageTurnInviteParser {
                             clients = o.optInt("cli", 0),
                             host = o.optString("host", ""),
                             token = tok,
-                            serverName = o.optString("srv", "").trim().ifBlank { o.optString("pc", "").trim() }
+                            serverName = o.optString("srv", "").trim().ifBlank { o.optString("pc", "").trim() },
+                            pcId = o.optString("pc", "").trim()
                         )
                     )
                 }
@@ -463,7 +465,8 @@ object MirageTurnInviteParser {
                         clients = o.optInt("cli", 0),
                         host = o.optString("host", ""),
                         token = tok,
-                        serverName = o.optString("srv", "").trim().ifBlank { o.optString("pc", "").trim() }
+                        serverName = o.optString("srv", "").trim().ifBlank { o.optString("pc", "").trim() },
+                        pcId = o.optString("pc", "").trim()
                     )
                 )
             }
@@ -488,7 +491,8 @@ object MirageTurnInviteParser {
      */
     fun downloadPool(oauthToken: String, basePath: String): MiragePoolSnapshot? {
         // 1. Параллельный опрос обоих VK-ботов (S1 -> Бот #1, S2 -> Бот #2)
-        val mergedSlots = ConcurrentHashMap<Int, Pair<Long, MiragePoolSlot?>>() // slotId -> (ts, slotOrNullIfDead)
+        // Ключ включает сервер ("pc_or_srv:slotId"), чтобы слоты HOME-PC и POZ038 НЕ перезаписывали друг друга!
+        val mergedSlots = ConcurrentHashMap<String, Pair<Long, MiragePoolSlot?>>()
         val okSources = java.util.Collections.synchronizedList(mutableListOf<String>())
         val latch = CountDownLatch(DEFAULT_VK_BOTS.size)
 
@@ -508,7 +512,11 @@ object MirageTurnInviteParser {
                                 val alive = o.optInt("alive", 1) != 0
                                 val tok = o.optString("tok", "").trim()
                                 if (sid in 1..8) {
-                                    val prev = mergedSlots[sid]
+                                    val rawPc = o.optString("pc", "").trim()
+                                    val rawSrv = o.optString("srv", "").trim().ifBlank { rawPc }
+                                    val srvKey = (rawPc.ifBlank { rawSrv }).lowercase().ifBlank { "default" }
+                                    val mapKey = "$srvKey:$sid"
+                                    val prev = mergedSlots[mapKey]
                                     if (prev == null || ts > prev.first) {
                                         val devsList = mutableListOf<String>()
                                         val dArr = o.optJSONArray("devs")
@@ -527,10 +535,11 @@ object MirageTurnInviteParser {
                                                 host = o.optString("host", ""),
                                                 token = tok,
                                                 devs = devsList,
-                                                serverName = o.optString("srv", "").trim().ifBlank { o.optString("pc", "").trim() }
+                                                serverName = rawSrv,
+                                                pcId = rawPc
                                             )
                                         } else null
-                                        mergedSlots[sid] = ts to sl
+                                        mergedSlots[mapKey] = ts to sl
                                     }
                                     foundAnyForBot = true
                                 }
@@ -541,9 +550,12 @@ object MirageTurnInviteParser {
                                 if (parsed != null) {
                                     for (s in parsed.slots) {
                                         val ts = maxOf(s.ts, parsed.ts, msgDate)
-                                        val prev = mergedSlots[s.slotId]
+                                        val srvKey = (s.pcId.ifBlank { s.serverName }.ifBlank { parsed.serverName }).lowercase().ifBlank { "default" }
+                                        val mapKey = "$srvKey:${s.slotId}"
+                                        val prev = mergedSlots[mapKey]
                                         if (prev == null || ts > prev.first) {
-                                            mergedSlots[s.slotId] = ts to s
+                                            val filled = if (s.serverName.isBlank() && parsed.serverName.isNotBlank()) s.copy(serverName = parsed.serverName) else s
+                                            mergedSlots[mapKey] = ts to filled
                                         }
                                     }
                                     foundAnyForBot = true
@@ -621,7 +633,8 @@ object MirageTurnInviteParser {
                                 host = o.optString("host", ""),
                                 token = tok,
                                 devs = devsList,
-                                serverName = o.optString("srv", "").trim().ifBlank { o.optString("pc", "").trim() }
+                                serverName = o.optString("srv", "").trim().ifBlank { o.optString("pc", "").trim() },
+                                pcId = o.optString("pc", "").trim()
                             )
                         )
                     }
@@ -674,24 +687,38 @@ object MirageTurnInviteParser {
         return ((crc.value and 0x7FFFFFFFL) % modulo.toLong()).toInt()
     }
 
+    fun matchesServerName(slotServerName: String, slotPcId: String, target: String): Boolean {
+        val t = target.trim()
+        if (t.isEmpty()) return false
+        return slotServerName.trim().equals(t, ignoreCase = true) ||
+            slotPcId.trim().equals(t, ignoreCase = true)
+    }
+
     fun orderSlotsForDevice(
         pool: MiragePoolSnapshot,
         preferredSlotId: Int,
         deviceKey: String,
-        excludeSlotId: Int = 0
+        excludeSlotId: Int = 0,
+        priorityServer: String = ""
     ): List<MiragePoolSlot> {
         val alive = pool.slots.filter { it.alive && it.token.startsWith("mirage-turn://") }
         if (alive.size <= 1) return alive
         val myModel = (android.os.Build.MODEL ?: "").trim()
         val spreadIdx = deviceCrcIndex(deviceKey, alive.size)
-        val primary = alive.filter { it.slotId != excludeSlotId }
-        val excluded = alive.filter { it.slotId == excludeSlotId }
+        val prio = priorityServer.trim()
+        val primary = if (prio.isNotEmpty()) alive else alive.filter { it.slotId != excludeSlotId }
+        val excluded = if (prio.isNotEmpty()) emptyList() else alive.filter { it.slotId == excludeSlotId }
         val sortedPrimary = primary.sortedWith(
             compareBy<MiragePoolSlot> { s ->
-                // Если на слоте уже сидит ДРУГОЙ телефон — отодвигаем такой слот после свободных!
-                val hasOther = s.devs.any { d -> d.isNotBlank() && !d.equals(myModel, ignoreCase = true) }
-                if (hasOther) 1 else 0
+                if (prio.isNotEmpty() && !matchesServerName(s.serverName, s.pcId, prio)) 1 else 0
             }
+                .thenBy { s ->
+                    if (excludeSlotId > 0 && s.slotId == excludeSlotId && (prio.isEmpty() || !matchesServerName(s.serverName, s.pcId, prio))) 1 else 0
+                }
+                .thenBy { s ->
+                    val hasOther = s.devs.any { d -> d.isNotBlank() && !d.equals(myModel, ignoreCase = true) }
+                    if (hasOther) 1 else 0
+                }
                 .thenBy { it.clients > 0 }
                 .thenBy { it.clients }
                 .thenBy { if (preferredSlotId > 0 && it.slotId == preferredSlotId) 0 else 1 }
@@ -713,7 +740,8 @@ object MirageTurnInviteParser {
         val poolTs: Long,
         val clients: Int = 0,
         val devs: List<String> = emptyList(),
-        val serverName: String = ""
+        val serverName: String = "",
+        val pcId: String = ""
     )
 
     fun fetchSlotCandidates(
@@ -721,26 +749,32 @@ object MirageTurnInviteParser {
         basePath: String,
         preferredSlotId: Int = 0,
         deviceKey: String = android.os.Build.MODEL ?: "android",
-        excludeSlotId: Int = 0
+        excludeSlotId: Int = 0,
+        priorityServer: String = ""
     ): List<SlotCandidate> {
         val pool = downloadPool(oauthToken, basePath)
         if (pool != null) {
             if (pool.slots.isEmpty()) {
-                // Сервер явно сообщил 0 живых слотов (спят по простою) — НЕ подставляем старый мёртвый mirage_turn.json!
                 return emptyList()
             }
-            val ordered = orderSlotsForDevice(pool, preferredSlotId, deviceKey, excludeSlotId)
-            val out = mutableListOf<SlotCandidate>()
-            for (s in ordered) {
+            val decoded = mutableListOf<Pair<MiragePoolSlot, MirageTurnInviteConfig>>()
+            for (s in pool.slots) {
                 try {
                     val cfg = decodeInviteToken(s.token)
                     val effSrv = s.serverName.ifBlank { cfg.serverName }.ifBlank { pool.serverName }
-                    out.add(SlotCandidate(cfg, s.token, s.slotId, pool.source, pool.ts, s.clients, s.devs, effSrv))
+                    decoded.add(s.copy(serverName = effSrv) to cfg)
                 } catch (_: Exception) {}
+            }
+            val cfgBySlotObj = decoded.associate { it.first.token to it.second }
+            val enrichedPool = pool.copy(slots = decoded.map { it.first })
+            val ordered = orderSlotsForDevice(enrichedPool, preferredSlotId, deviceKey, excludeSlotId, priorityServer)
+            val out = mutableListOf<SlotCandidate>()
+            for (s in ordered) {
+                val cfg = cfgBySlotObj[s.token] ?: continue
+                out.add(SlotCandidate(cfg, s.token, s.slotId, pool.source, pool.ts, s.clients, s.devs, s.serverName, s.pcId))
             }
             return out
         }
-        // Обратная совместимость со старым сервером v4/v5 (только если пул вообще не ответил)
         val (legacyCfg, legacyTok) = downloadLegacyInviteFromYandexDisk(oauthToken, basePath)
         return listOf(SlotCandidate(legacyCfg, legacyTok, 1, "Я.Диск файл", legacyCfg.timestamp, serverName = legacyCfg.serverName))
     }
@@ -753,7 +787,8 @@ object MirageTurnInviteParser {
         cmd: String,
         slotId: Int = 0,
         deviceName: String = "",
-        deviceKey: String = ""
+        deviceKey: String = "",
+        targetServer: String = ""
     ): Pair<Long, String> {
         val dirPath = extractDirPath(basePath)
         val cmdId = System.currentTimeMillis()
@@ -763,6 +798,10 @@ object MirageTurnInviteParser {
             .put("slot", slotId)
         if (deviceName.isNotBlank()) cmdObj.put("dev", deviceName.take(24))
         if (deviceKey.isNotBlank()) cmdObj.put("dev_key", deviceKey.take(36))
+        if (targetServer.isNotBlank()) {
+            cmdObj.put("target_pc", targetServer.trim().take(40))
+            cmdObj.put("srv", targetServer.trim().take(40))
+        }
         val cmdJson = cmdObj.toString()
 
         val errors = mutableListOf<String>()
@@ -807,7 +846,8 @@ object MirageTurnInviteParser {
         basePath: String,
         failedSlotId: Int,
         deviceName: String,
-        deviceKey: String
+        deviceKey: String,
+        targetServer: String = ""
     ): Pair<Long, String> {
         return sendPcCommandWithSource(
             oauthToken = oauthToken,
@@ -815,7 +855,8 @@ object MirageTurnInviteParser {
             cmd = "need_slot",
             slotId = failedSlotId,
             deviceName = deviceName,
-            deviceKey = deviceKey
+            deviceKey = deviceKey,
+            targetServer = targetServer
         )
     }
 

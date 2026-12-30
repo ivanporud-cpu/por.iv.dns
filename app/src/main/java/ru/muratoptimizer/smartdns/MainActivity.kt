@@ -167,6 +167,7 @@ class MainActivity : AppCompatActivity() {
     private var btnHomePcPing: TextView? = null
     private var btnHomePcUploadLog: TextView? = null
     private var btnHomeVkForceWifi: TextView? = null
+    private var btnHomeServerPriority: TextView? = null
     private var vkTurnStarting = false
     private lateinit var viewPowerShimmer: CatafoteWaveView
     private lateinit var tvPowerTitle: TextView
@@ -303,45 +304,88 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderVkTurnForceWifiButton() {
+    private fun renderHomeServerPriorityButton(
+        mSnap: ru.muratoptimizer.smartdns.mirage.MirageRuntimeSnapshot = ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot
+    ) {
+        val prio = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getPriorityServer(this)
+        val actSrv = mSnap.activeServerName.trim()
+        val slotId = mSnap.activeSlotId
+        val slotSuffix = if (slotId > 0 && !mSnap.waitingForPc && mSnap.running) " · S$slotId" else ""
+        btnHomeServerPriority?.apply {
+            if (prio.isEmpty()) {
+                val live = if (actSrv.isNotEmpty() && mSnap.running && !mSnap.waitingForPc) " → $actSrv$slotSuffix" else " (выбрать ▾)"
+                text = "🎯 Сервер: АВТО$live"
+                setTextColor(Color.parseColor("#93C5FD"))
+                setBackgroundResource(R.drawable.bg_btn_graphite)
+            } else {
+                val onFallback = mSnap.running && !mSnap.waitingForPc && actSrv.isNotEmpty() && !actSrv.equals(prio, ignoreCase = true)
+                text = when {
+                    onFallback -> "⭐ Приоритет: $prio → резерв $actSrv$slotSuffix ▾"
+                    mSnap.running && !mSnap.waitingForPc && actSrv.isNotEmpty() -> "⭐ Приоритет: $prio$slotSuffix (OK) ▾"
+                    else -> "⭐ Приоритет: $prio (авторезерв ▾)"
+                }
+                setTextColor(Color.parseColor(if (onFallback) "#FBBF24" else "#34D399"))
+                setBackgroundResource(R.drawable.bg_seg_selected)
+            }
+        }
+    }
+
+    private fun renderVkTurnForceWifiButton(
+        mSnap: ru.muratoptimizer.smartdns.mirage.MirageRuntimeSnapshot = ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot
+    ) {
         val forceWifi = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnForceWifi(this)
         btnHomeVkForceWifi?.apply {
-            text = if (forceWifi) "📶 Wi-Fi: Туннель" else "📶 Wi-Fi: Авто"
-            setBackgroundResource(if (forceWifi) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
-            setTextColor(Color.parseColor(if (forceWifi) "#38BDF8" else "#34D399"))
+            text = if (forceWifi) "📶 Wi-Fi: Туннель ВКЛ" else "📶 Wi-Fi: Авто"
+            setBackgroundResource(if (forceWifi) R.drawable.bg_btn_green else R.drawable.bg_btn_graphite)
+            setTextColor(Color.parseColor(if (forceWifi) "#ECFDF5" else "#9CA3AF"))
         }
+        renderHomeServerPriorityButton(mSnap)
     }
 
     private fun renderVkTurnPowerButton(
         vpnRunning: Boolean,
         mSnap: ru.muratoptimizer.smartdns.mirage.MirageRuntimeSnapshot = ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot
     ) {
-        renderVkTurnForceWifiButton()
+        renderVkTurnForceWifiButton(mSnap)
         val vkArmed = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnArmed(this)
-        val vkRunning = vpnRunning && vkArmed && settings.mirageEnabled && !settings.vlessEnabled
+        val forceWifi = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnForceWifi(this)
+        val freshCfg = AppSettings.load(this)
+        if (freshCfg.mirageEnabled != settings.mirageEnabled || freshCfg.vlessEnabled != settings.vlessEnabled) {
+            settings = freshCfg
+        }
+        val vkRunning = vkArmed && (
+            (mSnap.running && !mSnap.wifiStandby) ||
+                (vpnRunning && freshCfg.mirageEnabled && !freshCfg.vlessEnabled)
+            )
         val isOn = vkArmed
         if (vkTurnStarting) return
         btnPowerVkTurn?.setBackgroundResource(if (isOn) R.drawable.bg_power_on else R.drawable.bg_power_off)
         if (!isOn) {
             tvPowerVkTurnTitle?.text = "🚀 VK-TURN"
-            tvPowerVkTurnSub?.text = "Вкл и забыл: дома Wi-Fi, на LTE сам туннель"
+            tvPowerVkTurnSub?.text = if (forceWifi) {
+                "Туннель по Wi-Fi и LTE · нажмите для старта"
+            } else {
+                "Вкл и забыл: дома Wi-Fi, на LTE сам туннель"
+            }
             return
         }
         val slotId = mSnap.activeSlotId
         val srvName = mSnap.activeServerName.trim()
         val srvBadge = if (srvName.isNotEmpty()) "$srvName · " else ""
         tvPowerVkTurnTitle?.text = when {
-            mSnap.wifiStandby && !vkRunning -> "🏠 VK-TURN · АВТО (Wi-Fi)"
+            mSnap.wifiStandby && !vkRunning && !forceWifi -> "🏠 VK-TURN · АВТО (Wi-Fi)"
             slotId > 0 && !mSnap.waitingForPc && vkRunning -> "🚀 VK-TURN · ${srvBadge}S$slotId"
             mSnap.waitingForPc -> "⏳ VK-TURN · ЖДУ ПК…"
             vkRunning -> if (srvName.isNotEmpty()) "🚀 VK-TURN · $srvName" else "🚀 VK-TURN · АКТИВЕН"
+            forceWifi -> "⟳ VK-TURN · ЗАПУСК (Wi-Fi)…"
             else -> "🏠 VK-TURN · АВТО (Wi-Fi)"
         }
         val mSt = mSnap.statusText
         tvPowerVkTurnSub?.text = mSt.ifBlank {
             when {
-                mSnap.wifiStandby -> "Дома нативный Wi-Fi · сам включится на LTE"
+                mSnap.wifiStandby && !forceWifi -> "Дома нативный Wi-Fi · сам включится на LTE"
                 slotId > 0 -> "Сервер: ${srvName.ifEmpty { "ПК" }} · Слот #$slotId · нажмите для выключения"
+                forceWifi -> "Подключение туннеля через Wi-Fi…"
                 else -> "Автоподхват при старте ПК…"
             }
         }
@@ -971,6 +1015,191 @@ class MainActivity : AppCompatActivity() {
     }
 
 
+    private fun collectKnownServersForPicker(): List<Triple<String, String, Boolean>> {
+        val merged = LinkedHashMap<String, Pair<String, Boolean>>()
+        val nowSec = System.currentTimeMillis() / 1000L
+        val mSnap = ru.muratoptimizer.smartdns.mirage.MirageStateBus.snapshot
+        val actSrv = mSnap.activeServerName.trim()
+        val aliases = HashMap<String, String>()
+
+        try {
+            val sp = getSharedPreferences("porivnet_server_ota_v1", MODE_PRIVATE)
+            val rawAl = sp.getString("ota_pc_aliases_json", "").orEmpty()
+            if (rawAl.isNotBlank()) {
+                val jo = org.json.JSONObject(rawAl)
+                val it = jo.keys()
+                while (it.hasNext()) {
+                    val k = it.next()
+                    val v = jo.optString(k, "").trim()
+                    if (k.isNotBlank() && v.isNotBlank()) aliases[k.lowercase()] = v
+                }
+            }
+            val rawKnown = sp.getString("ota_known_servers_json", "").orEmpty()
+            if (rawKnown.isNotBlank()) {
+                val jk = org.json.JSONObject(rawKnown)
+                val it = jk.keys()
+                while (it.hasNext()) {
+                    val pid = it.next().trim()
+                    if (pid.isEmpty()) continue
+                    val ts = jk.optLong(pid, 0L)
+                    val isOn = ts > 0L && (nowSec - ts) <= 95L
+                    merged[pid.lowercase()] = pid to isOn
+                }
+            }
+        } catch (_: Exception) {}
+
+        for (nm in ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.loadKnownPoolServers(this)) {
+            if (nm.isNotBlank()) merged.putIfAbsent(nm.lowercase(), nm to false)
+        }
+        for (c in ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.loadCachedPoolCandidates(this)) {
+            val nm = c.serverName.trim().ifBlank { c.pcId.trim() }
+            if (nm.isNotEmpty()) merged[nm.lowercase()] = nm to true
+        }
+        if (actSrv.isNotEmpty() && mSnap.running && !mSnap.waitingForPc) {
+            merged[actSrv.lowercase()] = actSrv to true
+        }
+
+        return merged.values.sortedBy { it.first.lowercase() }.map { (nm, isOn) ->
+            val al = aliases[nm.lowercase()].orEmpty()
+            val disp = if (al.isNotEmpty() && !al.equals(nm, ignoreCase = true)) "$al ($nm)" else nm
+            val extra = when {
+                actSrv.equals(nm, ignoreCase = true) && mSnap.running && !mSnap.waitingForPc -> " · подключён"
+                isOn -> " · онлайн"
+                else -> ""
+            }
+            Triple(nm, disp + extra, isOn)
+        }
+    }
+
+    private fun showHomeServerPriorityDialog() {
+        val curPrio = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getPriorityServer(this)
+        val srvList = collectKnownServersForPicker()
+        val items = ArrayList<String>()
+        items.add((if (curPrio.isEmpty()) "✓ " else "") + "🤖 АВТО (любой свободный сервер)")
+        for ((nm, disp, isOn) in srvList) {
+            val mark = if (curPrio.equals(nm, ignoreCase = true)) "⭐✓ " else if (isOn) "🟢 " else "⚪ "
+            items.add(mark + disp)
+        }
+        val refreshIdx = items.size
+        items.add("🔄 Обновить список серверов (VK + Я.Диск)")
+        val manualIdx = items.size
+        items.add("✏ Ввести имя сервера вручную…")
+
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("🎯 Приоритет сервера VK-TURN")
+            .setItems(items.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> applyPriorityServerSelection("")
+                    refreshIdx -> refreshServersForPriorityPicker()
+                    manualIdx -> showManualPriorityServerDialog()
+                    else -> {
+                        val picked = srvList.getOrNull(which - 1)?.first.orEmpty()
+                        if (picked.isNotEmpty()) applyPriorityServerSelection(picked)
+                    }
+                }
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    private fun applyPriorityServerSelection(serverName: String) {
+        val clean = serverName.trim()
+        ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setPriorityServer(this, clean)
+        if (clean.isNotEmpty()) {
+            ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.recordKnownPoolServers(this, listOf(clean))
+        }
+        renderHomeServerPriorityButton()
+        val active = ru.muratoptimizer.smartdns.mirage.MirageClient.isVkTurnRunning()
+        if (clean.isEmpty()) {
+            Toast.makeText(this, "Выбор сервера: АВТО", Toast.LENGTH_SHORT).show()
+            showNotice("🤖 Сервер VK-TURN: АВТО (выберет лучший свободный)", "#93C5FD")
+            if (active) ru.muratoptimizer.smartdns.mirage.MirageClient.requestPriorityServerSwitch("АВТО")
+        } else {
+            Toast.makeText(
+                this,
+                if (active) "Приоритет: $clean — переподключаюсь…" else "Приоритет сохранён: $clean (резерв — любой онлайн)",
+                Toast.LENGTH_SHORT
+            ).show()
+            showNotice("⭐ Приоритет VK-TURN: $clean (при недоступности — автопереход на резерв)", "#34D399")
+            if (active) ru.muratoptimizer.smartdns.mirage.MirageClient.requestPriorityServerSwitch(clean)
+        }
+    }
+
+    private fun showManualPriorityServerDialog() {
+        val et = EditText(this).apply {
+            setText(ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getPriorityServer(this@MainActivity))
+            hint = "Например: HOME-PC или POZ038"
+            setTextColor(Color.parseColor("#F4F6FA"))
+            setHintTextColor(Color.parseColor("#6B7280"))
+            setBackgroundResource(R.drawable.bg_tv_dialog_input)
+            val p = (10 * resources.displayMetrics.density).toInt()
+            setPadding(p, p, p, p)
+        }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("✏ Имя приоритетного сервера")
+            .setMessage("Введите имя (alias) или PC_ID. Пустое поле вернёт режим АВТО.")
+            .setView(et)
+            .setPositiveButton("Сохранить") { _, _ -> applyPriorityServerSelection(et.text.toString()) }
+            .setNeutralButton("АВТО") { _, _ -> applyPriorityServerSelection("") }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun refreshServersForPriorityPicker() {
+        showNotice("⟳ Обновляю список доступных серверов (VK + Я.Диск)…", "#38BDF8")
+        uiScope.launch {
+            val foundNames = withContext(Dispatchers.IO) {
+                val names = LinkedHashSet<String>()
+                try {
+                    val vkCfg = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.load(this@MainActivity)
+                    val tok = vkCfg.turnYadiskToken.trim().ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_TOKEN }
+                    val path = vkCfg.turnYadiskPath.trim().ifBlank { ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.DEFAULT_TURN_YADISK_PATH }
+                    val pool = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser.downloadPool(tok, path)
+                    pool?.slots?.forEach { s ->
+                        val n = s.serverName.trim().ifBlank { s.pcId.trim() }
+                        if (n.isNotEmpty()) names.add(n)
+                    }
+                    if (tok.isNotBlank()) {
+                        val base = path.substringBeforeLast('/', "/PorivNet").ifBlank { "/PorivNet" }
+                        val srvDir = "$base/ota/servers"
+                        val enc = java.net.URLEncoder.encode(srvDir, "UTF-8")
+                        val req = okhttp3.Request.Builder()
+                            .url("https://cloud-api.yandex.net/v1/disk/resources?path=$enc&limit=30&fields=_embedded.items.name,_embedded.items.type")
+                            .header("Authorization", if (tok.lowercase().startsWith("oauth ")) tok else "OAuth $tok")
+                            .header("Accept", "application/json")
+                            .get()
+                            .build()
+                        okhttp3.OkHttpClient().newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) {
+                                val arr = org.json.JSONObject(resp.body?.string().orEmpty())
+                                    .optJSONObject("_embedded")
+                                    ?.optJSONArray("items")
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) {
+                                        val it = arr.optJSONObject(i) ?: continue
+                                        if (it.optString("type") == "dir") {
+                                            val nm = it.optString("name", "").trim()
+                                            if (nm.isNotEmpty()) names.add(nm)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+                names.toList()
+            }
+            if (isFinishing || isDestroyed) return@launch
+            if (foundNames.isNotEmpty()) {
+                ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.recordKnownPoolServers(this@MainActivity, foundNames)
+                showNotice("✓ Найдено серверов: ${foundNames.joinToString(", ")}", "#34D399")
+            } else {
+                showNotice("⚠ Новых серверов не найдено — проверьте связь или введите имя вручную", "#FBBF24")
+            }
+            showHomeServerPriorityDialog()
+        }
+    }
+
     private fun showVkTurnRemoteDialog() {
         val forceWifi = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnForceWifi(this)
         val items = arrayOf(
@@ -1046,14 +1275,15 @@ class MainActivity : AppCompatActivity() {
 
                     val devKey = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getOrCreateDeviceKey(this@MainActivity)
                     val prefSlot = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getPreferredSlotId(this@MainActivity)
+                    val prioSrvCmd = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.getPriorityServer(this@MainActivity)
                     val prevTs = if (cmd == "ping") 0L else try {
                         ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser
-                            .fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey)
+                            .fetchSlotCandidates(tok, path, preferredSlotId = prefSlot, deviceKey = devKey, priorityServer = prioSrvCmd)
                             .first().poolTs
                     } catch (_: Exception) { 0L }
 
                     val (cmdId, cmdVia) = ru.muratoptimizer.smartdns.mirage.MirageTurnInviteParser
-                        .sendPcCommandWithSource(tok, path, cmd, slotId = 0)
+                        .sendPcCommandWithSource(tok, path, cmd, slotId = 0, targetServer = prioSrvCmd)
                     AppSettings.logI("MIRAGE", "📡 Команда «$cmd» (id=$cmdId) отправлена через $cmdVia")
                     val dl = System.currentTimeMillis() + (timeoutSec * 1000L)
 
@@ -1386,6 +1616,7 @@ class MainActivity : AppCompatActivity() {
         btnHomePcPing = findViewById(R.id.btnHomePcPing)
         btnHomePcUploadLog = findViewById(R.id.btnHomePcUploadLog)
         btnHomeVkForceWifi = findViewById(R.id.btnHomeVkForceWifi)
+        btnHomeServerPriority = findViewById(R.id.btnHomeServerPriority)
         tabBtnVless.visibility = View.GONE
         findViewById<View>(R.id.cardHomeVlessQuick)?.visibility = View.GONE
         viewPowerShimmer = findViewById(R.id.viewPowerShimmer)
@@ -1682,6 +1913,9 @@ class MainActivity : AppCompatActivity() {
                 rowLoggingToggle, rowMirageTestMode, btnDownloadJournal, btnDownloadLog, btnClearLog
             ))
             btnUploadLogYadisk?.let { add(it) }
+            btnHomeServerPriority?.let { add(it) }
+            btnHomeVkForceWifi?.let { add(it) }
+            btnPowerVkTurn?.let { add(it) }
             addAll(serviceTiles.values.map { it.box })
         }
         for (v in focusables) {
@@ -2107,16 +2341,30 @@ class MainActivity : AppCompatActivity() {
         btnHomeVkForceWifi?.setOnClickListener {
             val next = !ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnForceWifi(this)
             ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setVkTurnForceWifi(this, next)
-            renderVkTurnForceWifiButton()
-            Toast.makeText(
-                this,
-                if (next) "VK-TURN разрешён также и на Wi-Fi" else "Дома Wi-Fi работает нативно, VK-TURN только на LTE",
-                Toast.LENGTH_SHORT
-            ).show()
-            if (ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnArmed(this)) {
-                SmartDnsVpnService.syncIndependentState(this)
+            if (next) {
+                // Включаем туннель через Wi-Fi сразу в один тап!
+                val prep = try { android.net.VpnService.prepare(this) } catch (_: Exception) { null }
+                ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.setVkTurnArmed(this, true)
+                renderVkTurnPowerButton(VpnStateBus.isRunning())
+                Toast.makeText(this, "Туннель VK-TURN по Wi-Fi: ВКЛ — запускаю…", Toast.LENGTH_SHORT).show()
+                showNotice("⟳ Запуск туннеля VK-TURN через Wi-Fi…", "#38BDF8")
+                if (prep != null) {
+                    requestStartVpn()
+                } else {
+                    SmartDnsVpnService.syncIndependentState(this)
+                }
+                SmartDnsTileService.requestTileRefresh(this)
+                PorivNetVkTurnTileService.requestTileRefresh(this)
+                PorivNetWidgetProvider.requestUpdateAll(this)
+            } else {
+                renderVkTurnPowerButton(VpnStateBus.isRunning())
+                Toast.makeText(this, "Дома Wi-Fi нативно, VK-TURN только на LTE", Toast.LENGTH_SHORT).show()
+                if (ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnArmed(this)) {
+                    SmartDnsVpnService.syncIndependentState(this)
+                }
             }
         }
+        btnHomeServerPriority?.setOnClickListener { showHomeServerPriorityDialog() }
         renderVkTurnForceWifiButton()
         btnHomeVlessToggle.setOnClickListener { toggleVlessMode() }
         btnHomeVlessNext.setOnClickListener {

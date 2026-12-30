@@ -47,7 +47,7 @@ val computedCode = baseCode + buildOffset
 val computedName = "$baseMajor.$baseMinor.${basePatch + buildOffset}"
 println(">>> PorivNet Auto-Version: v$computedName (code=$computedCode, CI=$isCiBuild)")
 
-val abis = setOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+val abis = setOf("armeabi-v7a", "arm64-v8a")
 
 android {
     namespace = "ru.muratoptimizer.smartdns"
@@ -64,9 +64,14 @@ android {
         versionName = computedName
 
         buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"$envGithubRepo\"")
+    }
 
-        ndk {
-            abiFilters.addAll(abis)
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("armeabi-v7a", "arm64-v8a")
+            isUniversalApk = true
         }
     }
 

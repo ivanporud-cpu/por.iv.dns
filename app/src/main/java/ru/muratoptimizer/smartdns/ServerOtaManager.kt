@@ -121,6 +121,7 @@ class ServerOtaManager(
         private const val KEY_BASE_DIR = "ota_base_dir"
         private const val KEY_SELECTED_PC = "ota_selected_pc"
         private const val KEY_ALIASES_JSON = "ota_pc_aliases_json"
+        private const val KEY_KNOWN_SERVERS_JSON = "ota_known_servers_json"
 
         private const val POLL_INTERVAL_MS = 5_000L
         private const val FAST_POLL_INTERVAL_MS = 2_000L
@@ -280,10 +281,15 @@ class ServerOtaManager(
         val sp = activity.getSharedPreferences(PREFS_OTA, Context.MODE_PRIVATE)
         val obj = JSONObject()
         for ((k, v) in pcAliases) obj.put(k, v)
+        val srvMapObj = JSONObject()
+        for ((k, v) in servers) {
+            srvMapObj.put(k, v.ts.toLong())
+        }
         sp.edit()
             .putString(KEY_BASE_DIR, baseDir)
             .putString(KEY_SELECTED_PC, selectedPc)
             .putString(KEY_ALIASES_JSON, obj.toString())
+            .putString(KEY_KNOWN_SERVERS_JSON, srvMapObj.toString())
             .apply()
     }
 
@@ -555,6 +561,10 @@ class ServerOtaManager(
                     map
                 }
                 servers = found
+                savePrefs()
+                if (found.isNotEmpty()) {
+                    MirageVkPrefs.recordKnownPoolServers(activity, found.keys)
+                }
                 if (pendingOps.isEmpty()) statusBar?.hideBar()
                 renderServers()
             } catch (e: Exception) {
@@ -1417,6 +1427,7 @@ class ServerOtaManager(
                             ydDeleteResource(tok, remoteDir)
                         }
                         pcAliases.remove(pid)
+                        MirageVkPrefs.removeKnownPoolServer(activity, pid)
                         pendingOps.remove(pid)
                         lastLoggedOta.remove(pid)
                         val updatedMap = LinkedHashMap(servers)

@@ -49,7 +49,7 @@ jobs:
             grep -E "CIADPI_VERSION|VERSION" app/src/main/cpp/byedpi/params.h || true
           fi
           NEED_HEV=0
-          for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+          for abi in armeabi-v7a arm64-v8a; do
             if [ ! -f "app/src/main/jniLibs/$abi/libhev-socks5-tunnel.so" ]; then
               NEED_HEV=1
             fi
@@ -111,9 +111,7 @@ jobs:
           }
 
           fetch_xray "arm64-v8a" "Xray-android-arm64-v8a.zip" "Xray-linux-arm64-v8a.zip"
-          fetch_xray "x86_64" "Xray-android-amd64.zip" "Xray-linux-64.zip"
           fetch_xray "armeabi-v7a" "Xray-android-arm32-v7a.zip" "Xray-linux-arm32-v7a.zip"
-          fetch_xray "x86" "Xray-linux-32.zip" "Xray-linux-32.zip"
 
       - name: Ensure stable signing keystore
         env:
@@ -157,34 +155,37 @@ jobs:
             echo "VERSION_CODE=${NEW_CODE}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Verify libxray.so packed inside APK & prepare named Release APK
+      - name: Verify native libs packed inside APKs & prepare named Release APKs (v7a TV + arm64 + universal)
         run: |
           set -euo pipefail
-          APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
-          echo "Checking native libs inside $APK_SRC:"
-          unzip -l "$APK_SRC" | grep -E "lib/.+\.so" || true
-          XRAY_CNT=$(unzip -l "$APK_SRC" | grep -c "libxray.so" || true)
-          if [ "$XRAY_CNT" -lt 1 ]; then
-            echo "ERROR: libxray.so missing from $APK_SRC!"
-            exit 1
-          fi
-          echo "[OK] Found $XRAY_CNT libxray.so binaries inside APK"
-          HEV_CNT=$(unzip -l "$APK_SRC" | grep -c "libhev-socks5-tunnel.so" || true)
-          if [ "$HEV_CNT" -lt 4 ]; then
-            echo "ERROR: libhev-socks5-tunnel.so missing or incomplete ($HEV_CNT/4) in $APK_SRC!"
-            exit 1
-          fi
-          echo "[OK] Found $HEV_CNT libhev-socks5-tunnel.so binaries inside APK"
-          BYEDPI_CNT=$(unzip -l "$APK_SRC" | grep -c "libbyedpi.so" || true)
-          if [ "$BYEDPI_CNT" -lt 4 ]; then
-            echo "ERROR: libbyedpi.so missing or incomplete ($BYEDPI_CNT/4) in $APK_SRC!"
-            exit 1
-          fi
-          echo "[OK] Found $BYEDPI_CNT libbyedpi.so binaries inside APK"
-          TGWS_CNT=$(unzip -l "$APK_SRC" | grep -c "libtgwsproxy.so" || true)
-          echo "[INFO] Found $TGWS_CNT libtgwsproxy.so binaries inside APK"
+          VER="${{ steps.ver.outputs.VERSION_NAME }}"
           mkdir -p release_out
-          cp "$APK_SRC" "release_out/PorivNet_v${{ steps.ver.outputs.VERSION_NAME }}.apk"
+          shopt -s nullglob
+          APKS=(app/build/outputs/apk/release/*.apk)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "ERROR: No release APKs found!"
+            exit 1
+          fi
+          for APK_SRC in "${APKS[@]}"; do
+            BASE=$(basename "$APK_SRC")
+            echo "=== Checking $BASE ==="
+            unzip -l "$APK_SRC" | grep -E "lib/.+\.so" || true
+            XRAY_CNT=$(unzip -l "$APK_SRC" | grep -c "libxray.so" || true)
+            HEV_CNT=$(unzip -l "$APK_SRC" | grep -c "libhev-socks5-tunnel.so" || true)
+            BYEDPI_CNT=$(unzip -l "$APK_SRC" | grep -c "libbyedpi.so" || true)
+            if [ "$XRAY_CNT" -lt 1 ] || [ "$HEV_CNT" -lt 1 ] || [ "$BYEDPI_CNT" -lt 1 ]; then
+              echo "ERROR: Missing native lib in $BASE (xray=$XRAY_CNT hev=$HEV_CNT byedpi=$BYEDPI_CNT)!"
+              exit 1
+            fi
+            case "$BASE" in
+              *armeabi-v7a*) OUT_NAME="PorivNet_v${VER}-armeabi-v7a.apk" ;;
+              *arm64-v8a*)   OUT_NAME="PorivNet_v${VER}-arm64-v8a.apk" ;;
+              *universal*)   OUT_NAME="PorivNet_v${VER}-universal.apk" ;;
+              *)             OUT_NAME="PorivNet_v${VER}.apk" ;;
+            esac
+            cp "$APK_SRC" "release_out/${OUT_NAME}"
+            ls -lh "release_out/${OUT_NAME}"
+          done
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4

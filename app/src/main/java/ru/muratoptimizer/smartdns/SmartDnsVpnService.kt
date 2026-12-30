@@ -681,7 +681,8 @@ class SmartDnsVpnService : VpnService() {
             val netId = WifiProfileMonitor.queryCurrentNetwork(this)
             lastHandledBgNetIdentity = netId
             val vkTurnAutoMobStart = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnArmed(this)
-            val effectiveVless = if (cfg.mirageEnabled || (vkTurnAutoMobStart && netId.kind == ActiveNetKind.MOBILE)) {
+            val vkForceWifiStart = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnForceWifi(this)
+            val effectiveVless = if (cfg.mirageEnabled || (vkTurnAutoMobStart && (netId.kind == ActiveNetKind.MOBILE || vkForceWifiStart))) {
                 false
             } else {
                 AppSettings.resolveEffectiveVlessForNetwork(this, cfg, netId.kind)
@@ -883,7 +884,7 @@ class SmartDnsVpnService : VpnService() {
                     }
                     return
                 }
-                if (vkTurnWifiStandbyMode && simpleKind != ActiveNetKind.MOBILE) {
+                if (vkTurnWifiStandbyMode && simpleKind != ActiveNetKind.MOBILE && !forceWifi) {
                     return
                 }
             }
@@ -934,13 +935,14 @@ class SmartDnsVpnService : VpnService() {
             }
             var needReload = false
             if (!autoSwitchBlocked && matched != null && matched.id != curId) {
-                val vkTurnRunningOnMobile = (id.kind == ActiveNetKind.MOBILE) &&
+                val vkForceWifiNow = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnForceWifi(this)
+                val vkTurnRunningNow = (id.kind == ActiveNetKind.MOBILE || vkForceWifiNow) &&
                     mirageClient != null &&
                     (currentSettings?.mirageEnabled == true) &&
                     (currentSettings?.vlessEnabled != true)
                 AppSettings.logI("WIFI", "Автопереключение профиля (${id.displayLabel()}) → ${matched.name}")
                 AppSettings.switchProfile(this, matched.id)
-                if (vkTurnRunningOnMobile) {
+                if (vkTurnRunningNow) {
                     val switchedCfg = AppSettings.load(this).copy(mirageEnabled = true, vlessEnabled = false)
                     currentSettings = switchedCfg
                     AppSettings.save(this, switchedCfg)
@@ -953,7 +955,8 @@ class SmartDnsVpnService : VpnService() {
             // 2. Автопереключение БС/VLESS: если активен авто-VK-TURN на мобильной сети, пропускаем проверку блокировок БС!
             val freshCfg = AppSettings.load(this)
             val vkTurnAutoMob = vkArmedNow
-            var desiredVless = if (freshCfg.mirageEnabled || (vkTurnAutoMob && id.kind == ActiveNetKind.MOBILE)) {
+            val vkForceWifiBg = ru.muratoptimizer.smartdns.mirage.MirageVkPrefs.isVkTurnForceWifi(this)
+            var desiredVless = if (freshCfg.mirageEnabled || (vkTurnAutoMob && (id.kind == ActiveNetKind.MOBILE || vkForceWifiBg))) {
                 false
             } else {
                 AppSettings.resolveEffectiveVlessForNetwork(this, freshCfg, id.kind)
