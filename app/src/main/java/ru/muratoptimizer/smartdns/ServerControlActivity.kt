@@ -620,9 +620,7 @@ class ServerControlActivity : AppCompatActivity() {
         AlertDialog.Builder(this, R.style.TvDarkDialog)
             .setTitle("🗑 Удалить сервер $pcId?")
             .setMessage(
-                "Удалить папку этого сервера с Яндекс Диска (/ota/servers/$pcId)?
-
-" +
+                "Удалить папку этого сервера с Яндекс Диска (/ota/servers/$pcId)?\n\n" +
                     "Сервер исчезнет и в мобильном приложении, и в ПК-загрузчике. " +
                     "(Если ПК сейчас включён и работает, через 20с он снова создаст папку.)"
             )

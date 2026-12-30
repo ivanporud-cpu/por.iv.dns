@@ -1397,17 +1397,13 @@ class ServerOtaManager(
         val disp = displayPcName(pid, rec)
         val remoteDir = "${baseDir.trimEnd('/')}/ota/servers/$pid"
         val warnOnline = if (stK == "online") {
-            "⚠ ВНИМАНИЕ: сервер сейчас ОНЛАЙН! Если Mirage или агент на нём продолжают работать, через 20 секунд ПК снова создаст папку и появится в списке.
-
-"
+            "⚠ ВНИМАНИЕ: сервер сейчас ОНЛАЙН! Если Mirage или агент на нём продолжают работать, через 20 секунд ПК снова создаст папку и появится в списке.\n\n"
         } else ""
 
         AlertDialog.Builder(activity, R.style.TvDarkDialog)
             .setTitle("🗑 Удалить сервер из списка?")
             .setMessage(
-                "${warnOnline}Удалить «$disp»?
-
-" +
+                "${warnOnline}Удалить «$disp»?\n\n" +
                     "Папка $remoteDir будет удалена с Яндекс Диска — сервер исчезнет сразу и в мобильном приложении, и в ПК-загрузчике."
             )
             .setPositiveButton("Удалить") { _, _ ->
