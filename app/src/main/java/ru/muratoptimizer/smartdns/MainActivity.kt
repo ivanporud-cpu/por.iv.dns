@@ -758,9 +758,7 @@ class MainActivity : AppCompatActivity() {
 
         bindViews()
         setupTvRemoteFocusAnimations()
-        if (!UiMotionHelper.isTv(this)) {
-            findViewById<View>(R.id.rootContainer)?.let { UiMotionHelper.attachSpringPressToButtons(it) }
-        }
+
         setupSpinners()
         setupClicks()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -2660,24 +2658,28 @@ class MainActivity : AppCompatActivity() {
         btnSettingsHeader.setBackgroundResource(if (target == 6) R.drawable.bg_seg_selected else R.drawable.bg_seg_idle)
     }
 
+    private val hideMainStatusBarRunnable = Runnable { mainNeuralStatusBar?.hideBar() }
+
     private fun showNotice(text: String, hexColor: String) {
         tvHomeNotice.setTextColor(Color.parseColor(hexColor))
         tvHomeNotice.text = text
+        val bar = mainNeuralStatusBar ?: return
+        bar.removeCallbacks(hideMainStatusBarRunnable)
         val low = text.lowercase()
         val isBusyMsg = text.startsWith("⟳") || text.startsWith("⏳") ||
             low.contains("запуск") || low.contains("проверя") || low.contains("сканир") ||
             low.contains("подключ") || low.contains("загруз") || low.contains("считыв") ||
             low.contains("подбор") || low.contains("ожидани")
         if (isBusyMsg) {
-            mainNeuralStatusBar?.showBusy(text, NeuralStatusBarView.Mode.LOADING)
+            bar.showBusy(text, NeuralStatusBarView.Mode.LOADING)
         } else if (text.startsWith("✖")) {
-            mainNeuralStatusBar?.showResult(text, ok = false)
-            mainNeuralStatusBar?.postDelayed({ mainNeuralStatusBar?.hideBar() }, 4500L)
+            bar.showResult(text, ok = false)
+            bar.postDelayed(hideMainStatusBarRunnable, 4500L)
         } else if (text.startsWith("✓")) {
-            mainNeuralStatusBar?.showResult(text, ok = true)
-            mainNeuralStatusBar?.postDelayed({ mainNeuralStatusBar?.hideBar() }, 2400L)
+            bar.showResult(text, ok = true)
+            bar.postDelayed(hideMainStatusBarRunnable, 2200L)
         } else {
-            mainNeuralStatusBar?.hideBar()
+            bar.hideBar()
         }
     }
 

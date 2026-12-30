@@ -149,7 +149,7 @@ class ServerControlActivity : AppCompatActivity() {
         val bg = NeuralBackdropView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
+                dp(160)
             )
         }
         neuralBackdrop = bg
@@ -480,11 +480,12 @@ class ServerControlActivity : AppCompatActivity() {
 
         powerCard.addView(makeButtonRow(
             ActionBtn("⚡ Открыть Порыв →", BtnTone.BLUE) { selectTab(1) },
-            ActionBtn("🔄 Перезагрузить ПК", BtnTone.RED) {
+            ActionBtn("🔄 Перезагр. ПК", BtnTone.RED) {
                 confirm("Перезагрузить Windows на $pcId?", "ПК уйдёт в перезагрузку через 5 секунд. Все программы поднимутся автостартом.") {
                     runCmd("Перезагрузка Windows", "power.pc_reboot", JSONObject().put("delay_sec", 5))
                 }
-            }
+            },
+            ActionBtn("🗑 Удалить", BtnTone.RED) { confirmDeleteThisServer() }
         ))
         contentHolder.addView(pWrap)
 
@@ -609,6 +610,47 @@ class ServerControlActivity : AppCompatActivity() {
             })
         }
         contentHolder.addView(tWrap)
+    }
+
+    private fun confirmDeleteThisServer() {
+        if (busyAction) {
+            Toast.makeText(this, "Дождитесь завершения текущей операции…", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this, R.style.TvDarkDialog)
+            .setTitle("🗑 Удалить сервер $pcId?")
+            .setMessage(
+                "Удалить папку этого сервера с Яндекс Диска (/ota/servers/$pcId)?
+
+" +
+                    "Сервер исчезнет и в мобильном приложении, и в ПК-загрузчике. " +
+                    "(Если ПК сейчас включён и работает, через 20с он снова создаст папку.)"
+            )
+            .setPositiveButton("Удалить") { _, _ ->
+                busyAction = true
+                neuralStatusBar.showBusy("Удаляю папку $pcId с Яндекс Диска…", NeuralStatusBarView.Mode.WORKING)
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { remote.deleteServerFolder() }
+                        try {
+                            val sp = getSharedPreferences("porivnet_server_ota_v1", Context.MODE_PRIVATE)
+                            val rawAl = sp.getString("ota_pc_aliases_json", "").orEmpty()
+                            if (rawAl.isNotBlank()) {
+                                val jo = JSONObject(rawAl)
+                                jo.remove(pcId)
+                                sp.edit().putString("ota_pc_aliases_json", jo.toString()).apply()
+                            }
+                        } catch (_: Exception) {}
+                        Toast.makeText(this@ServerControlActivity, "Сервер $pcId удалён с Яндекс Диска", Toast.LENGTH_LONG).show()
+                        finish()
+                    } catch (e: Exception) {
+                        neuralStatusBar.showResult("✖ Ошибка удаления: ${e.message}", ok = false)
+                        busyAction = false
+                    }
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
     }
 
     private fun runMirageCmd(label: String, subCmd: String, subParams: JSONObject = JSONObject()) {

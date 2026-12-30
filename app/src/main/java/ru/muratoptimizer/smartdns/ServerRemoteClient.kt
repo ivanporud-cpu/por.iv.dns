@@ -169,6 +169,59 @@ class ServerRemoteClient(
         }
     }
 
+    /** Удаляет папку /PorivNet/ota/servers/<pcId> с Яндекс Диска (сервер исчезает и в приложении, и в ПК-загрузчике). */
+    fun deleteServerFolder() {
+        val auth = authHeader()
+        val sd = serverDir().trimEnd('/')
+        require(sd.length > 1 && sd.contains("/ota/servers/")) { "Небезопасный путь удаления: $sd" }
+
+        fun sendDelete(permanently: Boolean): Pair<Int, String> {
+            val permQ = if (permanently) "&permanently=true" else ""
+            val url = "https://cloud-api.yandex.net/v1/disk/resources?path=${URLEncoder.encode(sd, "UTF-8")}$permQ&_t=${System.currentTimeMillis()}"
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", auth)
+                .header("Accept", "application/json")
+                .delete()
+                .build()
+            executeHttp(req).use { resp ->
+                return resp.code to resp.body?.string().orEmpty()
+            }
+        }
+
+        var (code, body) = sendDelete(permanently = true)
+        if (code == 400 || code == 403) {
+            val fb = sendDelete(permanently = false)
+            code = fb.first
+            body = fb.second
+        }
+        if (code == 204 || code == 404) return
+        if (code == 202) {
+            val opHref = try { JSONObject(body).optString("href", "").trim() } catch (_: Exception) { "" }
+            if (opHref.isNotEmpty()) {
+                val deadline = System.currentTimeMillis() + 12_000L
+                while (System.currentTimeMillis() < deadline) {
+                    try { Thread.sleep(500L) } catch (_: InterruptedException) { break }
+                    val opReq = Request.Builder()
+                        .url(opHref)
+                        .header("Authorization", auth)
+                        .header("Accept", "application/json")
+                        .get()
+                        .build()
+                    val st = try {
+                        executeHttp(opReq).use { opResp ->
+                            if (opResp.isSuccessful) JSONObject(opResp.body?.string().orEmpty()).optString("status", "") else ""
+                        }
+                    } catch (_: Exception) { "" }
+                    if (st == "success") return
+                    if (st == "failed") throw RuntimeException("Яндекс Диск не смог удалить папку сервера")
+                }
+            }
+            return
+        }
+        throw RuntimeException("Я.Диск DELETE HTTP $code")
+    }
+
     /** Читает полный срез remote_state.json этого сервера (с фолбэком на status.json если Guardian < v3.8). */
     fun fetchState(): JSONObject? {
         val sd = serverDir()

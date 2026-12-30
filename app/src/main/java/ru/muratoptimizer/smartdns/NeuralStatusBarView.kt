@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
@@ -11,15 +12,15 @@ import android.graphics.Typeface
 import android.util.AttributeSet
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.sin
 
 /**
- * Технологичный индикатор ожидания, загрузки, считывания и сканирования.
- * Показывает пульсирующую точку статуса, текст операции и бегущую световую волну-сканер.
- * На Android TV не крутит покадровую анимацию (экономит CPU/GPU), но чётко отображает статус.
+ * Технологичный индикатор ожидания, загрузки и считывания без нагрузки на UI-поток:
+ * - Не вызывает TransitionManager на корневом ViewGroup (исключает лаги и зависания).
+ * - Использует кэшированный LinearGradient + Matrix (0 аллокаций в onDraw).
+ * - На Android TV работает в статическом лёгком режиме.
  */
 class NeuralStatusBarView @JvmOverloads constructor(
     context: Context,
@@ -40,7 +41,6 @@ class NeuralStatusBarView @JvmOverloads constructor(
     private val tvLabel: TextView
     private val railView: ScannerRailView
     private var currentMode: Mode = Mode.LOADING
-    private var activeLoading: Boolean = false
 
     init {
         orientation = VERTICAL
@@ -73,7 +73,6 @@ class NeuralStatusBarView @JvmOverloads constructor(
 
     fun showBusy(message: String, mode: Mode = Mode.LOADING) {
         currentMode = mode
-        activeLoading = true
         val prefix = when (mode) {
             Mode.READING -> "◉ Считывание: "
             Mode.WORKING -> "⚡ Выполнение: "
@@ -88,30 +87,36 @@ class NeuralStatusBarView @JvmOverloads constructor(
         railView.visibility = VISIBLE
         railView.setState(mode.accentColor, animated = !isTvDevice)
         if (visibility != VISIBLE) {
-            (parent as? ViewGroup)?.let { UiMotionHelper.animateLayoutChange(it, 190L) }
+            animate().cancel()
             visibility = VISIBLE
+            if (!isTvDevice) {
+                alpha = 0f
+                animate().alpha(1f).setDuration(150L).start()
+            } else {
+                alpha = 1f
+            }
         }
     }
 
     fun showResult(message: String, ok: Boolean) {
         currentMode = if (ok) Mode.OK else Mode.ERROR
-        activeLoading = false
         tvLabel.text = message
         tvLabel.setTextColor(if (ok) Color.parseColor("#34D399") else Color.parseColor("#F87171"))
         railView.visibility = VISIBLE
         railView.setState(currentMode.accentColor, animated = false)
         if (visibility != VISIBLE) {
-            (parent as? ViewGroup)?.let { UiMotionHelper.animateLayoutChange(it, 190L) }
+            animate().cancel()
             visibility = VISIBLE
+            alpha = 1f
         }
     }
 
     fun hideBar() {
-        activeLoading = false
         railView.setState(currentMode.accentColor, animated = false)
         if (visibility != GONE) {
-            (parent as? ViewGroup)?.let { UiMotionHelper.animateLayoutChange(it, 180L) }
+            animate().cancel()
             visibility = GONE
+            alpha = 1f
         }
     }
 
@@ -124,6 +129,10 @@ class NeuralStatusBarView @JvmOverloads constructor(
             style = Paint.Style.FILL
         }
         private val rect = RectF()
+        private val shaderMatrix = Matrix()
+        private var cachedShader: LinearGradient? = null
+        private var cachedAccent: Int = 0
+        private var cachedSegW: Float = 0f
         private var accent: Int = Color.parseColor("#3B82F6")
         private var animRunning: Boolean = false
         private var phase: Float = 0f
@@ -131,7 +140,24 @@ class NeuralStatusBarView @JvmOverloads constructor(
         fun setState(color: Int, animated: Boolean) {
             accent = color
             animRunning = animated && !isTv
+            if (cachedAccent != color) {
+                cachedShader = null
+            }
             invalidate()
+        }
+
+        private fun ensureShader(segW: Float) {
+            if (cachedShader != null && cachedAccent == accent && cachedSegW == segW) return
+            cachedAccent = accent
+            cachedSegW = segW
+            val c0 = Color.argb(0, Color.red(accent), Color.green(accent), Color.blue(accent))
+            val cMid = Color.argb(240, Color.red(accent), Color.green(accent), Color.blue(accent))
+            cachedShader = LinearGradient(
+                0f, 0f, segW, 0f,
+                intArrayOf(c0, cMid, Color.WHITE, cMid, c0),
+                floatArrayOf(0f, 0.35f, 0.5f, 0.65f, 1f),
+                Shader.TileMode.CLAMP
+            )
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -149,18 +175,18 @@ class NeuralStatusBarView @JvmOverloads constructor(
                 return
             }
 
-            phase = (phase + 0.032f) % 2f
+            phase = (phase + 0.045f) % 2f
             val norm = (sin((phase * Math.PI) - Math.PI / 2.0).toFloat() + 1f) * 0.5f
-            val segW = w * 0.36f
+            val segW = (w * 0.36f).coerceAtLeast(24f)
             val left = (w + segW) * norm - segW
-            val right = left + segW
-            val c0 = Color.argb(0, Color.red(accent), Color.green(accent), Color.blue(accent))
-            val cMid = Color.argb(245, Color.red(accent), Color.green(accent), Color.blue(accent))
-            barPaint.shader = LinearGradient(left, 0f, right, 0f, intArrayOf(c0, cMid, Color.WHITE, cMid, c0), floatArrayOf(0f, 0.35f, 0.5f, 0.65f, 1f), Shader.TileMode.CLAMP)
-            rect.set(left.coerceAtLeast(0f), 0f, right.coerceAtMost(w), h)
+            ensureShader(segW)
+            shaderMatrix.setTranslate(left, 0f)
+            cachedShader?.setLocalMatrix(shaderMatrix)
+            barPaint.shader = cachedShader
+            rect.set(left.coerceAtLeast(0f), 0f, (left + segW).coerceAtMost(w), h)
             canvas.drawRoundRect(rect, r, r, barPaint)
             if (isAttachedToWindow && visibility == VISIBLE) {
-                postInvalidateDelayed(24L)
+                postInvalidateDelayed(33L)
             }
         }
     }

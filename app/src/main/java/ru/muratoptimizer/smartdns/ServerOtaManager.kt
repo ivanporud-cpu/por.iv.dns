@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.view.KeyEvent
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.EditText
@@ -460,6 +461,63 @@ class ServerOtaManager(
         ydUploadBytes(token, remotePath, obj.toString().toByteArray(Charsets.UTF_8), "application/json; charset=utf-8")
     }
 
+    /**
+     * Удаляет папку сервера с Яндекс Диска (DELETE /v1/disk/resources?path=...&permanently=true).
+     * Поддерживает синхронный (204/404) и асинхронный (202 + опрос операции) ответы, а также фолбэк в Корзину.
+     */
+    private fun ydDeleteResource(token: String, remotePath: String) {
+        val auth = authHeader(token)
+        val r = normPath(remotePath).trimEnd('/')
+        require(r.length > 1 && r.contains("/ota/servers/")) { "Небезопасный путь удаления: $r" }
+
+        fun sendDelete(permanently: Boolean): Pair<Int, String> {
+            val permQ = if (permanently) "&permanently=true" else ""
+            val url = "https://cloud-api.yandex.net/v1/disk/resources?path=${URLEncoder.encode(r, "UTF-8")}$permQ&_t=${System.currentTimeMillis()}"
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", auth)
+                .header("Accept", "application/json")
+                .delete()
+                .build()
+            executeHttp(req).use { resp ->
+                return resp.code to resp.body?.string().orEmpty()
+            }
+        }
+
+        var (code, body) = sendDelete(permanently = true)
+        if (code == 400 || code == 403) {
+            // Фолбэк: перемещение в Корзину Я.Диска также мгновенно убирает папку из /ota/servers/
+            val fb = sendDelete(permanently = false)
+            code = fb.first
+            body = fb.second
+        }
+        if (code == 204 || code == 404) return
+        if (code == 202) {
+            val opHref = try { JSONObject(body).optString("href", "").trim() } catch (_: Exception) { "" }
+            if (opHref.isNotEmpty()) {
+                val deadline = System.currentTimeMillis() + 12_000L
+                while (System.currentTimeMillis() < deadline) {
+                    try { Thread.sleep(500L) } catch (_: InterruptedException) { break }
+                    val opReq = Request.Builder()
+                        .url(opHref)
+                        .header("Authorization", auth)
+                        .header("Accept", "application/json")
+                        .get()
+                        .build()
+                    val st = try {
+                        executeHttp(opReq).use { opResp ->
+                            if (opResp.isSuccessful) JSONObject(opResp.body?.string().orEmpty()).optString("status", "") else ""
+                        }
+                    } catch (_: Exception) { "" }
+                    if (st == "success") return
+                    if (st == "failed") throw RuntimeException("Яндекс Диск не смог завершить удаление папки")
+                }
+            }
+            return
+        }
+        throw RuntimeException("Ошибка удаления на Я.Диске: HTTP $code")
+    }
+
     private fun schedulePoll(immediate: Boolean = false) {
         mainHandler.removeCallbacks(pollRunnable)
         if (!tabVisible && pendingOps.isEmpty()) return
@@ -680,9 +738,42 @@ class ServerOtaManager(
                         }
                     }
                 }
+                val btnDeleteServer = TextView(activity).apply {
+                    text = "🗑"
+                    setTextColor(Color.parseColor("#FEF2F2"))
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    gravity = android.view.Gravity.CENTER
+                    setBackgroundResource(R.drawable.bg_btn_red)
+                    setPadding((9 * dp).toInt(), (6 * dp).toInt(), (9 * dp).toInt(), (6 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = "Удалить сервер $pid"
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = (6 * dp).toInt() }
+                    setOnClickListener { confirmAndDeleteServer(pid, rec) }
+                    setOnKeyListener { view, keyCode, event ->
+                        if (event.action == KeyEvent.ACTION_UP &&
+                            (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
+                        ) {
+                            view.performClick(); true
+                        } else false
+                    }
+                }
+                btnOpenServer.setOnKeyListener { view, keyCode, event ->
+                    if (event.action == KeyEvent.ACTION_UP &&
+                        (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
+                    ) {
+                        view.performClick(); true
+                    } else false
+                }
                 UiMotionHelper.attachSpringPress(btnOpenServer)
+                UiMotionHelper.attachSpringPress(btnDeleteServer)
                 titleRow.addView(tvTitle)
                 titleRow.addView(btnOpenServer)
+                titleRow.addView(btnDeleteServer)
 
                 val upMin = rec.uptimeSec / 60L
                 val routePart = if (rec.routes.isNotBlank()) " · ${rec.routes.replace("→", "->")}" else ""
@@ -1289,6 +1380,74 @@ class ServerOtaManager(
                 updateActionButtons()
             }
         }
+    }
+
+    private fun confirmAndDeleteServer(pid: String, rec: ServerStatusRec) {
+        if (busySend) {
+            Toast.makeText(activity, "Дождитесь завершения текущей операции…", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val tok = currentYadiskToken()
+        if (tok.isBlank()) {
+            Toast.makeText(activity, "Не указан OAuth-токен Яндекс Диска", Toast.LENGTH_LONG).show()
+            return
+        }
+        val nowSec = System.currentTimeMillis() / 1000.0
+        val (stK, _) = onlineState(rec, nowSec)
+        val disp = displayPcName(pid, rec)
+        val remoteDir = "${baseDir.trimEnd('/')}/ota/servers/$pid"
+        val warnOnline = if (stK == "online") {
+            "⚠ ВНИМАНИЕ: сервер сейчас ОНЛАЙН! Если Mirage или агент на нём продолжают работать, через 20 секунд ПК снова создаст папку и появится в списке.
+
+"
+        } else ""
+
+        AlertDialog.Builder(activity, R.style.TvDarkDialog)
+            .setTitle("🗑 Удалить сервер из списка?")
+            .setMessage(
+                "${warnOnline}Удалить «$disp»?
+
+" +
+                    "Папка $remoteDir будет удалена с Яндекс Диска — сервер исчезнет сразу и в мобильном приложении, и в ПК-загрузчике."
+            )
+            .setPositiveButton("Удалить") { _, _ ->
+                busySend = true
+                updateActionButtons()
+                statusBar?.showBusy("Удаляю папку сервера $pid на Я.Диске…", NeuralStatusBarView.Mode.WORKING)
+                appendLog("🗑 Удаляю сервер $disp ($remoteDir) с Яндекс Диска…")
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            ydDeleteResource(tok, remoteDir)
+                        }
+                        pcAliases.remove(pid)
+                        pendingOps.remove(pid)
+                        lastLoggedOta.remove(pid)
+                        val updatedMap = LinkedHashMap(servers)
+                        updatedMap.remove(pid)
+                        servers = updatedMap
+                        if (selectedPc == pid) {
+                            selectedPc = servers.keys.firstOrNull().orEmpty()
+                        }
+                        savePrefs()
+                        renderServers()
+                        statusBar?.showResult("✓ Сервер $pid удалён с Я.Диска (исчезнет и в ПК-загрузчике)", ok = true)
+                        appendLog("✅ Сервер $disp удалён с Яндекс Диска ($remoteDir)")
+                        Toast.makeText(activity, "Сервер $pid удалён", Toast.LENGTH_SHORT).show()
+                        schedulePoll(immediate = true)
+                    } catch (e: Exception) {
+                        val err = e.message ?: e.javaClass.simpleName
+                        statusBar?.showResult("✖ Ошибка удаления $pid: $err", ok = false)
+                        appendLog("[ERR] Удаление $pid: $err")
+                        Toast.makeText(activity, "Ошибка удаления: $err", Toast.LENGTH_LONG).show()
+                    } finally {
+                        busySend = false
+                        updateActionButtons()
+                    }
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
     }
 
     private fun showRenameDialog() {

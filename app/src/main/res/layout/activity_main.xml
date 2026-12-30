@@ -7,7 +7,7 @@
     <ru.muratoptimizer.smartdns.NeuralBackdropView
         android:id="@+id/neuralBackdropView"
         android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+        android:layout_height="145dp" />
 
 <LinearLayout
     android:id="@+id/rootContainer"
