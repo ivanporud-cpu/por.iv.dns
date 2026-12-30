@@ -2,7 +2,7 @@
 
 [![Build PorivNet Android & TV APK](https://github.com/ivanporud-cpu/por.iv.dns/actions/workflows/build-smartdns-apk.yml/badge.svg)](https://github.com/ivanporud-cpu/por.iv.dns/actions/workflows/build-smartdns-apk.yml)
 
-**PorivNet** — нативное приложение на Kotlin + C/NDK (единый APK для смартфонов и приставок Android TV с полным управлением с пульта D-pad), объединяющее четыре инструмента в одном лёгком клиенте без лишних подписок и сторонних сервисов:
+**PorivNet** — натиное приложение на Kotlin + C/NDK (единый APK для смартфонов и приставок Android TV с полным управлением с пульта D-pad), объединяющее четыре инструмента в одном лёгком клиенте без лишних подписок и сторонних сервисов:
 
 1. **Режим БС / VLESS (`Xray-core` / `libxray.so`)** — обход ограничений и белых списков (БС) мобильных операторов (**МТС, МегаФон, Билайн, Т2, Yota**) с профилями под каждого оператора, проверкой реального трафика (`24КБ✓`, выходная страна `[DE]`/`[NL]`, отсутствие геоблока `Gemini✓`) и фоновым Watchdog-резервом до 1000 узлов.
 2. **Одновременный режим SmartDNS + DPIOff (`ciadpi 17.3-max`)** — локальный DoH/DoT/UDP SmartDNS с автоподбором 80+ стратегий и отсевом геоблока для нейросетей (**Gemini, ChatGPT, Claude, Grok, Cursor, Copilot, ElevenLabs, Perplexity**) параллельно с модернизированным модулем **DPIOff** (на базе ядра `ciadpi 17.3-max`) для видео и мессенджеров на Wi-Fi и Android TV.
